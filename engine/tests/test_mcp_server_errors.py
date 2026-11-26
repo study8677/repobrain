@@ -47,8 +47,9 @@ def test_mcp_log_permissions_are_private(tmp_path: Path, monkeypatch) -> None:
 
     log_path = _log_mcp_event("startup failed with OPENAI_API_KEY=sk-test-123456789")
 
-    assert (tmp_path.stat().st_mode & 0o777) == 0o700
-    assert (log_path.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":
+        assert (tmp_path.stat().st_mode & 0o777) == 0o700
+        assert (log_path.stat().st_mode & 0o777) == 0o600
     assert "sk-test-123456789" not in log_path.read_text(encoding="utf-8")
 
 

@@ -47,7 +47,9 @@ def test_refresh_lock_blocks_concurrent_holder_and_releases(tmp_path) -> None:
                 pass
     # After exit, lock can be acquired again cleanly.
     with refresh_lock(tmp_path) as lock_path:
-        assert lock_path.read_text(encoding="utf-8").strip() == str(os.getpid())
+        assert lock_path.exists()
+    # Read after releasing the lock because Windows msvcrt byte-range locks are mandatory.
+    assert lock_path.read_text(encoding="utf-8").strip() == str(os.getpid())
 
 
 def test_redact_secrets_covers_patterns_and_env(monkeypatch) -> None:

@@ -228,6 +228,14 @@ class _SettingsProxy:
     def __setattr__(self, name: str, value):
         setattr(get_settings(), name, value)
 
+    def __delattr__(self, name: str):
+        # pytest >= 9.2 monkeypatch.setattr(settings, ...) checks getattr_static,
+        # gets NOTSET on this proxy, and invokes delattr during teardown. Reset
+        # the cached Settings instance so defaults are restored cleanly.
+        if not hasattr(Settings, name) and name not in Settings.model_fields:
+            raise AttributeError(name)
+        reset_settings()
+
     def __repr__(self) -> str:
         return repr(get_settings())
 
