@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Callable
 from uuid import uuid4
 
-from repobrain_engine.hub._utils import env_int
+from repobrain_engine.hub._utils import env_int, redact_secrets
 from repobrain_engine.hub.storage import knowledge_root
 
 
@@ -34,21 +34,6 @@ from repobrain_engine.hub.storage import knowledge_root
 
 _RETRIEVAL_MODE_DEFAULT = "compact"
 _RETRIEVAL_MODE_VALUES = {"off", "compact", "full"}
-_SECRET_PATTERNS = (
-    (
-        re.compile(
-            r"(?i)\b([A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASS))\s*=\s*([^\s,;]+)"
-        ),
-        r"\1=<redacted>",
-    ),
-    (
-        re.compile(r"(?i)(Authorization\s*:\s*)(?:Bearer\s+)?([^\s,;]+)"),
-        r"\1<redacted>",
-    ),
-    (re.compile(r"(?i)\bBearer\s+([A-Za-z0-9._~+/=-]+)"), "Bearer <redacted>"),
-    (re.compile(r"\bsk-[A-Za-z0-9][A-Za-z0-9._-]{6,}"), "sk-<redacted>"),
-    (re.compile(r"\bAIza[0-9A-Za-z_-]{6,}"), "AIza<redacted>"),
-)
 _SECRET_KEY_RE = re.compile(r"(?i)(api_?key|token|secret|password|pass|authorization)")
 
 
@@ -61,12 +46,7 @@ def _get_retrieval_mode() -> str:
     return _RETRIEVAL_MODE_DEFAULT
 
 
-def _redact_secrets(value: object) -> str:
-    """Redact common credentials before retrieval data is written to disk."""
-    text = str(value)
-    for pattern, replacement in _SECRET_PATTERNS:
-        text = pattern.sub(replacement, text)
-    return text
+_redact_secrets = redact_secrets
 
 
 def _redact_jsonable(value: object) -> object:

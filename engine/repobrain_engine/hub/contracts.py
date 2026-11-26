@@ -276,6 +276,29 @@ class ImpactPlan(BaseModel):
     artifacts: list[str] = Field(default_factory=list)
 
 
+class TokenUsage(BaseModel):
+    """Aggregated LLM token usage for a refresh stage or entire run."""
+
+    requests: int = Field(default=0, ge=0)
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    total_tokens: int = Field(default=0, ge=0)
+
+    def add(
+        self,
+        *,
+        requests: int = 0,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        total_tokens: int = 0,
+    ) -> None:
+        self.requests += max(0, int(requests))
+        self.input_tokens += max(0, int(input_tokens))
+        self.output_tokens += max(0, int(output_tokens))
+        computed = total_tokens if total_tokens > 0 else (input_tokens + output_tokens)
+        self.total_tokens += max(0, int(computed))
+
+
 class RefreshStatus(BaseModel):
     """Top-level status artifact for a refresh run.
 
@@ -336,6 +359,10 @@ class RefreshStatus(BaseModel):
     impact_plan_path: str | None = None
     mode: Literal["full", "incremental", "noop"] | None = None
     resumed: bool = False
+    duration_seconds: float = Field(default=0.0, ge=0.0)
+    stage_durations_seconds: dict[str, float] = Field(default_factory=dict)
+    token_usage: TokenUsage = Field(default_factory=TokenUsage)
+    stage_token_usage: dict[str, TokenUsage] = Field(default_factory=dict)
 
     @property
     def exit_code(self) -> int:

@@ -197,6 +197,10 @@ async def test_codex_failure_redacts_env_secrets(tmp_path: Path, monkeypatch) ->
 
 def _write_fake_cli(tmp_path: Path, name: str, body: str) -> Path:
     """Write an executable POSIX shell script acting as a fake host CLI."""
+    import os
+
+    if os.name == "nt":
+        pytest.skip("POSIX /bin/sh fake host CLI fixture is POSIX-only")
     script = tmp_path / name
     script.write_text("#!/bin/sh\n" + body, encoding="utf-8")
     script.chmod(script.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)

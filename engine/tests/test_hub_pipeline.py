@@ -175,14 +175,16 @@ async def test_generic_host_runner_full_refresh_promotes_generation(
     commit_workspace,
 ) -> None:
     """A successful deterministic git stage must not block promotion."""
-    runner = tmp_path.parent / f"{tmp_path.name}-generic-runner"
+    import shlex
+    import sys
+
+    runner = tmp_path.parent / f"{tmp_path.name}-generic-runner.py"
     runner.write_text(
-        "#!/bin/sh\n"
-        "cat >/dev/null\n"
-        "printf '# Generated\\n\\nHost runner output.\\n'\n",
+        "import sys\n"
+        "sys.stdin.read()\n"
+        "print('# Generated\\n\\nHost runner output.')\n",
         encoding="utf-8",
     )
-    runner.chmod(0o755)
 
     monkeypatch.setenv("WORKSPACE_PATH", str(tmp_path))
     monkeypatch.setenv("OPENAI_API_KEY", "")
@@ -190,7 +192,7 @@ async def test_generic_host_runner_full_refresh_promotes_generation(
     monkeypatch.setenv("GOOGLE_API_KEY", "")
     monkeypatch.setenv("RB_REFRESH_SCAN_ONLY", "0")
     monkeypatch.setenv("RB_HOST_RUNNER", "generic")
-    monkeypatch.setenv("RB_HOST_COMMAND", str(runner))
+    monkeypatch.setenv("RB_HOST_COMMAND", f"{shlex.quote(sys.executable)} {shlex.quote(str(runner))}")
     monkeypatch.setenv("RB_HOST_OUTPUT_MODE", "stdout")
 
     (tmp_path / "main.py").write_text("value = 1\n", encoding="utf-8")
@@ -228,21 +230,23 @@ async def test_failed_map_fallback_prevents_full_refresh_promotion(
     commit_workspace,
 ) -> None:
     """A missing map remains a hard failure when its fallback also fails."""
-    runner = tmp_path.parent / f"{tmp_path.name}-generic-runner"
+    import shlex
+    import sys
+
+    runner = tmp_path.parent / f"{tmp_path.name}-generic-runner.py"
     runner.write_text(
-        "#!/bin/sh\n"
-        "cat >/dev/null\n"
-        "printf '# Generated\\n\\nHost runner output.\\n'\n",
+        "import sys\n"
+        "sys.stdin.read()\n"
+        "print('# Generated\\n\\nHost runner output.')\n",
         encoding="utf-8",
     )
-    runner.chmod(0o755)
     monkeypatch.setenv("WORKSPACE_PATH", str(tmp_path))
     monkeypatch.setenv("OPENAI_API_KEY", "")
     monkeypatch.setenv("OPENAI_BASE_URL", "")
     monkeypatch.setenv("GOOGLE_API_KEY", "")
     monkeypatch.setenv("RB_REFRESH_SCAN_ONLY", "0")
     monkeypatch.setenv("RB_HOST_RUNNER", "generic")
-    monkeypatch.setenv("RB_HOST_COMMAND", str(runner))
+    monkeypatch.setenv("RB_HOST_COMMAND", f"{shlex.quote(sys.executable)} {shlex.quote(str(runner))}")
     monkeypatch.setenv("RB_HOST_OUTPUT_MODE", "stdout")
     (tmp_path / "main.py").write_text("value = 1\n", encoding="utf-8")
     commit_workspace(tmp_path)

@@ -32,8 +32,8 @@ from repobrain_engine.hub.semantic_index import analyze_source_file
 #: Soft token budget per sub-agent (design choice for analysis quality).
 DEFAULT_TOKEN_BUDGET = 30_000
 
-#: Max files per sub-agent regardless of token count.
-MAX_FILES_PER_GROUP = 20
+#: Max files per sub-agent (sized so small-file directories fill token budget without exploding group counts).
+MAX_FILES_PER_GROUP = max(1, int(os.environ.get("RB_MAX_FILES_PER_GROUP", "50")))
 
 #: Source file extensions to include.
 SOURCE_EXTENSIONS = SOURCE_CODE_EXTS

@@ -28,7 +28,7 @@ from repobrain_engine.hub._constants import (
     SOURCE_CODE_EXTS,
     WORKSPACE_ROOT_MODULE_ID,
 )
-from repobrain_engine.hub._utils import env_float, env_int
+from repobrain_engine.hub._utils import env_float, env_int, run_git
 
 # ---------------------------------------------------------------------------
 # Re-exports for backward compatibility
@@ -404,7 +404,7 @@ def _read_entry_points(root: Path, config_contents: dict[str, str]) -> dict[str,
                     mod = ref.split(":")[0].replace(".", "/") + ".py"
                     candidates.append(mod)
                     candidates.append(f"src/{mod}")
-            except Exception:
+            except (ValueError, KeyError, AttributeError, TypeError):
                 pass
 
     pkg_text = config_contents.get("package.json", "")
@@ -414,7 +414,7 @@ def _read_entry_points(root: Path, config_contents: dict[str, str]) -> dict[str,
             main = data.get("main")
             if main:
                 candidates.append(main)
-        except Exception:
+        except (ValueError, KeyError, AttributeError, TypeError):
             pass
 
     candidates.extend(_COMMON_ENTRY_FILES)
@@ -448,26 +448,14 @@ def _extract_git_summary(root: Path) -> str:
     parts: list[str] = []
 
     try:
-        result = subprocess.run(
-            ["git", "log", "--oneline", "-20"],
-            capture_output=True,
-            text=True,
-            cwd=str(root),
-            check=False,
-        )
+        result = run_git(["log", "--oneline", "-20"], cwd=root)
         if result.returncode == 0 and result.stdout.strip():
             parts.append("Recent commits:\n" + result.stdout.strip())
     except FileNotFoundError:
         return ""
 
     try:
-        result = subprocess.run(
-            ["git", "shortlog", "-sn", "--since=3 months ago"],
-            capture_output=True,
-            text=True,
-            cwd=str(root),
-            check=False,
-        )
+        result = run_git(["shortlog", "-sn", "--since=3 months ago"], cwd=root)
         if result.returncode == 0 and result.stdout.strip():
             parts.append("Contributors (last 3 months):\n" + result.stdout.strip())
     except FileNotFoundError:
@@ -836,10 +824,7 @@ def extract_git_insights(root: Path) -> str:
     parts: list[str] = ["# Git Insights\n"]
 
     try:
-        result = subprocess.run(
-            ["git", "log", "--oneline", "-30", "--format=%h %ai %s"],
-            capture_output=True, text=True, cwd=str(root), check=False,
-        )
+        result = run_git(["log", "--oneline", "-30", "--format=%h %ai %s"], cwd=root)
         if result.returncode == 0 and result.stdout.strip():
             parts.append("## Recent Commits\n```\n" + result.stdout.strip() + "\n```")
     except FileNotFoundError:
@@ -850,10 +835,7 @@ def extract_git_insights(root: Path) -> str:
         freq_lines: list[str] = []
         for mod in modules:
             try:
-                result = subprocess.run(
-                    ["git", "log", "--oneline", "--since=3 months ago", "--", f"{mod}/"],
-                    capture_output=True, text=True, cwd=str(root), check=False,
-                )
+                result = run_git(["log", "--oneline", "--since=3 months ago", "--", f"{mod}/"], cwd=root)
                 if result.returncode == 0:
                     count = len(result.stdout.strip().splitlines()) if result.stdout.strip() else 0
                     freq_lines.append(f"- **{mod}**: {count} commits")
@@ -863,10 +845,7 @@ def extract_git_insights(root: Path) -> str:
             parts.append("## Module Change Frequency (3 months)\n" + "\n".join(freq_lines))
 
     try:
-        result = subprocess.run(
-            ["git", "log", "--name-only", "--pretty=format:", "-20"],
-            capture_output=True, text=True, cwd=str(root), check=False,
-        )
+        result = run_git(["log", "--name-only", "--pretty=format:", "-20"], cwd=root)
         if result.returncode == 0 and result.stdout.strip():
             files = list(dict.fromkeys(
                 f.strip() for f in result.stdout.splitlines() if f.strip()
@@ -876,10 +855,7 @@ def extract_git_insights(root: Path) -> str:
         pass
 
     try:
-        result = subprocess.run(
-            ["git", "shortlog", "-sn", "--since=3 months ago"],
-            capture_output=True, text=True, cwd=str(root), check=False,
-        )
+        result = run_git(["shortlog", "-sn", "--since=3 months ago"], cwd=root)
         if result.returncode == 0 and result.stdout.strip():
             parts.append("## Contributors (3 months)\n```\n" + result.stdout.strip() + "\n```")
     except FileNotFoundError:

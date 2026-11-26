@@ -161,10 +161,22 @@ async def test_irrelevance_phrase_inside_findings_is_preserved(run_ask):
 
 
 @pytest.mark.asyncio
-async def test_no_usable_findings_preserves_legacy_fallback(run_ask):
+async def test_failed_readers_without_findings_raise_explicit_error(run_ask):
+    with pytest.raises(RuntimeError, match="auth, api"):
+        await run_ask.run({
+            "Reader_auth": RuntimeError("unavailable"),
+            "Reader_api": " \n ",
+            "Reader_db": "(not relevant)",
+        })
+
+    assert "Synthesizer" not in run_ask.calls
+
+
+@pytest.mark.asyncio
+async def test_all_irrelevant_readers_return_none(run_ask):
     answer = await run_ask.run({
-        "Reader_auth": RuntimeError("unavailable"),
-        "Reader_api": " \n ",
+        "Reader_auth": "(not relevant)",
+        "Reader_api": "(not relevant)",
         "Reader_db": "(not relevant)",
     })
 
@@ -173,9 +185,7 @@ async def test_no_usable_findings_preserves_legacy_fallback(run_ask):
 
 
 @pytest.mark.asyncio
-async def test_group_attribution_and_refresh_warning_survive_fallback(run_ask):
-    from repobrain_engine.hub._constants import AGENT_MD_FALLBACK_MARKER
-
+async def test_group_attribution_survives_synthesis_failure(run_ask):
     answer = await run_ask.run(
         {
             "Reader_auth/token": AUTH_ANSWER,
@@ -184,14 +194,13 @@ async def test_group_attribution_and_refresh_warning_survive_fallback(run_ask):
             "Synthesizer": RuntimeError("unavailable"),
         },
         docs={
-            "auth/token": AGENT_MD_FALLBACK_MARKER,
+            "auth/token": "Token knowledge",
             "auth/session": "Session knowledge",
             "api": "API knowledge",
         },
         router="MODULES: auth, api",
     )
 
-    assert "Incomplete knowledge for module(s): auth/token" in answer
     assert "Partial answer" in answer and "auth/session" in answer
     assert "**From auth/token:**" in answer
     assert AUTH_ANSWER in answer and API_ANSWER in answer

@@ -1,56 +1,120 @@
-"""Regression tests for fallback-knowledge detection on the ask path.
-
-When a module's LLM analysis fails during refresh, ``_build_agent_md_fallback``
-writes a bare file listing instead of real knowledge. The ask path must detect
-these degraded docs so they are never silently presented as factual, grounded
-answers. These tests pin that contract.
-"""
+"""Regression tests ensuring failures surface explicitly without fake fallbacks."""
 
 from __future__ import annotations
 
 import types
+from unittest.mock import AsyncMock, MagicMock, patch
 
-from repobrain_engine.hub._constants import (
-    AGENT_MD_FALLBACK_MARKER,
-    AGENT_MD_FALLBACK_SENTINEL,
-)
-from repobrain_engine.hub.ask_pipeline import (
-    _is_fallback_doc,
-    _prepend_degradation_banner,
-)
-from repobrain_engine.hub.refresh_pipeline import _build_agent_md_fallback
+import pytest
+
+from repobrain_engine.hub import ask_pipeline as ask_mod
+from repobrain_engine.hub import refresh_pipeline as refresh_mod
+from repobrain_engine.hub.scanner import ScanReport
 
 
-def _stub_group() -> types.SimpleNamespace:
-    source_file = types.SimpleNamespace(
-        content="line1\nline2\n", rel_path="pkg/mod.py", language="Python"
+@pytest.mark.asyncio
+async def test_ask_router_failure_propagates_instead_of_falling_back(tmp_path, monkeypatch) -> None:
+    import agents
+    from repobrain_engine import config
+    from repobrain_engine.hub import agents as hub_agents
+
+    rb_dir = tmp_path / ".repobrain"
+    (rb_dir / "agents").mkdir(parents=True)
+    (rb_dir / "map.md").write_text("auth: authentication\n", encoding="utf-8")
+    (rb_dir / "agents" / "auth.md").write_text("# Auth\n", encoding="utf-8")
+
+    monkeypatch.setattr(config, "get_settings", lambda: types.SimpleNamespace(STREAM_ENABLED=False))
+    monkeypatch.setattr(hub_agents, "create_model", lambda settings: "test-model")
+    monkeypatch.setenv("RB_ASK_RETRY_COUNT", "0")
+
+    async def fail_run(*args, **kwargs):
+        raise RuntimeError("router provider error")
+
+    monkeypatch.setattr(agents.Runner, "run", fail_run)
+
+    with pytest.raises(RuntimeError, match="router provider error"):
+        await ask_mod._ask_with_agent_md(tmp_path, "How does auth work?")
+
+
+@pytest.mark.asyncio
+async def test_ask_single_module_failure_propagates(tmp_path, monkeypatch) -> None:
+    import agents
+    from repobrain_engine import config
+    from repobrain_engine.hub import agents as hub_agents
+
+    rb_dir = tmp_path / ".repobrain"
+    (rb_dir / "agents").mkdir(parents=True)
+    (rb_dir / "map.md").write_text("auth: authentication\n", encoding="utf-8")
+    (rb_dir / "agents" / "auth.md").write_text("# Auth\n", encoding="utf-8")
+
+    monkeypatch.setattr(config, "get_settings", lambda: types.SimpleNamespace(STREAM_ENABLED=False))
+    monkeypatch.setattr(hub_agents, "create_model", lambda settings: "test-model")
+    monkeypatch.setenv("RB_ASK_RETRY_COUNT", "0")
+
+    async def run(agent, *args, **kwargs):
+        if agent.name == "QuickRouter":
+            return types.SimpleNamespace(final_output="MODULES: auth")
+        raise RuntimeError("answer provider error")
+
+    monkeypatch.setattr(agents.Runner, "run", run)
+
+    with pytest.raises(RuntimeError, match="answer provider error"):
+        await ask_mod._ask_with_agent_md(tmp_path, "How does auth work?")
+
+
+@pytest.mark.asyncio
+async def test_refresh_failed_group_does_not_write_fake_placeholder_doc(tmp_path, monkeypatch) -> None:
+    from repobrain_engine.config import reset_settings
+    from repobrain_engine.hub import agents as agents_mod
+    from repobrain_engine.hub import scanner
+
+    monkeypatch.setenv("WORKSPACE_PATH", str(tmp_path))
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("RB_REFRESH_RETRY_COUNT", "0")
+    monkeypatch.setenv("RB_REFRESH_SCAN_ONLY", "0")
+    reset_settings()
+
+    group = types.SimpleNamespace(
+        name="core",
+        files=[types.SimpleNamespace(rel_path="src/a.py", content="x = 1\n", language="Python")],
     )
-    return types.SimpleNamespace(files=[source_file])
+    agent = types.SimpleNamespace(name="RefreshModule_src_core")
 
+    monkeypatch.setattr(agents_mod, "create_model", lambda settings: "test-model")
+    monkeypatch.setattr(agents_mod, "build_refresh_agent", lambda model: types.SimpleNamespace(name="Conventions"))
+    monkeypatch.setattr(agents_mod, "build_refresh_git_agent", lambda model, ws: types.SimpleNamespace(name="Git"))
+    monkeypatch.setattr(agents_mod, "build_refresh_module_swarm_v2", lambda model, ws: [("src", [("core", group, agent)])])
+    monkeypatch.setattr(scanner, "detect_modules", lambda ws: ["src"])
+    monkeypatch.setattr(scanner, "resolve_module_path", lambda ws, mod: ws / mod)
+    monkeypatch.setattr(scanner, "full_scan", lambda ws: ScanReport(root=ws))
+    monkeypatch.setattr(scanner, "extract_structure", lambda ws: "# Structure\n")
+    monkeypatch.setattr(scanner, "build_knowledge_graph", lambda ws, rep: {})
+    monkeypatch.setattr(scanner, "render_knowledge_graph_markdown", lambda g: "# Graph\n")
+    monkeypatch.setattr(scanner, "render_knowledge_graph_mermaid", lambda g: "graph TD\n")
+    monkeypatch.setattr(refresh_mod, "_get_head_sha", lambda ws: "head-1")
+    monkeypatch.setattr(refresh_mod, "_build_module_registry_entries", lambda *args: [])
 
-def test_fallback_doc_is_marked_and_detected() -> None:
-    md = _build_agent_md_fallback("modA", "g0", _stub_group())
-    assert AGENT_MD_FALLBACK_MARKER in md
-    assert AGENT_MD_FALLBACK_SENTINEL in md
-    assert _is_fallback_doc(md) is True
+    async def fake_map(*args, **kwargs):
+        return "# Module Map\n"
 
+    monkeypatch.setattr(refresh_mod, "_generate_map_md", fake_map)
 
-def test_real_doc_not_detected_as_fallback() -> None:
-    real = "# Module: auth\n\nHandles authentication via JWT, see `auth.py:42`.\n"
-    assert _is_fallback_doc(real) is False
+    async def run(curr_agent, *args, **kwargs):
+        if curr_agent.name == "RefreshModule_src_core":
+            raise RuntimeError("model failed")
+        if curr_agent.name == "Git":
+            (tmp_path / ".repobrain/modules/_git_insights.md").write_text("# Git\n", encoding="utf-8")
+        return types.SimpleNamespace(final_output="# Output\n")
 
+    mock_agents_module = MagicMock()
+    mock_agents_module.Runner.run = AsyncMock(side_effect=run)
+    mock_agents_module.Agent = MagicMock()
+    mock_agents_module.set_tracing_disabled = MagicMock()
 
-def test_legacy_sentinel_only_doc_is_detected() -> None:
-    # Fallback docs generated before the marker existed still carry the sentinel.
-    legacy = f"# Module: x\n\n{AGENT_MD_FALLBACK_SENTINEL}\n"
-    assert _is_fallback_doc(legacy) is True
+    with patch.dict("sys.modules", {"agents": mock_agents_module}):
+        status = await refresh_mod._refresh_pipeline_into_generation(tmp_path)
 
-
-def test_degradation_banner_only_when_degraded() -> None:
-    assert _prepend_degradation_banner("answer", []) == "answer"
-    assert _prepend_degradation_banner(None, ["m"]) is None
-    out = _prepend_degradation_banner("answer", ["modA"])
-    assert out is not None
-    assert out.startswith(">")
-    assert "modA" in out
-    assert out.endswith("answer")
+    assert status.groups["src/core"] == "failed"
+    assert status.overall_status == "failed"
+    assert not (tmp_path / ".repobrain/agents/src.md").exists()
+    assert not (tmp_path / ".repobrain/agents/src/core.md").exists()

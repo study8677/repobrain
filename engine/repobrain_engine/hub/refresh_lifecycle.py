@@ -42,7 +42,8 @@ def generation_config(settings: Settings | None = None) -> dict[str, object]:
         "limits": {name: os.environ.get(name, "") for name in (
             "RB_SCAN_MAX_FILES", "RB_SCAN_TIMEOUT_SECONDS", "RB_SCAN_SAMPLE_FILES",
             "RB_KNOWLEDGE_GRAPH_FILE_LIMIT", "RB_SEMANTIC_FILE_LIMIT",
-            "RB_AUTO_SPLIT_THRESHOLD", "RB_MAX_GROUP_CHARS", "RB_REASONING_EFFORT",
+            "RB_AUTO_SPLIT_THRESHOLD", "RB_MAX_GROUP_CHARS", "RB_MAX_FILES_PER_GROUP",
+            "RB_REASONING_EFFORT",
         )},
     }
     fingerprint = hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
@@ -62,9 +63,24 @@ def read_json_object(path: Path) -> dict[str, object] | None:
 
 
 def valid_artifact(path: Path) -> bool:
-    """A completion marker alone never proves an artifact was saved."""
+    """A completion marker alone never proves an artifact was saved.
+
+    Reads in bounded chunks through EOF so large Markdown files are validated
+    for both non-emptiness and full UTF-8 integrity without loading the whole
+    file into memory.
+    """
     try:
-        return path.is_file() and bool(path.read_text(encoding="utf-8").strip())
+        if not path.is_file() or path.stat().st_size == 0:
+            return False
+        has_non_whitespace = False
+        with path.open("r", encoding="utf-8") as handle:
+            while True:
+                chunk = handle.read(4096)
+                if not chunk:
+                    break
+                if not has_non_whitespace and chunk.strip():
+                    has_non_whitespace = True
+        return has_non_whitespace
     except (OSError, UnicodeError):
         return False
 

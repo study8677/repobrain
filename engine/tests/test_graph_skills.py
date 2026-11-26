@@ -144,7 +144,9 @@ def test_refresh_filesystem_reports_generated_artifacts(
             "media_manifest.md",
         ):
             (rb_dir / name).write_text(name, encoding="utf-8")
-        return SimpleNamespace(overall_status="success", mode="full", resumed=False)
+        from repobrain_engine.hub.contracts import RefreshStatus
+
+        return RefreshStatus(refresh_run_id="test-run", overall_status="success", mode="full", resumed=False)
 
     import repobrain_engine.hub.pipeline as pipeline_mod
 
@@ -225,14 +227,13 @@ def test_refresh_filesystem_rejects_removed_arguments():
 
 
 def test_refresh_filesystem_does_not_claim_failed_work_completed(tmp_path, monkeypatch):
-    from types import SimpleNamespace
     from repobrain_engine.hub import pipeline
+    from repobrain_engine.hub.contracts import RefreshStatus
     module = _load_skill_tools_module('knowledge-layer')
     monkeypatch.setenv('WORKSPACE_PATH', str(tmp_path))
     for state in ('partial', 'unresolved', 'failed'):
         async def fake_refresh(workspace, *, full=False):
-            return SimpleNamespace(overall_status=state, mode='incremental', resumed=False,
-                                   failures=[], impact_plan_path=None)
+            return RefreshStatus(refresh_run_id='test-run', overall_status=state, mode='incremental', resumed=False)
         monkeypatch.setattr(pipeline, 'refresh_pipeline', fake_refresh)
         result = module.refresh_filesystem(workspace=str(tmp_path))
         assert 'Knowledge base updated' not in result

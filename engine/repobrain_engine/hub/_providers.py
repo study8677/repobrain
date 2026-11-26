@@ -19,8 +19,10 @@ import json
 import logging
 import os
 import sys
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Awaitable, Callable, TypeVar
+from typing import TYPE_CHECKING, Awaitable, Callable, Iterator, TypeVar
 
 if TYPE_CHECKING:
     from repobrain_engine.config import Settings
@@ -55,14 +57,24 @@ _RETRYABLE_KEYWORDS = (
 )
 
 
-def is_retryable_provider_error(exc: Exception) -> bool:
+def is_retryable_provider_error(
+    exc: Exception,
+    *,
+    retry_bare_timeout: bool = True,
+) -> bool:
     """Return True for transient model/provider failures worth retrying.
 
     LiteLLM often wraps a provider 503 in an exception whose text preserves
     the wording ("Service temporarily unavailable") but not the numeric
     code, so the classifier matches on both.
+
+    When ``retry_bare_timeout`` is False, a bare ``TimeoutError()`` /
+    ``asyncio.TimeoutError()`` with an empty message (indicating our own
+    ``asyncio.wait_for`` deadline elapsed) is treated as non-retryable.
     """
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        if not retry_bare_timeout and not str(exc).strip():
+            return False
         return True
     msg = f"{type(exc).__module__}.{type(exc).__name__}: {exc}".lower()
     return any(keyword in msg for keyword in _RETRYABLE_KEYWORDS)
@@ -128,21 +140,30 @@ def get_provider_chain(settings: "Settings") -> list[ProviderConfig]:
     return chain
 
 
+_active_provider_override: ContextVar[ProviderConfig | None] = ContextVar(
+    "repobrain_active_provider_override",
+    default=None,
+)
+
+
+def current_provider_override() -> ProviderConfig | None:
+    """Return the task-local failover provider, if active."""
+    return _active_provider_override.get()
+
+
 def activate_provider(provider: ProviderConfig) -> None:
-    """Make ``provider`` the active LLM endpoint for subsequent agent calls.
+    """Bind ``provider`` to the current async task context without mutating os.environ."""
+    _active_provider_override.set(provider)
 
-    Sets the ``OPENAI_*`` environment variables and resets the cached
-    settings so the next ``get_settings()`` / ``create_model()`` resolves to
-    this provider.  ``litellm`` reads these at request time, so even
-    already-built agents pick up the change on their next call.
-    """
-    from repobrain_engine.config import reset_settings
 
-    os.environ["OPENAI_BASE_URL"] = provider.base_url or ""
-    if provider.api_key:
-        os.environ["OPENAI_API_KEY"] = provider.api_key
-    os.environ["OPENAI_MODEL"] = provider.model
-    reset_settings()
+@contextmanager
+def use_provider(provider: ProviderConfig) -> Iterator[None]:
+    """Temporarily bind ``provider`` to the current task context and restore on exit."""
+    token = _active_provider_override.set(provider)
+    try:
+        yield
+    finally:
+        _active_provider_override.reset(token)
 
 
 async def run_with_provider_failover(
@@ -155,10 +176,10 @@ async def run_with_provider_failover(
     """Run ``operation`` against each provider until one succeeds.
 
     With a single provider the behaviour is unchanged: the operation runs
-    once and the environment is left untouched.  With fallbacks configured, a
+    once and the context is left untouched.  With fallbacks configured, a
     transient/provider failure (per ``is_retryable``) on the active provider
-    triggers a switch to the next provider and a full re-run.  A
-    non-retryable error is raised immediately without failing over.
+    triggers a task-scoped switch to the next provider and a full re-run,
+    restoring the prior context on exit without mutating ``os.environ``.
     """
     if is_retryable is None:
         is_retryable = is_retryable_provider_error
@@ -167,24 +188,28 @@ async def run_with_provider_failover(
     if len(providers) <= 1:
         return await operation()
 
+    prior = _active_provider_override.get()
     last_exc: Exception | None = None
-    for idx, provider in enumerate(providers):
-        activate_provider(provider)
-        try:
-            return await operation()
-        except Exception as exc:  # noqa: BLE001 — re-raised below unless we fail over
-            last_exc = exc
-            is_last = idx >= len(providers) - 1
-            if is_last or not is_retryable(exc):
-                raise
-            raw_msg = str(exc).replace("\n", " ").replace("\r", "")[:150]
-            next_label = providers[idx + 1].label
-            print(
-                f"  ⚠ Provider '{provider.label}' failed for {label}: "
-                f"{raw_msg or type(exc).__name__}. "
-                f"Failing over to '{next_label}'...",
-                file=sys.stderr,
-            )
+    try:
+        for idx, provider in enumerate(providers):
+            activate_provider(provider)
+            try:
+                return await operation()
+            except Exception as exc:  # noqa: BLE001 — re-raised below unless we fail over
+                last_exc = exc
+                is_last = idx >= len(providers) - 1
+                if is_last or not is_retryable(exc):
+                    raise
+                raw_msg = str(exc).replace("\n", " ").replace("\r", "")[:150]
+                next_label = providers[idx + 1].label
+                print(
+                    f"  ⚠ Provider '{provider.label}' failed for {label}: "
+                    f"{raw_msg or type(exc).__name__}. "
+                    f"Failing over to '{next_label}'...",
+                    file=sys.stderr,
+                )
+    finally:
+        _active_provider_override.set(prior)
 
     # Unreachable: the loop returns on success or raises on the last provider.
     assert last_exc is not None

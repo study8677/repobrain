@@ -1,0 +1,121 @@
+"""Tests for tree-sitter multi-language semantic adapter."""
+from __future__ import annotations
+
+from pathlib import Path
+
+from repobrain_engine.hub.knowledge_graph import build_knowledge_graph
+from repobrain_engine.hub.language_adapters import get_language_adapter
+from repobrain_engine.hub.language_adapters.treesitter_adapter import TreeSitterLanguageAdapter
+from repobrain_engine.hub.scanner import full_scan
+from repobrain_engine.hub.semantic_index import analyze_source_file
+
+
+def test_rust_adapter_extracts_symbols_imports_entrypoints_and_graph_edges(tmp_path: Path) -> None:
+    (tmp_path / "src" / "flags").mkdir(parents=True)
+    hiargs = tmp_path / "src" / "flags" / "hiargs.rs"
+    hiargs.write_text(
+        "pub struct HiArgs {\n    pub threads: usize,\n}\n\n"
+        "impl HiArgs {\n    pub fn from_low_args() -> Self { Self { threads: 1 } }\n}\n",
+        encoding="utf-8",
+    )
+    main_rs = tmp_path / "src" / "main.rs"
+    main_rs.write_text(
+        "mod flags;\n"
+        "use crate::flags::hiargs::HiArgs;\n\n"
+        "pub trait Matcher { fn is_match(&self) -> bool; }\n\n"
+        "fn main() { let _ = HiArgs::from_low_args(); }\n",
+        encoding="utf-8",
+    )
+
+    assert isinstance(get_language_adapter(main_rs), TreeSitterLanguageAdapter)
+    sem = analyze_source_file(tmp_path, main_rs)
+    assert sem.adapter_name == "tree-sitter"
+    assert sem.language == "Rust"
+    assert "main" in sem.entrypoints
+    sym_kinds = {s.name: s.kind for s in sem.symbols}
+    assert sym_kinds["Matcher"] == "interface"
+    assert sym_kinds["main"] == "function"
+    assert any("flags::hiargs" in imp for imp in sem.imports)
+
+    hi_sem = analyze_source_file(tmp_path, hiargs)
+    hi_syms = {s.name: (s.kind, s.receiver) for s in hi_sem.symbols}
+    assert hi_syms["HiArgs"] == ("struct", None)
+    assert hi_syms["from_low_args"] == ("method", "HiArgs")
+
+    graph = build_knowledge_graph(tmp_path, full_scan(tmp_path))
+    assert graph["summary"]["generic_fallback_file_count"] == 0
+    assert any(e["type"] == "defines" and "Matcher" in e["to"] for e in graph["edges"])
+
+
+def test_java_cpp_csharp_ruby_kotlin_extract_symbols_and_imports(tmp_path: Path) -> None:
+    samples = {
+        "src/App.java": (
+            "package com.acme.app;\n"
+            "import com.acme.core.Service;\n"
+            "public class App {\n"
+            "    public static void main(String[] args) {}\n"
+            "}\n",
+            "Java",
+            {"App", "main"},
+            "com.acme.core.Service",
+            True,
+        ),
+        "src/engine.cpp": (
+            '#include "engine.h"\n'
+            "namespace core {\n"
+            "class Runner { public: void start() {} };\n"
+            "}\n"
+            "int main() { return 0; }\n",
+            "C++",
+            {"Runner", "start", "main"},
+            "engine.h",
+            True,
+        ),
+        "src/UserService.cs": (
+            "using System;\n"
+            "namespace Demo {\n"
+            "    public interface IRepo {}\n"
+            "    public class UserService { public void Run() {} }\n"
+            "}\n",
+            "C#",
+            {"IRepo", "UserService", "Run"},
+            "System",
+            False,
+        ),
+        "lib/worker.rb": (
+            'require_relative "helper"\n'
+            "module App\n"
+            "  class Worker\n"
+            "    def perform; end\n"
+            "  end\n"
+            "end\n",
+            "Ruby",
+            {"App", "Worker", "perform"},
+            "helper",
+            False,
+        ),
+        "src/Main.kt": (
+            "package com.demo\n"
+            "import com.demo.Util\n"
+            "class Engine { fun run() {} }\n"
+            "fun main() {}\n",
+            "Kotlin",
+            {"Engine", "run", "main"},
+            "com.demo.Util",
+            True,
+        ),
+    }
+
+    for rel, (code, expected_lang, expected_syms, expected_imp, has_main) in samples.items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(code, encoding="utf-8")
+        sem = analyze_source_file(tmp_path, path)
+        assert sem.adapter_name == "tree-sitter", rel
+        assert sem.language == expected_lang, rel
+        names = {s.name for s in sem.symbols}
+        assert expected_syms <= names, (rel, names)
+        assert any(expected_imp in imp for imp in sem.imports), (rel, sem.imports)
+        if has_main:
+            assert "main" in sem.entrypoints, rel
+        assert sem.parse_error is None, rel

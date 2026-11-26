@@ -272,6 +272,8 @@ def _init_git_repo(target_path: Path) -> None:
             check=True,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
     except subprocess.CalledProcessError as exc:
         raise OSError(f"git init failed: {exc.stderr.strip()}") from exc

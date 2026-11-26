@@ -13,7 +13,18 @@ def format_refresh_result(status: RefreshStatus) -> str:
             action = "Continuation of the previous refresh"
         else:
             action = "Full build" if status.mode == "full" else "Incremental update"
-        return f"Knowledge base updated: {action} completed."
+        summary = f"Knowledge base updated: {action} completed."
+        metrics: list[str] = []
+        if status.duration_seconds > 0:
+            metrics.append(f"{status.duration_seconds:.1f}s")
+        if status.token_usage.total_tokens > 0:
+            metrics.append(
+                f"{status.token_usage.total_tokens:,} tokens "
+                f"(in={status.token_usage.input_tokens:,}, out={status.token_usage.output_tokens:,})"
+            )
+        if metrics:
+            return f"{summary} ({', '.join(metrics)})"
+        return summary
 
     if status.overall_status == "unresolved":
         message = "Knowledge base was not changed: incremental impact remains unresolved."

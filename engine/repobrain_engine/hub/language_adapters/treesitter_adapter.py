@@ -1,0 +1,544 @@
+"""Tree-sitter backed semantic adapter for multi-language repositories.
+
+Covers Rust, Java, C, C++, C#, Ruby, Kotlin, PHP, and Swift using
+``tree-sitter-language-pack`` so knowledge graphs, module grouping, and
+signature summaries work accurately beyond Python/Go/TypeScript.
+"""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+
+from repobrain_engine.hub.language_adapters.base import FileSemantics, SymbolDef
+
+_SUFFIX_TO_SPEC: dict[str, tuple[str, str]] = {
+    ".rs": ("rust", "Rust"),
+    ".java": ("java", "Java"),
+    ".c": ("c", "C"),
+    ".h": ("c", "C"),
+    ".cpp": ("cpp", "C++"),
+    ".cc": ("cpp", "C++"),
+    ".cxx": ("cpp", "C++"),
+    ".hpp": ("cpp", "C++"),
+    ".hh": ("cpp", "C++"),
+    ".hxx": ("cpp", "C++"),
+    ".cs": ("csharp", "C#"),
+    ".rb": ("ruby", "Ruby"),
+    ".kt": ("kotlin", "Kotlin"),
+    ".kts": ("kotlin", "Kotlin"),
+    ".php": ("php", "PHP"),
+    ".swift": ("swift", "Swift"),
+}
+
+_IDENTIFIER_NODE_TYPES = frozenset({
+    "identifier",
+    "type_identifier",
+    "simple_identifier",
+    "constant",
+    "name",
+    "field_identifier",
+})
+
+
+def is_treesitter_available() -> bool:
+    """Return True if ``tree-sitter-language-pack`` is importable."""
+    try:
+        import tree_sitter_language_pack  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+def _node_text(node: Any, source_bytes: bytes) -> str:
+    return source_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+
+
+def _first_line(node: Any, source_bytes: bytes) -> str:
+    text = _node_text(node, source_bytes).strip()
+    first = text.splitlines()[0].strip() if text else ""
+    return first[:160]
+
+
+def _find_child_name(node: Any, source_bytes: bytes) -> str | None:
+    name_node = node.child_by_field_name("name")
+    if name_node is not None:
+        return _node_text(name_node, source_bytes).strip()
+    declarator = node.child_by_field_name("declarator")
+    if declarator is not None:
+        return _extract_c_declarator_name(declarator, source_bytes)
+    for child in node.children:
+        if child.type in _IDENTIFIER_NODE_TYPES:
+            return _node_text(child, source_bytes).strip()
+    return None
+
+
+def _extract_c_declarator_name(node: Any, source_bytes: bytes) -> str | None:
+    """Walk nested C/C++ declarators to recover the defined function/symbol name."""
+    if node.type in {"identifier", "field_identifier", "qualified_identifier", "destructor_name"}:
+        text = _node_text(node, source_bytes).strip()
+        return text.rsplit("::", 1)[-1] if "::" in text else text
+    inner = node.child_by_field_name("declarator")
+    if inner is not None:
+        found = _extract_c_declarator_name(inner, source_bytes)
+        if found:
+            return found
+    for child in node.children:
+        if child.type in {
+            "identifier",
+            "field_identifier",
+            "qualified_identifier",
+            "function_declarator",
+            "pointer_declarator",
+            "reference_declarator",
+        }:
+            found = _extract_c_declarator_name(child, source_bytes)
+            if found:
+                return found
+    return None
+
+
+def _has_real_syntax_error(node: Any, ts_lang: str) -> bool:
+    """Return True if *node* contains a genuine syntax error.
+
+    Some Kotlin tree-sitter grammar builds emit a benign missing
+    ``_automatic_semicolon`` token inside valid single-line class/block
+    declarations (e.g. ``class Engine { fun run() {} }``). Ignore only that
+    specific missing-semicolon artifact while still surfacing all ``ERROR``
+    nodes and every other missing token.
+    """
+    if not getattr(node, "has_error", False):
+        return False
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if getattr(current, "is_error", False) or current.type == "ERROR":
+            return True
+        if getattr(current, "is_missing", False):
+            if not (ts_lang == "kotlin" and current.type == "_automatic_semicolon"):
+                return True
+            continue
+        for child in getattr(current, "children", ()):
+            if getattr(child, "has_error", False) or getattr(child, "is_missing", False) or getattr(child, "is_error", False):
+                stack.append(child)
+    return False
+
+
+def _dedupe(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        clean = item.strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out
+
+
+class TreeSitterLanguageAdapter:
+    """Semantic language adapter backed by ``tree-sitter-language-pack``."""
+
+    name = "tree-sitter"
+    supported_suffixes: frozenset[str] = frozenset(_SUFFIX_TO_SPEC)
+
+    def analyze(
+        self,
+        workspace: Path,
+        abs_path: Path,
+        rel_path: str,
+        content: str,
+    ) -> FileSemantics:
+        del workspace
+        suffix = abs_path.suffix.lower()
+        ts_lang, language_label = _SUFFIX_TO_SPEC[suffix]
+
+        from tree_sitter_language_pack import get_parser
+
+        # Create a fresh Parser per call for thread safety under asyncio.to_thread;
+        # Language grammars are cached internally by tree_sitter_language_pack.
+        parser = get_parser(ts_lang)
+        source_bytes = content.encode("utf-8", errors="replace")
+        tree = parser.parse(source_bytes)
+        root = tree.root_node
+
+        package_name: str | None = None
+        imports: list[str] = []
+        symbols: list[SymbolDef] = []
+        entrypoints: list[str] = []
+
+        package_box: list[str | None] = [None]
+        self._walk(
+            root,
+            ts_lang=ts_lang,
+            source_bytes=source_bytes,
+            rel_path=rel_path,
+            imports=imports,
+            symbols=symbols,
+            entrypoints=entrypoints,
+            package_box=package_box,
+            owner=None,
+        )
+        package_name = package_box[0]
+
+        is_test = self._is_test_file(rel_path, abs_path.name)
+        package_identity, provided_modules = self._derive_module_identities(
+            ts_lang=ts_lang,
+            rel_path=rel_path,
+            package_name=package_name,
+            symbols=symbols,
+        )
+        normalized_imports = _dedupe(
+            self._normalize_imports(ts_lang=ts_lang, rel_path=rel_path, raw_imports=imports)
+        )
+        signature_summary = self._build_signature_summary(
+            rel_path=rel_path,
+            language=language_label,
+            package_name=package_name,
+            symbols=symbols,
+            content=content,
+        )
+        parse_error = (
+            f"tree-sitter reported syntax errors in {rel_path}"
+            if _has_real_syntax_error(root, ts_lang)
+            else None
+        )
+
+        return FileSemantics(
+            rel_path=rel_path,
+            language=language_label,
+            adapter_name=self.name,
+            package_name=package_name,
+            package_identity=package_identity,
+            module_name=package_identity,
+            provided_modules=_dedupe(provided_modules),
+            imports=normalized_imports,
+            symbols=symbols,
+            entrypoints=_dedupe(entrypoints),
+            is_test_file=is_test,
+            test_targets=[package_identity] if is_test and package_identity else [],
+            signature_summary=signature_summary,
+            parse_error=parse_error,
+        )
+
+    def _walk(
+        self,
+        node: Any,
+        *,
+        ts_lang: str,
+        source_bytes: bytes,
+        rel_path: str,
+        imports: list[str],
+        symbols: list[SymbolDef],
+        entrypoints: list[str],
+        package_box: list[str | None],
+        owner: str | None,
+    ) -> None:
+        ntype = node.type
+
+        # --- Package / namespace declarations ---
+        if ntype in {"package_declaration", "package_header", "namespace_declaration", "namespace_definition"}:
+            pkg = self._extract_package_name(node, source_bytes)
+            if pkg and package_box[0] is None:
+                package_box[0] = pkg
+
+        # --- Imports / includes / requires ---
+        if ntype in {
+            "use_declaration",
+            "import_declaration",
+            "import_header",
+            "using_directive",
+            "preproc_include",
+            "namespace_use_declaration",
+        }:
+            imports.extend(self._extract_imports(ts_lang, node, source_bytes))
+            return
+        if ts_lang == "ruby" and ntype == "call":
+            req = self._extract_ruby_require(node, source_bytes)
+            if req:
+                imports.append(req)
+                return
+
+        # --- Rust impl blocks establish receiver context for nested methods ---
+        if ts_lang == "rust" and ntype == "impl_item":
+            type_node = node.child_by_field_name("type")
+            impl_owner = _node_text(type_node, source_bytes).strip() if type_node is not None else owner
+            for child in node.children:
+                self._walk(
+                    child,
+                    ts_lang=ts_lang,
+                    source_bytes=source_bytes,
+                    rel_path=rel_path,
+                    imports=imports,
+                    symbols=symbols,
+                    entrypoints=entrypoints,
+                    package_box=package_box,
+                    owner=impl_owner,
+                )
+            return
+
+        # --- Type / container declarations ---
+        type_kind = self._classify_type_node(ts_lang, ntype, node, source_bytes)
+        if type_kind is not None:
+            name = _find_child_name(node, source_bytes)
+            if name:
+                qualified = f"{owner}.{name}" if owner else name
+                symbols.append(
+                    SymbolDef(
+                        name=name,
+                        kind=type_kind,
+                        qualified_name=qualified,
+                        line=node.start_point[0] + 1,
+                        signature=_first_line(node, source_bytes),
+                        receiver=owner,
+                    )
+                )
+                next_owner = qualified
+            else:
+                next_owner = owner
+            for child in node.children:
+                self._walk(
+                    child,
+                    ts_lang=ts_lang,
+                    source_bytes=source_bytes,
+                    rel_path=rel_path,
+                    imports=imports,
+                    symbols=symbols,
+                    entrypoints=entrypoints,
+                    package_box=package_box,
+                    owner=next_owner,
+                )
+            return
+
+        # --- Function / method declarations ---
+        if ntype in {
+            "function_item",
+            "function_definition",
+            "function_declaration",
+            "method_declaration",
+            "method",
+            "singleton_method",
+        }:
+            name = _find_child_name(node, source_bytes)
+            if name:
+                is_method = owner is not None or ntype in {"method_declaration", "singleton_method"}
+                kind = "method" if is_method else "function"
+                is_entry = name == "main"
+                if is_entry:
+                    entrypoints.append(name)
+                symbols.append(
+                    SymbolDef(
+                        name=name,
+                        kind=kind,
+                        qualified_name=f"{owner}.{name}" if owner else name,
+                        line=node.start_point[0] + 1,
+                        signature=_first_line(node, source_bytes),
+                        receiver=owner,
+                        is_entrypoint=is_entry,
+                    )
+                )
+            return
+
+        # --- Rust mod item ---
+        if ts_lang == "rust" and ntype == "mod_item":
+            mod_name = _find_child_name(node, source_bytes)
+            if mod_name:
+                # External `mod foo;` references a sibling module file.
+                has_body = any(c.type == "declaration_list" for c in node.children)
+                if not has_body:
+                    imports.append(mod_name)
+                else:
+                    symbols.append(
+                        SymbolDef(
+                            name=mod_name,
+                            kind="module",
+                            qualified_name=f"{owner}::{mod_name}" if owner else mod_name,
+                            line=node.start_point[0] + 1,
+                            signature=_first_line(node, source_bytes),
+                            receiver=owner,
+                        )
+                    )
+
+        for child in node.children:
+            self._walk(
+                child,
+                ts_lang=ts_lang,
+                source_bytes=source_bytes,
+                rel_path=rel_path,
+                imports=imports,
+                symbols=symbols,
+                entrypoints=entrypoints,
+                package_box=package_box,
+                owner=owner,
+            )
+
+    @staticmethod
+    def _classify_type_node(ts_lang: str, ntype: str, node: Any, source_bytes: bytes) -> str | None:
+        if ntype in {"struct_item", "struct_specifier", "struct_declaration"}:
+            return "struct"
+        if ntype in {"enum_item", "enum_specifier", "enum_declaration"}:
+            return "enum"
+        if ntype in {"trait_item", "trait_declaration", "interface_declaration", "protocol_declaration"}:
+            return "interface"
+        if ntype in {"record_declaration"}:
+            return "class"
+        if ntype in {"class_declaration", "class_specifier", "class", "object_declaration"}:
+            if ts_lang == "swift":
+                text = _first_line(node, source_bytes)
+                if text.startswith("struct "):
+                    return "struct"
+                if text.startswith("enum "):
+                    return "enum"
+                if text.startswith("protocol "):
+                    return "interface"
+            return "class"
+        if ts_lang == "ruby" and ntype == "module":
+            return "module"
+        return None
+
+    @staticmethod
+    def _extract_package_name(node: Any, source_bytes: bytes) -> str | None:
+        text = _first_line(node, source_bytes)
+        match = re.match(r"^(?:package|namespace)\s+([A-Za-z0-9_.:\\]+)", text)
+        if not match:
+            return None
+        return match.group(1).rstrip(";{").strip()
+
+    @staticmethod
+    def _extract_imports(ts_lang: str, node: Any, source_bytes: bytes) -> list[str]:
+        text = _node_text(node, source_bytes).strip()
+        if ts_lang in {"c", "cpp"}:
+            match = re.search(r'#include\s*[<"]([^>"]+)[>"]', text)
+            return [match.group(1)] if match else []
+        if ts_lang == "rust":
+            body = re.sub(r"^(?:pub(?:\([^)]*\))?\s+)?use\s+", "", text).rstrip(";").strip()
+            # Expand grouped `use a::b::{c, d};` to `a::b::c`, `a::b::d` plus base `a::b`.
+            brace = re.match(r"^([A-Za-z0-9_:]+)::\{([^}]+)\}$", body)
+            if brace:
+                prefix = brace.group(1)
+                items = [part.strip().split(" as ")[0].strip() for part in brace.group(2).split(",")]
+                return [prefix, *(f"{prefix}::{it}" for it in items if it and it != "self")]
+            clean = body.split(" as ")[0].strip()
+            return [clean] if clean else []
+        if ts_lang in {"java", "kotlin"}:
+            clean = re.sub(r"^import\s+(?:static\s+)?", "", text).rstrip(";").strip()
+            clean = clean.split(" as ")[0].strip()
+            return [clean] if clean else []
+        if ts_lang == "csharp":
+            clean = re.sub(r"^using\s+(?:static\s+)?", "", text).rstrip(";").strip()
+            if "=" in clean:
+                clean = clean.split("=", 1)[1].strip()
+            return [clean] if clean else []
+        if ts_lang == "php":
+            clean = re.sub(r"^use\s+(?:function\s+|const\s+)?", "", text).rstrip(";").strip()
+            clean = clean.split(" as ")[0].strip()
+            return [clean.replace("\\", ".")] if clean else []
+        if ts_lang == "swift":
+            clean = re.sub(r"^import\s+(?:class|struct|enum|protocol|func|typealias\s+)?", "", text).strip()
+            return [clean] if clean else []
+        return []
+
+    @staticmethod
+    def _extract_ruby_require(node: Any, source_bytes: bytes) -> str | None:
+        text = _first_line(node, source_bytes)
+        match = re.match(r"""^require(?:_relative)?\s*\(?\s*['"]([^'"]+)['"]""", text)
+        return match.group(1) if match else None
+
+    @staticmethod
+    def _derive_module_identities(
+        *,
+        ts_lang: str,
+        rel_path: str,
+        package_name: str | None,
+        symbols: list[SymbolDef],
+    ) -> tuple[str | None, list[str]]:
+        rel_no_ext = rel_path.rsplit(".", 1)[0]
+        slash_id = rel_no_ext.replace("\\", "/")
+        dot_id = slash_id.replace("/", ".")
+        provided = [dot_id, slash_id, Path(rel_path).name]
+
+        if ts_lang == "rust":
+            stem = Path(rel_path).stem
+            parent_parts = [p for p in Path(rel_path).parent.parts if p not in {".", "src"}]
+            mod_parts = parent_parts if stem in {"mod", "lib", "main"} else [*parent_parts, stem]
+            if mod_parts:
+                rust_path = "::".join(mod_parts)
+                provided.extend([rust_path, f"crate::{rust_path}", mod_parts[-1]])
+                for sym in symbols:
+                    if sym.kind in {"struct", "enum", "interface", "function"}:
+                        provided.append(f"crate::{rust_path}::{sym.name}")
+                        provided.append(f"{rust_path}::{sym.name}")
+                return f"crate::{rust_path}", provided
+            return dot_id, provided
+
+        if package_name:
+            provided.append(package_name)
+            for sym in symbols:
+                if sym.kind in {"class", "interface", "enum", "struct"}:
+                    provided.append(f"{package_name}.{sym.name}")
+            return package_name, provided
+
+        return dot_id, provided
+
+    @staticmethod
+    def _normalize_imports(*, ts_lang: str, rel_path: str, raw_imports: list[str]) -> list[str]:
+        normalized: list[str] = []
+        parent = Path(rel_path).parent
+        for imp in raw_imports:
+            if not imp:
+                continue
+            normalized.append(imp)
+            if ts_lang == "rust":
+                # Also emit the parent module path for `crate::a::b::Symbol` imports.
+                parts = imp.split("::")
+                if len(parts) >= 2:
+                    normalized.append("::".join(parts[:-1]))
+                    if parts[0] in {"crate", "super", "self"} and len(parts) >= 3:
+                        normalized.append("::".join(parts[1:-1]))
+            elif ts_lang in {"c", "cpp"} and "/" not in imp and parent != Path("."):
+                normalized.append((parent / imp).as_posix())
+            elif ts_lang == "ruby" and not imp.startswith("/"):
+                if parent != Path("."):
+                    normalized.append((parent / imp).as_posix())
+        return normalized
+
+    @staticmethod
+    def _is_test_file(rel_path: str, filename: str) -> bool:
+        lower = filename.lower()
+        rel_lower = rel_path.lower().replace("\\", "/")
+        if "/tests/" in f"/{rel_lower}" or "/test/" in f"/{rel_lower}" or "/__tests__/" in f"/{rel_lower}":
+            return True
+        stem = Path(lower).stem
+        return (
+            stem.startswith("test_")
+            or stem.endswith("_test")
+            or stem.endswith("test") and filename != lower and filename.endswith(("Test.java", "Tests.java", "Test.kt", "Tests.cs", "Test.cs", "Tests.swift"))
+            or stem.endswith("_spec")
+            or ".test." in lower
+            or ".spec." in lower
+        )
+
+    @staticmethod
+    def _build_signature_summary(
+        *,
+        rel_path: str,
+        language: str,
+        package_name: str | None,
+        symbols: list[SymbolDef],
+        content: str,
+    ) -> str:
+        lines = [f"# Summary from {rel_path}", f"# language: {language}"]
+        if package_name:
+            lines.append(f"# package: {package_name}")
+        if symbols:
+            lines.append("")
+            for sym in symbols[:60]:
+                sig = sym.signature or f"{sym.kind} {sym.name}"
+                line_tag = f"  # L{sym.line}" if sym.line else ""
+                lines.append(f"- [{sym.kind}] {sig}{line_tag}")
+            return "\n".join(lines)
+        preview = [line.rstrip() for line in content.splitlines() if line.strip()][:20]
+        if preview:
+            lines.append("")
+            lines.extend(preview)
+        return "\n".join(lines)

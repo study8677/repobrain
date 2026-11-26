@@ -173,16 +173,20 @@ async def test_refresh_tool_schema_and_removed_arguments(tmp_path, monkeypatch):
     ('failed', 'full', True, 'refresh failed'),
 ])
 async def test_refresh_tool_reports_actual_result(state, mode, resumed, expected, tmp_path, monkeypatch):
-    from types import SimpleNamespace
     from repobrain_engine.hub import mcp_server, pipeline
+    from repobrain_engine.hub.contracts import RefreshStatus
     captured = []
     calls = []
     monkeypatch.setenv('CLAUDE_PLUGIN_DATA_DIR', str(tmp_path / 'logs'))
     monkeypatch.setattr(mcp_server.RepoBrainMCP, 'run', lambda self, **kwargs: captured.append(self))
     async def fake_refresh(workspace, *, full=False):
         calls.append((workspace, full))
-        return SimpleNamespace(overall_status=state, mode=mode, resumed=resumed,
-                               failures=[], impact_plan_path=None)
+        return RefreshStatus(
+            refresh_run_id='test-run',
+            overall_status=state,
+            mode=mode,
+            resumed=resumed,
+        )
     monkeypatch.setattr(pipeline, 'refresh_pipeline', fake_refresh)
     mcp_server.serve(tmp_path)
     result = await captured[0]._tool_manager.get_tool('refresh_project').fn(full=True)

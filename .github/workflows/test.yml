@@ -105,3 +105,23 @@ jobs:
 
       - name: Verify fresh install and v0.3.0 upgrade
         run: python scripts/check_clean_install.py --mode all --from-tag v0.3.0
+
+  windows-test:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install engine and CLI
+        run: |
+          python -m pip install --upgrade pip
+          pip install "./engine[dev]" ./cli
+
+      - name: Run unit tests on Windows
+        run: pytest engine/tests/ cli/tests/

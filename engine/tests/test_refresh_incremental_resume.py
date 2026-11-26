@@ -160,7 +160,8 @@ async def test_full_refresh_resume_reuses_durable_group_after_partial_failure(tm
     runner = AsyncMock(side_effect=run)
     with patch.dict("sys.modules", {"agents": _mock_agents_module(runner)}):
         first = await refresh_mod._refresh_pipeline_into_generation(tmp_path)
-        assert first.overall_status == "partial"
+        assert first.overall_status == "failed"
+        assert not (tmp_path / ".repobrain/agents/src/group_b.md").exists()
         saved = tmp_path / ".repobrain/agents/src/group_a.md"
         assert saved.read_text() == "# RefreshModule_src_group_a"
         fail_b = False

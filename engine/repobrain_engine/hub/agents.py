@@ -53,6 +53,21 @@ def create_model(settings: "Settings") -> "Union[str, HostRunnerModel]":
     """
     import os
 
+    from repobrain_engine.hub._providers import current_provider_override
+
+    override = current_provider_override()
+    if override is not None:
+        from agents.extensions.models.litellm_model import LitellmModel
+
+        # Explicitly bind the endpoint so an unrelated OPENAI_API_BASE in
+        # process env can never hijack a failover provider's API key.
+        target_base_url = override.base_url or "https://api.openai.com/v1"
+        return LitellmModel(
+            model=f"openai/{override.model}",
+            base_url=target_base_url,
+            api_key=override.api_key or None,
+        )
+
     # Custom endpoint (NVIDIA, Ollama, etc.) — route through litellm.
     # Use os.environ[…] = … (not setdefault) so settings always win.
     if settings.OPENAI_BASE_URL:

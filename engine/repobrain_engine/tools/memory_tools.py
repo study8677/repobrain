@@ -86,6 +86,8 @@ def search_memory_md(
             rg_cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if completed.returncode == 0 and completed.stdout.strip():

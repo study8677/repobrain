@@ -1,0 +1,195 @@
+"""Regression tests for P1 storage GC, hardlink cloning, version selection, and host/diff performance."""
+from __future__ import annotations
+
+import os
+from types import SimpleNamespace
+
+import pytest
+
+from repobrain_engine.hub import ask_pipeline, versions
+from repobrain_engine.hub._utils import run_git
+from repobrain_engine.hub.refresh_lifecycle import valid_artifact
+from repobrain_engine.hub.storage import (
+    atomic_write_json,
+    atomic_write_text,
+    create_generation,
+    promote_generation,
+    prune_generations,
+)
+from repobrain_engine.hub.working_context import collect_working_context
+
+
+def _git(workspace, *args: str) -> str:
+    res = run_git(list(args), cwd=workspace)
+    assert res.returncode == 0, res.stderr
+    return res.stdout.strip()
+
+
+def test_clone_generation_hardlinks_agent_docs_and_isolates_atomic_writes(tmp_path) -> None:
+    gen1 = create_generation(tmp_path, "20260101T000000000001Z-aaa", clone_active=False)
+    doc1 = gen1 / "agents" / "core.md"
+    meta1 = gen1 / "snapshot.json"
+    atomic_write_text(doc1, "# Original agent knowledge\n")
+    atomic_write_json(meta1, {"head_sha": "a" * 40})
+
+    gen2 = create_generation(tmp_path, "20260101T000000000002Z-bbb", clone_active=False, source_generation=gen1.name)
+    doc2 = gen2 / "agents" / "core.md"
+    meta2 = gen2 / "snapshot.json"
+
+    # Immutable agent doc is hardlinked (same inode); mutable JSON metadata is copied.
+    assert doc1.stat().st_ino == doc2.stat().st_ino
+    assert meta1.stat().st_ino != meta2.stat().st_ino
+
+    # Atomic write to gen2 replaces its inode without mutating gen1.
+    atomic_write_text(doc2, "# Updated agent knowledge\n")
+    assert doc1.read_text(encoding="utf-8") == "# Original agent knowledge\n"
+    assert doc2.read_text(encoding="utf-8") == "# Updated agent knowledge\n"
+    assert doc1.stat().st_ino != doc2.stat().st_ino
+
+
+def test_prune_generations_enforces_limit_and_protects_active_and_resumable(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("RB_KEEP_GENERATIONS", "2")
+    gens = []
+    for idx in range(4):
+        name = f"20260101T00000{idx}000000Z-{'a' * 12}"
+        root = create_generation(tmp_path, name, clone_active=False)
+        atomic_write_json(root / "snapshot.json", {"head_sha": f"{idx}" * 40})
+        promote_generation(tmp_path, generation=name, head_sha=f"{idx}" * 40, merkle_root="m")
+        gens.append(name)
+
+    # Create one resumable candidate and one invalidated candidate.
+    resumable = create_generation(tmp_path, "20260101T000009000000Z-res", clone_active=False)
+    atomic_write_json(resumable / "resume.json", {"schema_version": 1, "mode": "full"})
+    invalid = create_generation(tmp_path, "20260101T000008000000Z-inv", clone_active=False)
+    atomic_write_json(invalid / "resume.json", {"schema_version": 1, "invalidated": True})
+
+    removed = prune_generations(tmp_path)
+    remaining = {p.name for p in (tmp_path / ".repobrain" / "generations").iterdir()}
+
+    assert gens[3] in remaining  # active
+    assert gens[2] in remaining  # 2nd newest published
+    assert gens[0] not in remaining and gens[1] not in remaining
+    assert resumable.name in remaining
+    assert invalid.name not in remaining
+    assert invalid.name in removed
+
+
+def test_select_ask_generation_uses_single_rev_list_call(tmp_path, monkeypatch) -> None:
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.email", "test@example.com")
+    _git(tmp_path, "config", "user.name", "Test")
+    shas = []
+    for i in range(4):
+        (tmp_path / "f.py").write_text(f"x = {i}\n", encoding="utf-8")
+        _git(tmp_path, "add", "f.py")
+        _git(tmp_path, "commit", "-qm", f"c{i}")
+        shas.append(_git(tmp_path, "rev-parse", "HEAD"))
+
+    pointers = [
+        {"generation": f"gen-{i}", "head_sha": shas[i]}
+        for i in (0, 1, 2)
+    ]
+    monkeypatch.setattr(versions, "_saved_pointers", lambda ws: pointers)
+    monkeypatch.setattr(versions, "_usable", lambda ws, ptr, cfg: ptr["generation"] != "gen-2")
+
+    git_calls: list[list[str]] = []
+    real_run_git = versions.run_git
+
+    def spy_run_git(args, *, cwd, timeout=15.0):
+        git_calls.append(list(args))
+        return real_run_git(args, cwd=cwd, timeout=timeout)
+
+    monkeypatch.setattr(versions, "run_git", spy_run_git)
+
+    chosen = versions.select_ask_generation(tmp_path, shas[3], {})
+    # gen-2 was unhealthy, so gen-1 (next nearest ancestor) is chosen; only rev-list calls, zero merge-base.
+    assert chosen is not None and chosen["generation"] == "gen-1"
+    assert all(call[0] == "rev-list" for call in git_calls)
+    assert not any(call[0] == "merge-base" for call in git_calls)
+
+
+def test_prune_generations_defers_in_use_generation(tmp_path, monkeypatch) -> None:
+    from repobrain_engine.hub.storage import use_knowledge_root
+
+    monkeypatch.setenv("RB_KEEP_GENERATIONS", "1")
+    gen1 = create_generation(tmp_path, "20260101T000001000000Z-aaa", clone_active=False)
+    atomic_write_json(gen1 / "snapshot.json", {"head_sha": "1" * 40})
+    promote_generation(tmp_path, generation=gen1.name, head_sha="1" * 40, merkle_root="m1")
+
+    gen2 = create_generation(tmp_path, "20260101T000002000000Z-bbb", clone_active=False)
+    atomic_write_json(gen2 / "snapshot.json", {"head_sha": "2" * 40})
+
+    with use_knowledge_root(gen1):
+        with use_knowledge_root(gen1):
+            promote_generation(tmp_path, generation=gen2.name, head_sha="2" * 40, merkle_root="m2")
+            assert gen1.is_dir()
+        # Still held by outer reader lease
+        assert prune_generations(tmp_path) == []
+        assert gen1.is_dir()
+
+    # Once all readers release their leases, pruning removes gen1 cleanly.
+    removed = prune_generations(tmp_path)
+    assert gen1.name in removed
+    assert not gen1.exists()
+    assert not list((tmp_path / ".repobrain" / "generations").glob(".pruning-*"))
+
+
+def test_working_context_excludes_lockfiles_from_diff(tmp_path) -> None:
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.email", "test@example.com")
+    _git(tmp_path, "config", "user.name", "Test")
+    (tmp_path / "app.py").write_text("v = 1\n", encoding="utf-8")
+    (tmp_path / "package-lock.json").write_text('{"lock": 1}\n', encoding="utf-8")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-qm", "init")
+    head = _git(tmp_path, "rev-parse", "HEAD")
+
+    (tmp_path / "app.py").write_text("v = 2\n", encoding="utf-8")
+    (tmp_path / "package-lock.json").write_text('{"lock": "' + ("x" * 20000) + '"}\n', encoding="utf-8")
+
+    ctx1 = collect_working_context(tmp_path, head, head)
+    assert "v = 2" in ctx1.prompt
+    assert "x" * 500 not in ctx1.prompt
+
+    # Further edits to an already-dirty lockfile must change fingerprint even though prompt excludes it.
+    (tmp_path / "package-lock.json").write_text('{"lock": "' + ("y" * 20000) + '"}\n', encoding="utf-8")
+    ctx2 = collect_working_context(tmp_path, head, head)
+    assert ctx2.prompt == ctx1.prompt
+    assert ctx2.fingerprint != ctx1.fingerprint
+
+
+def test_valid_artifact_checks_non_empty_and_full_utf8(tmp_path) -> None:
+    empty = tmp_path / "empty.md"
+    empty.write_text("", encoding="utf-8")
+    spaces = tmp_path / "spaces.md"
+    spaces.write_text("   \n\t\n", encoding="utf-8")
+    valid = tmp_path / "ok.md"
+    valid.write_text("# Knowledge\n" + ("a" * 10000), encoding="utf-8")
+    bad_tail = tmp_path / "bad_tail.md"
+    bad_tail.write_bytes(b"# Knowledge\n" + (b"a" * 5000) + b"\xff\xfe")
+    assert valid_artifact(empty) is False
+    assert valid_artifact(spaces) is False
+    assert valid_artifact(valid) is True
+    assert valid_artifact(bad_tail) is False
+
+
+@pytest.mark.asyncio
+async def test_single_agent_doc_skips_host_routing_call(tmp_path, monkeypatch) -> None:
+    rb_dir = tmp_path / ".repobrain"
+    (rb_dir / "agents").mkdir(parents=True)
+    (rb_dir / "map.md").write_text("core: main module\n", encoding="utf-8")
+    (rb_dir / "agents" / "core.md").write_text("# Core Knowledge\nImportant details.\n", encoding="utf-8")
+
+    def unexpected_route(**kwargs):
+        pytest.fail("Single-doc project must inline without a second host CLI cold start")
+
+    monkeypatch.setattr("repobrain_engine.hub.host_runner.run_host_text_generation", unexpected_route)
+    settings = SimpleNamespace(
+        RB_HOST_RUNNER="generic",
+        RB_HOST_MODEL="",
+        RB_HOST_COMMAND="host {prompt_file}",
+        RB_HOST_OUTPUT_MODE="file",
+        RB_HOST_TIMEOUT_SECONDS=30,
+    )
+    context = await ask_pipeline._build_host_runner_agent_context(tmp_path, "How does core work?", settings)
+    assert "Important details." in context

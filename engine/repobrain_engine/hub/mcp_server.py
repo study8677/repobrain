@@ -54,42 +54,19 @@ class RepoBrainMCP(FastMCP):
         return await super().call_tool(name, arguments)
 
 
-_SECRET_PATTERNS = (
-    (
-        re.compile(r"(?i)\b([A-Z0-9_]*API_KEY)\s*=\s*([^\s,;]+)"),
-        r"\1=<redacted>",
-    ),
-    (
-        re.compile(r"(?i)(Authorization\s*:\s*)(?:Bearer\s+)?([^\s,;]+)"),
-        r"\1<redacted>",
-    ),
-    (re.compile(r"(?i)\bBearer\s+([A-Za-z0-9._~+/=-]+)"), "Bearer <redacted>"),
-    (re.compile(r"\bsk-[A-Za-z0-9][A-Za-z0-9._-]{6,}"), "sk-<redacted>"),
-    (re.compile(r"\bAIza[0-9A-Za-z_-]{6,}"), "AIza<redacted>"),
-)
-
-
-def _redact_secrets(value: object) -> str:
-    """Redact common API key and authorization token patterns."""
-    text = str(value)
-    for pattern, replacement in _SECRET_PATTERNS:
-        text = pattern.sub(replacement, text)
-    return text
+from repobrain_engine.hub._utils import redact_secrets as _redact_secrets
 
 
 def _package_version() -> str:
     """Return the installed engine package version when available."""
+    from importlib.metadata import PackageNotFoundError, version
+
     try:
-        from importlib.metadata import PackageNotFoundError, version
-
         return version("repobrain-engine")
-    except Exception:
-        try:
-            from repobrain_engine import __version__
+    except PackageNotFoundError:
+        from repobrain_engine import __version__
 
-            return __version__
-        except Exception:
-            return "unknown"
+        return __version__
 
 
 def _mcp_log_path() -> Path:
@@ -240,12 +217,9 @@ async def _maybe_upgrade_via_roots(ctx) -> None:
     print(f"[rb-mcp] upgrading workspace via MCP roots: {_active_workspace} → {new_workspace}", file=sys.stderr)
     _active_workspace = new_workspace
     os.environ["WORKSPACE_PATH"] = str(new_workspace)
-    try:
-        from repobrain_engine.config import reset_settings
+    from repobrain_engine.config import reset_settings
 
-        reset_settings()
-    except Exception:  # noqa: BLE001
-        pass
+    reset_settings()
 
 
 def serve(workspace: Path) -> None:

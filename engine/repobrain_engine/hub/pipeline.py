@@ -29,7 +29,6 @@ from repobrain_engine.hub.ask_pipeline import (  # noqa: F401
     _is_structure_query,
     _build_graph_skill_context,
     _build_retrieval_semantic_answer,
-    _build_timeout_fallback_answer,
     _iter_python_files,
     _iter_shell_files,
     _extract_identifiers,

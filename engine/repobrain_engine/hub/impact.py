@@ -209,10 +209,12 @@ async def run_impact_planner(
     raw = payload.get("decisions", [])
     parsed: dict[str, ImpactDecision] = {}
     allowed = {candidate.group_id for candidate in candidates}
+    from pydantic import ValidationError
+
     for item in raw if isinstance(raw, list) else []:
         try:
             decision = ImpactDecision.model_validate(item)
-        except Exception:
+        except ValidationError:
             continue
         if decision.group_id not in allowed:
             continue

@@ -99,6 +99,10 @@ async def execute_affected_groups(
         except Exception as exc:
             await persist(group_id, "failed", str(exc))
             raise
+        async with write_lock:
+            from repobrain_engine.hub.refresh_pipeline import _record_stage_usage
+
+            _record_stage_usage(status, "module_docs", result)
         content = str(result.final_output).strip()
         if not content:
             await persist(group_id, "failed", "empty knowledge output")
@@ -155,9 +159,9 @@ def render_incremental_map(root: Path, snapshot: Mapping[str, object]) -> None:
                 "summary": summary[:500],
             }
         )
-    (root / "map_entries.json").write_text(
+    atomic_write_text(
+        root / "map_entries.json",
         json.dumps(entries, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
     )
     lines = ["# Module Map", ""]
     for entry in entries:

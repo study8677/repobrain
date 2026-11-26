@@ -1,0 +1,399 @@
+"""Context building, routing parsing, and health notices for the ask pipeline."""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+from pathlib import Path
+
+from repobrain_engine.hub.storage import control_root, knowledge_root, read_current_pointer
+from repobrain_engine.hub.working_context import current_working_context
+
+logger = logging.getLogger(__name__)
+
+
+def _iter_agent_docs(agents_dir: Path) -> list[tuple[str, Path]]:
+    """Return readable agent.md document labels and paths."""
+    docs: list[tuple[str, Path]] = []
+    for item in sorted(agents_dir.iterdir(), key=lambda path: path.name):
+        if item.is_file() and item.suffix == ".md":
+            docs.append((item.name, item))
+        elif item.is_dir() and not item.name.startswith("."):
+            for md_file in sorted(item.glob("*.md")):
+                docs.append((f"{item.name}/{md_file.name}", md_file))
+    return docs
+
+
+def _structured_artifacts_available(workspace: Path) -> bool:
+    """Return whether agent.md routing and knowledge artifacts exist."""
+    rb_dir = knowledge_root(workspace)
+    agents_dir = rb_dir / "agents"
+    if not ((rb_dir / "map.md").is_file() and agents_dir.is_dir()):
+        return False
+    return (
+        any(agents_dir.glob("*.md"))
+        or any(d.is_dir() for d in agents_dir.iterdir() if not d.name.startswith("."))
+    )
+
+
+def _prepend_workspace_health_notices(workspace: Path, answer: str) -> str:
+    """Add non-blocking workspace health notices before an ask answer."""
+    notices = _build_workspace_health_notices(workspace)
+    if not notices:
+        return answer
+    return "\n".join(notices + [answer])
+
+
+def _build_workspace_health_notices(workspace: Path) -> list[str]:
+    """Return staleness/degradation notices for existing knowledge artifacts."""
+    notices: list[str] = []
+    behind_count = _get_refresh_commit_lag(workspace)
+    if behind_count and behind_count > 0 and not current_working_context().notice:
+        notices.append(
+            "⚠ Knowledge base is "
+            f"{behind_count} commit(s) behind HEAD -- consider running "
+            "rb-refresh."
+        )
+
+    degraded_modules = _load_degraded_status_modules(workspace)
+    if degraded_modules:
+        notices.append(
+            "⚠ Knowledge base has partial/failed module knowledge for: "
+            f"{', '.join(degraded_modules)}."
+        )
+    return notices
+
+
+def _get_refresh_commit_lag(workspace: Path) -> int | None:
+    """Return commits between last refresh SHA and HEAD, or None on failure."""
+    # An ask may pin a historical generation while current.json still refers
+    # to the last refresh on another branch. Use the selected snapshot first.
+    from repobrain_engine.hub.refresh_lifecycle import read_json_object
+
+    snapshot = read_json_object(knowledge_root(workspace) / "snapshot.json")
+    if snapshot and snapshot.get("head_sha"):
+        return _count_commit_lag(workspace, str(snapshot["head_sha"]))
+    pointer = read_current_pointer(workspace)
+    if pointer is not None:
+        last_sha = str(pointer.get("head_sha", "")).strip()
+        if not last_sha:
+            return None
+        return _count_commit_lag(workspace, last_sha)
+
+    sha_path = workspace / ".repobrain" / ".last_refresh_sha"
+    try:
+        last_sha = sha_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not last_sha:
+        return None
+
+    return _count_commit_lag(workspace, last_sha)
+
+
+def _count_commit_lag(workspace: Path, last_sha: str) -> int | None:
+    """Count commits between ``last_sha`` and HEAD."""
+    from repobrain_engine.hub._utils import run_git
+
+    try:
+        result = run_git(["rev-list", "--count", f"{last_sha}..HEAD"], cwd=workspace)
+    except (FileNotFoundError, OSError):
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        return int(result.stdout.strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _load_degraded_status_modules(workspace: Path) -> list[str]:
+    """Return modules marked partial/failed in status.json, if readable."""
+    status_path = knowledge_root(workspace) / "status.json"
+    try:
+        payload = json.loads(status_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError):
+        return []
+    modules = payload.get("modules")
+    if not isinstance(modules, dict):
+        return []
+    degraded = [
+        str(module)
+        for module, state in modules.items()
+        if state in {"partial", "failed"}
+    ]
+    return sorted(degraded)
+
+
+def _parse_router_output(output: str) -> list[str]:
+    """Parse the Router agent's structured output.
+
+    Expected format::
+
+        MODULES: module1, module2
+
+    Falls back to treating each line as a module name if the format
+    is not recognized (backward compatible with old Router output).
+    """
+    modules: list[str] = []
+
+    for line in output.splitlines():
+        stripped = line.strip()
+        if stripped.upper().startswith("MODULES:"):
+            raw = stripped[len("MODULES:"):].strip()
+            modules = [m.strip().strip("`*") for m in raw.split(",") if m.strip()]
+
+    # Fallback: if no MODULES: line found, treat each line as a module name
+    if not modules:
+        modules = [
+            line.strip().strip("- *`#")
+            for line in output.strip().splitlines()
+            if line.strip()
+        ]
+
+    return modules
+
+
+def _match_to_known_modules(
+    raw_names: list[str],
+    known: set[str],
+) -> list[str]:
+    """Match LLM-output module names to known module identifiers.
+
+    Tries exact match first, then case-insensitive, then substring
+    containment. Deduplicates and preserves order (up to 3).
+    """
+    matched: list[str] = []
+    seen: set[str] = set()
+    known_lower = {k.lower(): k for k in known}
+
+    for raw in raw_names:
+        if len(matched) >= 3:
+            break
+        clean = re.sub(r"\s*\(.*?\)\s*", "", raw).strip().strip("- *`#:.")
+        if not clean:
+            continue
+
+        # 1. Exact match
+        if clean in known and clean not in seen:
+            matched.append(clean)
+            seen.add(clean)
+            continue
+
+        # 2. Case-insensitive match
+        lower = clean.lower()
+        if lower in known_lower and known_lower[lower] not in seen:
+            matched.append(known_lower[lower])
+            seen.add(known_lower[lower])
+            continue
+
+        # 3. Substring: find known modules whose name is contained
+        #    in the raw output or vice versa
+        for k in sorted(known, key=len, reverse=True):
+            if k in seen:
+                continue
+            if k.lower() in lower or lower in k.lower():
+                matched.append(k)
+                seen.add(k)
+                break
+
+    return matched
+
+
+def _load_project_context(
+    rb_dir: Path,
+    map_content: str = "",
+    max_chars: int | None = None,
+) -> str:
+    """Load project-level docs (conventions, registry, map, etc.) into a single
+    labelled section to be injected alongside per-module knowledge.
+    """
+    if max_chars is None:
+        try:
+            max_chars = int(os.environ.get("RB_ASK_PROJECT_CTX_MAX_CHARS", "15000"))
+        except ValueError:
+            max_chars = 15000
+    if max_chars <= 0:
+        return ""
+
+    per_source_cap = max(1000, max_chars // 3)
+    budget = max_chars
+    parts: list[str] = []
+
+    def _push(label: str, content: str) -> None:
+        nonlocal budget
+        if budget <= 0 or not content or not content.strip():
+            return
+        chunk = content[: min(per_source_cap, budget)]
+        parts.append(f"### {label}\n{chunk}")
+        budget -= len(chunk)
+
+    file_sources: list[tuple[str, Path]] = [
+        ("Project Conventions (.repobrain/conventions.md)", rb_dir / "conventions.md"),
+        ("Document Index (.repobrain/document_index.md)", rb_dir / "document_index.md"),
+    ]
+    for label, path in file_sources:
+        if budget <= 0:
+            break
+        if not path.is_file():
+            continue
+        try:
+            _push(label, path.read_text(encoding="utf-8"))
+        except OSError:
+            continue
+
+    if budget > 0 and map_content.strip():
+        _push("Module Map (.repobrain/map.md)", map_content)
+
+    file_sources_after_map: list[tuple[str, Path]] = [
+        ("Module Registry (.repobrain/module_registry.md)", rb_dir / "module_registry.md"),
+        ("Project Structure (.repobrain/structure.md)", rb_dir / "structure.md"),
+    ]
+    for label, path in file_sources_after_map:
+        if budget <= 0:
+            break
+        if not path.is_file():
+            continue
+        try:
+            _push(label, path.read_text(encoding="utf-8"))
+        except OSError:
+            continue
+
+    if not parts:
+        return ""
+    return "## Project Context (project-wide reference docs)\n\n" + "\n\n".join(parts)
+
+
+def _prepend_reader_failure_banner(answer: str, failed_modules: list[str]) -> str:
+    """Keep ask-time coverage gaps visible even if synthesis omits them."""
+    if not failed_modules:
+        return answer
+    banner = (
+        "> ⚠ Partial answer: could not obtain findings for module(s): "
+        f"{', '.join(failed_modules)}. The answer may not cover these modules; "
+        "retry the question.\n\n"
+    )
+    return banner + answer
+
+
+def _read_context_file(path: Path, label: str) -> str | None:
+    """Read a context file and wrap it with a label for prompt injection."""
+    if not path.exists() or not path.is_file():
+        return None
+
+    try:
+        content = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+    if not content:
+        return None
+
+    return f"--- {label} ---\n{content}"
+
+
+def _build_ask_context(workspace: Path, question: str = "") -> str:
+    """Collect project context for Q&A with structure-first priority."""
+    live_context = current_working_context().prompt
+    context_parts: list[str] = [live_context] if live_context else []
+    max_chars = int(os.environ.get("RB_ASK_CONTEXT_MAX_CHARS", "30000"))
+
+    prioritized_sources = [
+        (knowledge_root(workspace) / "structure.md", ".repobrain/structure.md"),
+        (knowledge_root(workspace) / "conventions.md", ".repobrain/conventions.md"),
+        (knowledge_root(workspace) / "knowledge_graph.md", ".repobrain/knowledge_graph.md"),
+        (knowledge_root(workspace) / "rules.md", ".repobrain/rules.md"),
+        (control_root(workspace) / "decisions" / "log.md", ".repobrain/decisions/log.md"),
+        (workspace / "CONTEXT.md", "CONTEXT.md"),
+        (workspace / "AGENTS.md", "AGENTS.md"),
+        (knowledge_root(workspace) / "document_index.md", ".repobrain/document_index.md"),
+        (knowledge_root(workspace) / "data_overview.md", ".repobrain/data_overview.md"),
+        (knowledge_root(workspace) / "media_manifest.md", ".repobrain/media_manifest.md"),
+    ]
+
+    if question:
+        q_lower = question.lower()
+        boost_keywords = {
+            "media": "media_manifest",
+            "image": "media_manifest",
+            "video": "media_manifest",
+            "data": "data_overview",
+            "csv": "data_overview",
+            "json": "data_overview",
+            "document": "document_index",
+            "doc": "document_index",
+            "readme": "document_index",
+        }
+        boosted: set[str] = set()
+        for kw, label_fragment in boost_keywords.items():
+            if kw in q_lower:
+                boosted.add(label_fragment)
+        if boosted:
+            top: list[tuple[Path, str]] = []
+            rest: list[tuple[Path, str]] = []
+            for entry in prioritized_sources:
+                if any(b in entry[1] for b in boosted):
+                    top.append(entry)
+                else:
+                    rest.append(entry)
+            prioritized_sources = top + rest
+
+    for path, label in prioritized_sources:
+        rendered = _read_context_file(path, label)
+        if rendered:
+            if sum(len(p) for p in context_parts) + len(rendered) > max_chars:
+                break
+            context_parts.append(rendered)
+
+    memory_dir = control_root(workspace) / "memory"
+    if memory_dir.exists():
+        for memory_file in sorted(memory_dir.glob("*.md")):
+            rendered = _read_context_file(
+                memory_file,
+                f".repobrain/memory/{memory_file.name}",
+            )
+            if rendered:
+                if sum(len(p) for p in context_parts) + len(rendered) > max_chars:
+                    break
+                context_parts.append(rendered)
+
+    return "\n\n".join(context_parts) if context_parts else "(no context available)"
+
+
+def _is_structure_query(question: str) -> bool:
+    """Heuristic for topology/structure/dependency style questions."""
+    q = question.lower()
+    keywords = {
+        "依赖", "关系", "调用", "结构", "拓扑", "子图", "知识图谱", "谁调用", "路径",
+        "dependency", "dependencies", "relation", "relations", "calls", "called by",
+        "graph", "topology", "structure", "ownership", "impact",
+    }
+    return any(k in q for k in keywords)
+
+
+def _build_graph_skill_context(workspace: Path, question: str) -> str | None:
+    """Invoke Graph Skill and convert output to prompt-ready context block."""
+    from repobrain_engine.skills.loader import load_skills
+
+    tools: dict = {}
+    load_skills(tools)
+    query_graph = tools.get("query_graph")
+    if not callable(query_graph):
+        return None
+
+    try:
+        result = query_graph(question, max_hops=2, workspace=str(workspace))
+    except (OSError, ValueError, RuntimeError) as exc:
+        logger.warning("ask: graph skill query failed: %s", exc)
+        return None
+
+    max_chars = int(os.environ.get("RB_GRAPH_CONTEXT_MAX_CHARS", "8000"))
+    max_chars = max(1000, max_chars)
+
+    if isinstance(result, dict):
+        payload = json.dumps(result, ensure_ascii=False, indent=2)
+        if len(payload) > max_chars:
+            payload = payload[:max_chars] + "\n... [truncated by RB_GRAPH_CONTEXT_MAX_CHARS]"
+        return "--- graph_skill_context ---\n" + payload
+    return f"--- graph_skill_context ---\n{result}"

@@ -5,6 +5,7 @@ import re
 import subprocess
 from pathlib import Path
 
+from repobrain_engine.hub._utils import run_git
 from repobrain_engine.hub.refresh_lifecycle import load_baseline, read_json_object
 from repobrain_engine.hub.storage import (
     GENERATION_SCHEMA_VERSION, control_root, read_current_pointer,
@@ -14,10 +15,7 @@ from repobrain_engine.hub.storage import (
 def workspace_head(workspace: Path) -> str | None:
     """Return a full commit id, or None outside a committed Git workspace."""
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=workspace, capture_output=True,
-            text=True, check=False, timeout=5,
-        )
+        result = run_git(["rev-parse", "HEAD"], cwd=workspace, timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         return None
     value = result.stdout.strip()
@@ -105,11 +103,44 @@ def is_ancestor(workspace: Path, saved_head: str, head_sha: str) -> bool:
     """Accept only a commit on the current history, including HEAD itself."""
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", saved_head):
         return False
-    result = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", saved_head, head_sha],
-        cwd=workspace, capture_output=True, check=False, timeout=5,
-    )
+    result = run_git(["merge-base", "--is-ancestor", saved_head, head_sha], cwd=workspace, timeout=5)
     return result.returncode == 0
+
+
+_COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_ANCESTOR_SCAN_LIMIT = 5000
+
+
+def _ancestor_distances(workspace: Path, head_sha: str, candidates: set[str]) -> dict[str, int]:
+    """Resolve ancestor candidates and compute true ``saved_head..head_sha`` commit counts.
+
+    Uses a single ``git rev-list`` scan to filter out non-ancestors (sibling
+    branches) in O(1), then measures exact ``rev-list --count`` for each
+    confirmed ancestor so merge-heavy histories rank candidates accurately.
+    """
+    if not candidates:
+        return {}
+    confirmed_ancestors: set[str] = set()
+    scan = run_git(["rev-list", f"--max-count={_ANCESTOR_SCAN_LIMIT}", head_sha], cwd=workspace, timeout=10)
+    if scan.returncode == 0:
+        lines = scan.stdout.splitlines()
+        reachable = set(lines)
+        confirmed_ancestors.update(candidates & reachable)
+        if len(lines) >= _ANCESTOR_SCAN_LIMIT:
+            for saved_head in candidates - confirmed_ancestors:
+                if is_ancestor(workspace, saved_head, head_sha):
+                    confirmed_ancestors.add(saved_head)
+    else:
+        for saved_head in candidates:
+            if is_ancestor(workspace, saved_head, head_sha):
+                confirmed_ancestors.add(saved_head)
+
+    distances: dict[str, int] = {}
+    for saved_head in confirmed_ancestors:
+        distance = run_git(["rev-list", "--count", f"{saved_head}..{head_sha}"], cwd=workspace, timeout=5)
+        if distance.returncode == 0:
+            distances[saved_head] = int(distance.stdout.strip())
+    return distances
 
 
 def select_ask_generation(workspace: Path, head_sha: str, config: dict) -> dict | None:
@@ -118,29 +149,41 @@ def select_ask_generation(workspace: Path, head_sha: str, config: dict) -> dict 
     Unlike refresh selection, damage to an unrelated active generation does
     not prevent using a healthy ancestor for a read-only question.
     """
-    exact = find_exact_generation(workspace, head_sha, config)
-    if exact is not None:
-        return exact
     pointers = _saved_pointers(workspace)
-    best: tuple[int, dict] | None = None
+    if not pointers:
+        return None
+
+    # 1. Exact commit matches first (zero extra git subprocesses).
+    other_candidates: list[tuple[str, dict]] = []
     for pointer in pointers:
         saved_head = pointer.get("head_sha")
-        if not isinstance(saved_head, str) or not re.fullmatch(
-            r"[0-9a-f]{40}|[0-9a-f]{64}", saved_head,
-        ):
-            continue
-        if not _usable(workspace, pointer, config):
+        if not isinstance(saved_head, str) or not _COMMIT_SHA_RE.fullmatch(saved_head):
             continue
         if saved_head == head_sha:
-            return pointer
-        if not is_ancestor(workspace, saved_head, head_sha):
+            if _usable(workspace, pointer, config):
+                return pointer
             continue
-        distance = subprocess.run(
-            ["git", "rev-list", "--count", f"{saved_head}..{head_sha}"],
-            cwd=workspace, capture_output=True, text=True, check=False, timeout=5,
-        )
-        if distance.returncode == 0:
-            count = int(distance.stdout.strip())
-            if best is None or count < best[0]:
-                best = count, pointer
-    return best[1] if best else None
+        other_candidates.append((saved_head, pointer))
+
+    if not other_candidates:
+        return None
+
+    # 2. Batch-resolve ancestor distances in one git rev-list call, then validate
+    #    from nearest to farthest and stop at the first healthy generation.
+    distances = _ancestor_distances(
+        workspace,
+        head_sha,
+        {saved_head for saved_head, _ in other_candidates},
+    )
+    ranked = sorted(
+        (
+            (distances[saved_head], idx, pointer)
+            for idx, (saved_head, pointer) in enumerate(other_candidates)
+            if saved_head in distances
+        ),
+        key=lambda item: (item[0], item[1]),
+    )
+    for _dist, _idx, pointer in ranked:
+        if _usable(workspace, pointer, config):
+            return pointer
+    return None

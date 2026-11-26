@@ -17,12 +17,14 @@ import fnmatch
 import mimetypes
 import os
 import re
+import shutil
 import subprocess
+import threading
 from pathlib import Path
 from typing import Callable
 
 from repobrain_engine.hub._constants import SKIP_DIRS
-from repobrain_engine.hub._utils import is_safe_path, should_skip_dir
+from repobrain_engine.hub._utils import is_safe_path, run_git, should_skip_dir
 from repobrain_engine.hub.retrieval_graph import wrap_retrieval_tools
 from repobrain_engine.hub.storage import knowledge_root
 
@@ -30,6 +32,191 @@ from repobrain_engine.hub.storage import knowledge_root
 _MAX_SEARCH_RESULTS = 50
 # Maximum lines returned by read_file.
 _MAX_READ_LINES = 200
+# Skip oversized files during Python fallback search.
+_MAX_SEARCH_FILE_BYTES = 2 * 1024 * 1024
+# Regex metacharacters where Git POSIX ERE diverges from Python's re module:
+# backslash escapes (\d, \w, \s, \b, \1, etc.), (?...) extensions, and lazy quantifiers.
+_GIT_ERE_UNSAFE_RE = re.compile(r"\\|\(\?|[+*?}]\?")
+
+
+def _is_valid_python_regex(pattern: str) -> bool:
+    try:
+        re.compile(pattern, re.IGNORECASE)
+        return True
+    except re.error:
+        return False
+
+
+def _is_git_ere_compatible(pattern: str) -> bool:
+    """Return True if *pattern* has identical semantics in POSIX ERE and Python ``re``."""
+    return _GIT_ERE_UNSAFE_RE.search(pattern) is None
+
+
+def _normalize_match_line(raw_line: str) -> str:
+    clean = raw_line.rstrip("\r\n").removeprefix("./").removeprefix(".\\")
+    if not clean:
+        return ""
+    head, sep, tail = clean.partition(":")
+    if sep and "\\" in head:
+        return f"{head.replace(chr(92), '/')}:{tail}"
+    return clean
+
+
+def _stream_search_command(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    limit: int = _MAX_SEARCH_RESULTS,
+    timeout: float = 15.0,
+) -> tuple[int, list[str], bool] | None:
+    """Stream lines from a search subprocess and stop immediately once *limit* matches arrive.
+
+    Returns ``(returncode, matches, stopped_early)`` or ``None`` on OS/timeout failure.
+    """
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError:
+        return None
+
+    timed_out = False
+
+    def _on_timeout() -> None:
+        nonlocal timed_out
+        timed_out = True
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    timer = threading.Timer(timeout, _on_timeout)
+    timer.daemon = True
+    timer.start()
+
+    matches: list[str] = []
+    stopped_early = False
+    try:
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            clean = _normalize_match_line(raw_line)
+            if clean:
+                matches.append(clean)
+                if len(matches) >= limit:
+                    stopped_early = True
+                    break
+    except OSError:
+        pass
+    finally:
+        timer.cancel()
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        else:
+            proc.wait()
+
+    if timed_out and not stopped_early:
+        return None
+    return (proc.returncode if proc.returncode is not None else -1), matches, stopped_early
+
+
+def _search_with_rg(ws: Path, query: str, file_pattern: str) -> list[str] | None:
+    """Fast streaming code search via ripgrep when installed on PATH."""
+    if shutil.which("rg") is None:
+        return None
+    base_cmd = [
+        "rg",
+        "--no-heading",
+        "--line-number",
+        "--color=never",
+        "--ignore-case",
+        "--no-ignore",
+        "--hidden",
+    ]
+    # Place positive file_pattern first so trailing negative globs always win
+    # (ripgrep evaluates globs in order, later rules override earlier ones).
+    if file_pattern != "*":
+        base_cmd.extend(["--glob", file_pattern])
+    for skip_dir in sorted(SKIP_DIRS):
+        base_cmd.extend(["--glob", f"!{skip_dir}/**", "--glob", f"!**/{skip_dir}/**"])
+    base_cmd.extend(["--glob", "!*.egg-info/**", "--glob", "!**/*.egg-info/**"])
+
+    extra = [] if _is_valid_python_regex(query) else ["--fixed-strings"]
+    cmd = [*base_cmd, *extra, "--", query, "."]
+    outcome = _stream_search_command(cmd, cwd=ws)
+    if outcome is None:
+        return None
+    returncode, matches, stopped_early = outcome
+    if stopped_early:
+        return matches
+    if returncode not in (0, 1):
+        # Valid Python regex rejected by rg (e.g. lookahead/backref) -> defer to Python.
+        return None
+    return matches
+
+
+def _search_with_git_grep(ws: Path, query: str, file_pattern: str) -> list[str] | None:
+    """Fast streaming code search via ``git grep --no-index --no-exclude-standard``.
+
+    Uses ``--no-index --no-exclude-standard`` so ``.gitignore``-d source files
+    remain searchable (matching ``rg --no-ignore`` and the Python walker) while
+    explicitly excluding ``SKIP_DIRS`` and ``*.egg-info``. Defers to Python's
+    ``re`` engine whenever *query* uses regex features whose semantics differ
+    under POSIX ERE.
+    """
+    if shutil.which("git") is None:
+        return None
+
+    if re.escape(query) == query or not _is_valid_python_regex(query):
+        mode_flag = "-F"
+    elif _is_git_ere_compatible(query):
+        mode_flag = "-E"
+    else:
+        return None
+
+    exclusions = [
+        spec
+        for skip_dir in sorted(SKIP_DIRS)
+        for spec in (
+            f":(exclude){skip_dir}",
+            f":(exclude){skip_dir}/**",
+            f":(exclude,glob)**/{skip_dir}/**",
+        )
+    ]
+    exclusions.extend([":(exclude,glob)*.egg-info/**", ":(exclude,glob)**/*.egg-info/**"])
+    if file_pattern != "*":
+        pathspecs = ["--", f":(glob)**/{file_pattern}", f":(glob){file_pattern}", *exclusions]
+    else:
+        pathspecs = ["--", ".", *exclusions]
+
+    cmd = ["git", "grep", "-n", "-I", "-i", "--no-index", "--no-exclude-standard", mode_flag, query, *pathspecs]
+    outcome = _stream_search_command(cmd, cwd=ws)
+    if outcome is None:
+        return None
+    returncode, matches, stopped_early = outcome
+    if stopped_early:
+        return matches
+    if returncode not in (0, 1):
+        return None
+    return matches
 
 
 # ---------------------------------------------------------------------------
@@ -66,37 +253,43 @@ def create_ask_tools(workspace: Path) -> dict[str, Callable]:
         if not query:
             return "Error: query must not be empty."
 
-        matches: list[str] = []
-        try:
-            pattern = re.compile(query, re.IGNORECASE)
-        except re.error:
-            pattern = re.compile(re.escape(query), re.IGNORECASE)
+        matches = _search_with_rg(ws, query, file_pattern)
+        if matches is None:
+            matches = _search_with_git_grep(ws, query, file_pattern)
+        if matches is None:
+            matches = []
+            try:
+                pattern = re.compile(query, re.IGNORECASE)
+            except re.error:
+                pattern = re.compile(re.escape(query), re.IGNORECASE)
 
-        for dirpath_str, dirnames, filenames in os.walk(ws):
-            dirnames[:] = [
-                d for d in dirnames if not should_skip_dir(d)
-            ]
-            for fname in filenames:
-                if file_pattern != "*" and not fnmatch.fnmatch(fname, file_pattern):
-                    continue
-                fpath = Path(dirpath_str) / fname
-                try:
-                    rel = fpath.relative_to(ws)
-                except ValueError:
-                    continue
-                try:
-                    text = fpath.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    continue
-                for lineno, line in enumerate(text.splitlines(), 1):
-                    if pattern.search(line):
-                        matches.append(f"{rel}:{lineno}: {line.rstrip()}")
-                        if len(matches) >= _MAX_SEARCH_RESULTS:
-                            break
+            for dirpath_str, dirnames, filenames in os.walk(ws):
+                dirnames[:] = [
+                    d for d in dirnames if not should_skip_dir(d)
+                ]
+                for fname in filenames:
+                    if file_pattern != "*" and not fnmatch.fnmatch(fname, file_pattern):
+                        continue
+                    fpath = Path(dirpath_str) / fname
+                    try:
+                        rel = fpath.relative_to(ws)
+                        if fpath.stat().st_size > _MAX_SEARCH_FILE_BYTES:
+                            continue
+                        with fpath.open("rb") as fh:
+                            if b"\x00" in fh.read(2048):
+                                continue
+                        text = fpath.read_text(encoding="utf-8", errors="replace")
+                    except (OSError, ValueError):
+                        continue
+                    for lineno, line in enumerate(text.splitlines(), 1):
+                        if pattern.search(line):
+                            matches.append(f"{rel.as_posix()}:{lineno}: {line.rstrip()}")
+                            if len(matches) >= _MAX_SEARCH_RESULTS:
+                                break
+                    if len(matches) >= _MAX_SEARCH_RESULTS:
+                        break
                 if len(matches) >= _MAX_SEARCH_RESULTS:
                     break
-            if len(matches) >= _MAX_SEARCH_RESULTS:
-                break
 
         if not matches:
             return f"No results found for '{query}'."
@@ -125,17 +318,23 @@ def create_ask_tools(workspace: Path) -> dict[str, Callable]:
         start_line = max(1, start_line)
         end_line = min(end_line, start_line + _MAX_READ_LINES - 1)
 
+        selected: list[str] = []
+        total_lines = 0
         try:
-            all_lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+            with target.open("r", encoding="utf-8", errors="replace") as handle:
+                for lineno, raw_line in enumerate(handle, 1):
+                    total_lines = lineno
+                    if start_line <= lineno <= end_line:
+                        selected.append(raw_line.rstrip("\r\n"))
         except OSError as exc:
             return f"Error reading '{file_path}': {exc}"
 
-        selected = all_lines[start_line - 1 : end_line]
         numbered = [
             f"{start_line + i:>5}  {line}"
             for i, line in enumerate(selected)
         ]
-        header = f"--- {file_path} (lines {start_line}-{start_line + len(selected) - 1} of {len(all_lines)}) ---\n"
+        last_line = start_line + len(selected) - 1
+        header = f"--- {file_path} (lines {start_line}-{last_line} of {total_lines}) ---\n"
         return header + "\n".join(numbered)
 
     # ── list_directory ────────────────────────────────────────────
@@ -345,18 +544,9 @@ def create_ask_tools(workspace: Path) -> dict[str, Callable]:
 
         limit = min(limit, 20)
         try:
-            result = subprocess.run(
-                [
-                    "git", "log",
-                    f"--max-count={limit}",
-                    "--format=%h %ai %s",
-                    "--",
-                    file_path,
-                ],
-                capture_output=True,
-                text=True,
-                cwd=str(ws),
-                check=False,
+            result = run_git(
+                ["log", f"--max-count={limit}", "--format=%h %ai %s", "--", file_path],
+                cwd=ws,
             )
             if result.returncode != 0 or not result.stdout.strip():
                 return f"No git history found for '{file_path}'."
@@ -406,22 +596,15 @@ def create_git_tools(workspace: Path) -> dict[str, Callable]:
             Formatted commit history.
         """
         limit = min(max(1, limit), 50)
-        cmd = [
-            "git", "log",
-            f"--max-count={limit}",
-            "--format=%h %ai %an | %s",
-        ]
+        args = ["log", f"--max-count={limit}", "--format=%h %ai %an | %s"]
         if path:
             target = (ws / path).resolve()
             if not is_safe_path(ws, target):
                 return f"Error: path '{path}' is outside the project."
-            cmd.extend(["--", path])
+            args.extend(["--", path])
 
         try:
-            result = subprocess.run(
-                cmd, capture_output=True, text=True,
-                cwd=str(ws), check=False,
-            )
+            result = run_git(args, cwd=ws)
             if result.returncode != 0 or not result.stdout.strip():
                 return "No git history found."
             return f"Git log ({limit} commits):\n{result.stdout.strip()}"
@@ -438,18 +621,10 @@ def create_git_tools(workspace: Path) -> dict[str, Callable]:
             The diff output for the commit, truncated to 3000 chars.
         """
         try:
-            result = subprocess.run(
-                ["git", "diff", f"{commit_hash}~1", commit_hash, "--stat"],
-                capture_output=True, text=True,
-                cwd=str(ws), check=False,
-            )
+            result = run_git(["diff", f"{commit_hash}~1", commit_hash, "--stat"], cwd=ws)
             stat = result.stdout.strip() if result.returncode == 0 else ""
 
-            result = subprocess.run(
-                ["git", "diff", f"{commit_hash}~1", commit_hash],
-                capture_output=True, text=True,
-                cwd=str(ws), check=False,
-            )
+            result = run_git(["diff", f"{commit_hash}~1", commit_hash], cwd=ws)
             if result.returncode != 0:
                 return f"Error: could not get diff for '{commit_hash}'."
 
@@ -482,15 +657,9 @@ def create_git_tools(workspace: Path) -> dict[str, Callable]:
         end_line = max(start_line, min(end_line, start_line + 100))
 
         try:
-            result = subprocess.run(
-                [
-                    "git", "blame",
-                    f"-L{start_line},{end_line}",
-                    "--date=short",
-                    "--", file_path,
-                ],
-                capture_output=True, text=True,
-                cwd=str(ws), check=False,
+            result = run_git(
+                ["blame", f"-L{start_line},{end_line}", "--date=short", "--", file_path],
+                cwd=ws,
             )
             if result.returncode != 0 or not result.stdout.strip():
                 return f"No blame info for '{file_path}'."

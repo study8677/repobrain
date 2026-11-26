@@ -1,12 +1,15 @@
 """Shared utility helpers for the Hub package.
 
-Centralises small helper functions that were previously duplicated
-across scanner and ask_tools modules.
+Centralises small helper functions that were previously duplicated across
+scanner, ask_tools, host_runner, mcp_server, retrieval_graph, and pipelines.
 """
 from __future__ import annotations
 
 import os
+import re
+import subprocess
 from pathlib import Path
+from typing import Sequence
 
 from repobrain_engine.hub._constants import SKIP_DIRS
 
@@ -16,16 +19,7 @@ from repobrain_engine.hub._constants import SKIP_DIRS
 # ---------------------------------------------------------------------------
 
 def env_int(name: str, default: int, *, minimum: int) -> int:
-    """Read an integer environment variable with fallback and lower bound.
-
-    Args:
-        name: Environment variable name.
-        default: Value returned when the variable is unset.
-        minimum: Lower bound for the returned value.
-
-    Returns:
-        The parsed integer clamped to *minimum*, or *default*.
-    """
+    """Read an integer environment variable with fallback and lower bound."""
     raw = os.environ.get(name)
     if raw is None:
         return default
@@ -37,16 +31,7 @@ def env_int(name: str, default: int, *, minimum: int) -> int:
 
 
 def env_float(name: str, default: float, *, minimum: float) -> float:
-    """Read a float environment variable with fallback and lower bound.
-
-    Args:
-        name: Environment variable name.
-        default: Value returned when the variable is unset.
-        minimum: Lower bound for the returned value.
-
-    Returns:
-        The parsed float clamped to *minimum*, or *default*.
-    """
+    """Read a float environment variable with fallback and lower bound."""
     raw = os.environ.get(name)
     if raw is None:
         return default
@@ -62,15 +47,7 @@ def env_float(name: str, default: float, *, minimum: float) -> float:
 # ---------------------------------------------------------------------------
 
 def is_safe_path(workspace: Path, target: Path) -> bool:
-    """Return True if *target* is inside *workspace* (no traversal).
-
-    Args:
-        workspace: The trusted workspace root.
-        target: The path to validate.
-
-    Returns:
-        True when *target* resolves to a location under *workspace*.
-    """
+    """Return True if *target* is inside *workspace* (no traversal)."""
     try:
         target.resolve().relative_to(workspace.resolve())
         return True
@@ -79,13 +56,71 @@ def is_safe_path(workspace: Path, target: Path) -> bool:
 
 
 def should_skip_dir(name: str) -> bool:
-    """Return True if a directory name matches the global skip list.
-
-    Args:
-        name: Directory base name to check.
-
-    Returns:
-        True when the name is in :data:`SKIP_DIRS` or ends with
-        ``.egg-info``.
-    """
+    """Return True if a directory name matches the global skip list."""
     return name in SKIP_DIRS or name.endswith(".egg-info")
+
+
+# ---------------------------------------------------------------------------
+# UTF-8 subprocess helper for Git
+# ---------------------------------------------------------------------------
+
+def run_git(
+    args: Sequence[str],
+    *,
+    cwd: Path | str,
+    timeout: float | None = 15.0,
+) -> subprocess.CompletedProcess[str]:
+    """Run a Git command with explicit UTF-8 decoding (safe on Windows)."""
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=timeout,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Secret redaction (single source of truth)
+# ---------------------------------------------------------------------------
+
+_SECRET_PATTERNS = (
+    (
+        re.compile(
+            r"(?i)\b([A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASS))\s*=\s*([^\s,;]+)"
+        ),
+        r"\1=<redacted>",
+    ),
+    (
+        re.compile(r"(?i)(Authorization\s*:\s*)(?:Bearer\s+)?([^\s,;]+)"),
+        r"\1<redacted>",
+    ),
+    (re.compile(r"(?i)\bBearer\s+([A-Za-z0-9._~+/=-]+)"), "Bearer <redacted>"),
+    (re.compile(r"\bsk-[A-Za-z0-9][A-Za-z0-9._-]{6,}"), "sk-<redacted>"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{6,}"), "AIza<redacted>"),
+)
+_ENV_SECRET_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD")
+
+
+def redact_secrets(value: object) -> str:
+    """Redact known secret environment values first, then common credential patterns."""
+    text = str(value)
+    env_secrets = sorted(
+        {
+            env_val
+            for key, env_val in os.environ.items()
+            if env_val
+            and len(env_val) >= 4
+            and any(marker in key.upper() for marker in _ENV_SECRET_MARKERS)
+        },
+        key=len,
+        reverse=True,
+    )
+    for secret in env_secrets:
+        text = text.replace(secret, "<redacted>")
+    for pattern, replacement in _SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text

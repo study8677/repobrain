@@ -634,16 +634,7 @@ def _resolve_max_context_chars(max_context_chars: int | None) -> int:
     )
 
 
-def _redact_secrets(text: str) -> str:
-    redacted = text
-    for key, value in os.environ.items():
-        key_upper = key.upper()
-        if not value or len(value) < 4:
-            continue
-        if any(marker in key_upper for marker in ("KEY", "TOKEN", "SECRET", "PASSWORD")):
-            redacted = redacted.replace(value, "<redacted>")
-    redacted = re.sub(r"sk-[A-Za-z0-9_-]{12,}", "sk-<redacted>", redacted)
-    return redacted
+from repobrain_engine.hub._utils import redact_secrets as _redact_secrets
 
 
 # ---------------------------------------------------------------------------

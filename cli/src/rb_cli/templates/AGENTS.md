@@ -42,9 +42,12 @@ out.) Both paths run the same engine, so they work with an API-key provider or,
 with no API key, a local host runner (`RB_HOST_RUNNER` in `.env`) that drives a
 CLI you are already logged into (Codex / Trae / Claude / …).
 
-`rb-ask` is read-only. It warns when committed code is newer than the active
-knowledge generation but never refreshes automatically. Run the same command
-for the first build, later committed changes, and an interrupted refresh:
+`rb-ask` is read-only. It pins the matching committed knowledge generation (or
+the nearest compatible ancestor commit) and folds in your current working-tree
+diff, so you can ask questions while editing without committing or refreshing
+first. It warns when committed code is newer than the active knowledge
+generation and never refreshes automatically. Run the same command for the first
+build, later committed changes, and an interrupted refresh:
 
 ```bash
 rb-refresh
