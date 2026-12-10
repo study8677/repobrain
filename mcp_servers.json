@@ -81,6 +81,16 @@
       "url": "http://localhost:8000/mcp",
       "enabled": false,
       "env": {}
+    },
+    {
+      "name": "floo",
+      "description": "Floo - build and run production web apps with your agent: hosting, Postgres, auth, scheduled jobs and storage, managed through MCP",
+      "transport": "http",
+      "url": "https://api.getfloo.com/mcp",
+      "enabled": false,
+      "env": {
+        "FLOO_KEY": "${FLOO_KEY}"
+      }
     }
   ]
 }
