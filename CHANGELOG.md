@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Ask can use complete knowledge generated with a different model or host
+  command. Refresh and resume still require the original configuration to match.
 - Select completed local knowledge by Git commit when switching branches or
   returning to an older commit. Refresh reuses exact versions without model
   calls and updates from a compatible ancestor, preserving other versions.
