@@ -83,6 +83,38 @@ is not on PATH — add it (the installer prints the path) and re-check.
 
 ### Step 3 — Configure a zero-key backend / 配置零-key 后端
 
+#### Local Git excludes
+
+Before creating `.env`, run this from the project root in Bash. It keeps
+`.env` and `.repobrain/` out of Git using this clone's local exclude file.
+Git resolves the path correctly for linked worktrees.
+
+创建 `.env` 之前，在项目根目录用 Bash 执行以下命令。它用当前克隆的本地排除文件忽略
+`.env` 和 `.repobrain/`，也适用于关联工作树。
+
+```bash
+(
+  set -e
+  exclude_file="$(git rev-parse --git-path info/exclude)"
+  mkdir -p "$(dirname "$exclude_file")"
+  : >> "$exclude_file"
+  for pattern in '/.env' '/.repobrain/'; do
+    grep -Fxq "$pattern" "$exclude_file" || printf '\n%s\n' "$pattern" >> "$exclude_file"
+  done
+  git check-ignore -- .env
+  git check-ignore -- .repobrain/
+)
+```
+
+Confirm that Git lists both paths before continuing. Local excludes cannot
+hide files already tracked by Git, and a project `.gitignore` rule can override
+them. For a local-only setup, skip the optional `rb init .` in Step 4.
+
+确认 Git 输出两个路径后再继续。Git 已跟踪的文件不受本地排除规则影响，且项目的
+`.gitignore` 规则优先。仅在本地使用时，跳过步骤 4 的 `rb init .`。
+
+#### Choose a backend / 选择后端
+
 **Prefer no API key.** Detect a logged-in local headless CLI and write a host-runner `.env`.
 Check in this order and use the **first** one that is available and logged in:
 
@@ -129,13 +161,9 @@ Check in this order and use the **first** one that is available and logged in:
    提供商。已安装原生插件时，可用 `/rb-setup` 或 `/repobrain:rb-setup` 引导配置；
    `rb-setup` 不是独立的 shell 命令。不要编造 key。
 
-Write `.env` to the **project root** and make sure it is git-ignored:
+Write the chosen `.env` to the **project root** after verifying the local Git excludes.
 
-把 `.env` 写到**项目根目录**，并确保它被 git 忽略：
-
-```bash
-grep -qxF '.env' .gitignore 2>/dev/null || echo '.env' >> .gitignore
-```
+确认本地排除规则生效后，把选定的 `.env` 写到**项目根目录**。
 
 ### Step 4 — Optional IDE context files / 可选的 IDE 规则文件
 
