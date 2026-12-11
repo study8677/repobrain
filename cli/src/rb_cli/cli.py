@@ -222,6 +222,8 @@ def _check_provider(env_values: dict[str, str]) -> tuple[str, str]:
             return "⚠", _one_line_error(RuntimeError(error))
         return "✓", "codex host runner login status ok"
     if host_runner == "generic":
+        if not env_values.get("RB_HOST_COMMAND", "").strip():
+            return "⚠", "provider not checked because RB_HOST_COMMAND is missing"
         return "⚠", "generic host runner is not checked"
 
     base_url = env_values.get("OPENAI_BASE_URL", "").rstrip("/")
@@ -539,9 +541,10 @@ def doctor_cmd(
     openai_keys = ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL")
     missing = [key for key in openai_keys if not env_values.get(key)]
     host_runner = env_values.get("RB_HOST_RUNNER", "").strip().lower()
+    host_command = env_values.get("RB_HOST_COMMAND", "").strip()
     openai_ready = not missing
     host_ready = host_runner == "codex" or (
-        host_runner == "generic" and bool(env_values.get("RB_HOST_COMMAND"))
+        host_runner == "generic" and bool(host_command)
     )
     config_source = ".env" if env_exists else "process env"
     if openai_ready:
@@ -554,6 +557,12 @@ def doctor_cmd(
         )
     elif host_ready:
         _doctor_print(f"✓ {config_source} config: RB_HOST_RUNNER={host_runner}")
+    elif host_runner == "generic":
+        _doctor_print(
+            f"✗ {config_source} config: "
+            "missing RB_HOST_COMMAND for RB_HOST_RUNNER=generic; run rb-setup"
+        )
+        blocking = True
     else:
         reason = ".env missing" if not env_exists else f"missing {', '.join(missing)}"
         _doctor_print(f"✗ .env config: {reason}; run rb-setup")

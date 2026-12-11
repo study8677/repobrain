@@ -149,11 +149,11 @@ If `.env` already existed and the user opted to overwrite, replace only the rele
 
 如果 `.env` 已存在且用户选择覆盖，只替换上面相关 key；保留其他行。
 
-## Step 5 — Ensure `.env` is git-ignored / 步骤 5 —— 确保 `.env` 已加入 git ignore
+## Step 5 — Ensure `.env` and `.repobrain/` are locally excluded / 步骤 5 —— 确保 `.env` 和 `.repobrain/` 已加入本地排除
 
-Do not edit `.gitignore`: until that change is committed, `rb-refresh` fails on a dirty worktree. In `<workspace>`, append `/.env` and `/.repobrain/` (each on its own line, if missing) to the local exclude file printed by `git rev-parse --git-path info/exclude`, creating it if needed. Then confirm `git check-ignore -- .env .repobrain/` lists both paths.
+Do not edit `.gitignore`: until that change is committed, `rb-refresh` fails on a dirty worktree. In `<workspace>`, append `/.env` and `/.repobrain/` (each on its own line, if missing) to the local exclude file printed by `git rev-parse --git-path info/exclude`, creating it if needed. Then confirm both `git check-ignore -- .env` and `git check-ignore -- .repobrain/` succeed and print each path. Local excludes cannot hide files already tracked by Git, and a project `.gitignore` rule can override them.
 
-不要修改 `.gitignore`：提交之前，这个修改会让 `rb-refresh` 因工作区不干净而失败。在 `<workspace>` 中，把 `/.env` 和 `/.repobrain/`（缺少时各占一行）追加到 `git rev-parse --git-path info/exclude` 输出的本地排除文件，文件不存在时创建它。然后确认 `git check-ignore -- .env .repobrain/` 列出这两个路径。
+不要修改 `.gitignore`：提交之前，这个修改会让 `rb-refresh` 因工作区不干净而失败。在 `<workspace>` 中，把 `/.env` 和 `/.repobrain/`（缺少时各占一行）追加到 `git rev-parse --git-path info/exclude` 输出的本地排除文件，文件不存在时创建它。然后分别确认 `git check-ignore -- .env` 和 `git check-ignore -- .repobrain/` 都成功输出对应路径。Git 已跟踪的文件不受本地排除规则影响，且项目的 `.gitignore` 规则优先。
 
 ## Step 6 — Tell the user next steps / 步骤 6 —— 告诉用户下一步
 
