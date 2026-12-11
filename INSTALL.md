@@ -70,6 +70,9 @@ If you are only using RepoBrain locally and have a logged-in headless CLI, you c
 the backend for **both `rb-ask` and `rb-refresh`** — no API key. The easiest path is `rb-setup`,
 which detects your CLI and writes this for you; to configure it by hand, pick your runner:
 
+To keep setup out of the team's Git history, configure [local Git excludes](AI_INSTALL.md#local-git-excludes)
+first, skip `rb init .`, and use the manual configuration below.
+
 **Codex** (built-in preset):
 
 ```
