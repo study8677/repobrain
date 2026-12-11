@@ -68,9 +68,9 @@ def _saved_pointers(workspace: Path) -> list[dict]:
     return pointers
 
 
-def _usable(workspace: Path, pointer: dict, config: dict) -> bool:
+def _usable(workspace: Path, pointer: dict, config: dict, check_fingerprint: bool = True) -> bool:
     try:
-        baseline, _ = load_baseline(workspace, config, pointer=pointer)
+        baseline, _ = load_baseline(workspace, config, pointer=pointer, check_fingerprint=check_fingerprint)
     except RuntimeError:
         return False
     return baseline is not None
@@ -143,7 +143,9 @@ def _ancestor_distances(workspace: Path, head_sha: str, candidates: set[str]) ->
     return distances
 
 
-def select_ask_generation(workspace: Path, head_sha: str, config: dict) -> dict | None:
+def select_ask_generation(
+    workspace: Path, head_sha: str, config: dict, check_fingerprint: bool = True,
+) -> dict | None:
     """Read exact knowledge or the nearest compatible ancestor, never a sibling.
 
     Unlike refresh selection, damage to an unrelated active generation does
@@ -160,7 +162,7 @@ def select_ask_generation(workspace: Path, head_sha: str, config: dict) -> dict 
         if not isinstance(saved_head, str) or not _COMMIT_SHA_RE.fullmatch(saved_head):
             continue
         if saved_head == head_sha:
-            if _usable(workspace, pointer, config):
+            if _usable(workspace, pointer, config, check_fingerprint):
                 return pointer
             continue
         other_candidates.append((saved_head, pointer))
@@ -184,6 +186,6 @@ def select_ask_generation(workspace: Path, head_sha: str, config: dict) -> dict 
         key=lambda item: (item[0], item[1]),
     )
     for _dist, _idx, pointer in ranked:
-        if _usable(workspace, pointer, config):
+        if _usable(workspace, pointer, config, check_fingerprint):
             return pointer
     return None

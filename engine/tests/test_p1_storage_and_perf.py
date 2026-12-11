@@ -90,7 +90,7 @@ def test_select_ask_generation_uses_single_rev_list_call(tmp_path, monkeypatch) 
         for i in (0, 1, 2)
     ]
     monkeypatch.setattr(versions, "_saved_pointers", lambda ws: pointers)
-    monkeypatch.setattr(versions, "_usable", lambda ws, ptr, cfg: ptr["generation"] != "gen-2")
+    monkeypatch.setattr(versions, "_usable", lambda ws, ptr, cfg, *_: ptr["generation"] != "gen-2")
 
     git_calls: list[list[str]] = []
     real_run_git = versions.run_git

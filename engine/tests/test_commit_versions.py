@@ -283,6 +283,20 @@ async def test_matching_configuration_version_is_reused(project, full_worker, mo
 
 
 @pytest.mark.asyncio
+async def test_ask_reads_knowledge_built_with_another_model(
+    project, full_worker, answer_worker, monkeypatch,
+):
+    head = git(project, "rev-parse", "HEAD")
+    await refresh_mod.refresh_pipeline(project)
+    monkeypatch.setenv("RB_HOST_COMMAND", "stronger-runner {output_file}")
+    reset_settings()
+    assert await ask_mod.ask_pipeline(project, "Other model") == f"# Knowledge for {head}"
+    monkeypatch.setenv("RB_REFRESH_SCAN_ONLY", "1")
+    with pytest.raises(ValueError, match="No complete compatible knowledge"):
+        await ask_mod.ask_pipeline(project, "Scan-only settings")
+
+
+@pytest.mark.asyncio
 async def test_host_answer_health_uses_selected_commit(project, full_worker, monkeypatch):
     parent = git(project, "rev-parse", "HEAD")
     await refresh_mod.refresh_pipeline(project)

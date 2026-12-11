@@ -200,7 +200,8 @@ async def ask_pipeline(workspace: Path, question: str) -> str:
     if head_sha is None:
         raise ValueError("Cannot determine the current Git commit; run `rb-refresh` in a committed repository.")
     if versioned:
-        pointer = select_ask_generation(workspace, head_sha, generation_config())
+        # Asking only reads saved documents, so any model may answer from them.
+        pointer = select_ask_generation(workspace, head_sha, generation_config(), check_fingerprint=False)
         if pointer is None:
             raise ValueError(
                 f"No complete compatible knowledge for current commit {head_sha[:12]}. "

@@ -90,6 +90,7 @@ def load_baseline(
     config: dict[str, object],
     *,
     pointer: dict | None = None,
+    check_fingerprint: bool = True,
 ) -> tuple[dict | None, dict | None]:
     """Distinguish absent/scan-only knowledge from a damaged active generation."""
     from repobrain_engine.hub.incremental import _load_snapshot_from_root
@@ -131,7 +132,9 @@ def load_baseline(
         or not isinstance(prior_config.get("grouping_version"), str)
     ):
         raise RuntimeError("Knowledge configuration record is damaged. Run `rb-refresh --full` to rebuild it.")
-    if prior_config is not None and prior_config != config:
+    if prior_config is not None and prior_config != config and (
+        check_fingerprint or prior_config["scan_only"] != config["scan_only"]
+    ):
         return None, None
     if snapshot.get("grouping_version") != config["grouping_version"]:
         return None, None
