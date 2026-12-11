@@ -101,7 +101,10 @@ jobs:
           cache: pip
 
       - name: Install clean-room test dependency
-        run: python -m pip install --upgrade pip pipx
+        run: |
+          python -m venv "$RUNNER_TEMP/repobrain-release-venv"
+          "$RUNNER_TEMP/repobrain-release-venv/bin/python" -m pip install --upgrade pip pipx
+          echo "$RUNNER_TEMP/repobrain-release-venv/bin" >> "$GITHUB_PATH"
 
       - name: Verify fresh install and v0.3.0 upgrade
         env:

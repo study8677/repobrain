@@ -122,6 +122,14 @@ def verify_current_install(env: dict[str, str], bin_dir: Path, workspace: Path) 
     )
 
 
+def install_and_verify(env: dict[str, str], bin_dir: Path, workspace: Path) -> None:
+    hook = run([sys.executable, str(HOOK)], env=env)
+    try:
+        verify_current_install(env, bin_dir, workspace)
+    except RuntimeError as exc:
+        raise RuntimeError(f"{exc}\nInstaller output:\n{hook.stdout}{hook.stderr}") from exc
+
+
 def extract_tag(tag: str, target: Path, env: dict[str, str]) -> None:
     """Export a release tag without mutating the current worktree."""
     archive = target.parent / f"{tag}.tar"
@@ -138,8 +146,7 @@ def run_fresh_install() -> None:
     """Install the current plugin bundle into a completely empty pipx home."""
     with tempfile.TemporaryDirectory(prefix="repobrain-fresh-") as tmp:
         env, bin_dir, workspace = isolated_environment(Path(tmp))
-        run([sys.executable, str(HOOK)], env=env)
-        verify_current_install(env, bin_dir, workspace)
+        install_and_verify(env, bin_dir, workspace)
         # The second run exercises the exact-version idempotent fast path.
         second_run = run([sys.executable, str(HOOK)], env=env)
         if second_run.stdout or second_run.stderr:
@@ -167,8 +174,7 @@ def run_upgrade(tag: str) -> None:
         if (bin_dir / "rb").exists():
             raise RuntimeError("upgrade fixture unexpectedly already exposes the rb CLI")
 
-        run([sys.executable, str(HOOK)], env=env)
-        verify_current_install(env, bin_dir, workspace)
+        install_and_verify(env, bin_dir, workspace)
     print(f"upgrade from {tag}: ok", flush=True)
 
 
