@@ -146,6 +146,23 @@ def test_doctor_accepts_process_env_without_dotenv(tmp_path: Path, monkeypatch) 
     assert "OPENAI_API_KEY=sk-t...7890" in result.output
 
 
+def test_doctor_accepts_generic_host_runner(tmp_path: Path, monkeypatch) -> None:
+    """A generic host runner with a command needs no OpenAI-compatible config."""
+    _write_knowledge(tmp_path)
+    for key in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("RB_HOST_RUNNER", "generic")
+    monkeypatch.setenv("RB_HOST_COMMAND", "claude -p --add-dir {workspace}")
+
+    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
+        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
+            result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert "✓ process env config: RB_HOST_RUNNER=generic" in result.output
+    assert "⚠ Provider reachability: generic host runner is not checked" in result.output
+
+
 def test_doctor_engine_not_installed_is_blocking(tmp_path: Path, monkeypatch) -> None:
     """Doctor reports a blocking failure when no engine path is available."""
     _write_env(tmp_path)

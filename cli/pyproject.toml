@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "repobrain-cli"
-version = "2.1.0"
+version = "2.1.1"
 description = "Inject RepoBrain context files and offline helpers into any project."
 readme = "README.md"
 license = "MIT"

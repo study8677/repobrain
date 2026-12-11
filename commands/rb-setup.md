@@ -151,9 +151,9 @@ If `.env` already existed and the user opted to overwrite, replace only the rele
 
 ## Step 5 — Ensure `.env` is git-ignored / 步骤 5 —— 确保 `.env` 已加入 git ignore
 
-Check `<workspace>/.gitignore`. If `.env` is not listed (and there is no globbing rule that already covers it), append `.env` on a new line. If `.gitignore` doesn't exist, create one with `.env`.
+Do not edit `.gitignore`: until that change is committed, `rb-refresh` fails on a dirty worktree. In `<workspace>`, append `/.env` and `/.repobrain/` (each on its own line, if missing) to the local exclude file printed by `git rev-parse --git-path info/exclude`, creating it if needed. Then confirm `git check-ignore -- .env .repobrain/` lists both paths.
 
-检查 `<workspace>/.gitignore`。如果 `.env` 未列出，且没有其他 glob 规则覆盖它，就追加一行 `.env`。如果 `.gitignore` 不存在，创建一个只包含 `.env` 的文件。
+不要修改 `.gitignore`：提交之前，这个修改会让 `rb-refresh` 因工作区不干净而失败。在 `<workspace>` 中，把 `/.env` 和 `/.repobrain/`（缺少时各占一行）追加到 `git rev-parse --git-path info/exclude` 输出的本地排除文件，文件不存在时创建它。然后确认 `git check-ignore -- .env .repobrain/` 列出这两个路径。
 
 ## Step 6 — Tell the user next steps / 步骤 6 —— 告诉用户下一步
 

@@ -156,6 +156,7 @@ def _load_workspace_env(workspace: Path) -> tuple[bool, dict[str, str]]:
         "OPENAI_API_KEY",
         "OPENAI_MODEL",
         "RB_HOST_RUNNER",
+        "RB_HOST_COMMAND",
     ):
         if os.environ.get(key):
             values[key] = os.environ[key]
@@ -220,6 +221,8 @@ def _check_provider(env_values: dict[str, str]) -> tuple[str, str]:
             ).strip()
             return "⚠", _one_line_error(RuntimeError(error))
         return "✓", "codex host runner login status ok"
+    if host_runner == "generic":
+        return "⚠", "generic host runner is not checked"
 
     base_url = env_values.get("OPENAI_BASE_URL", "").rstrip("/")
     api_key = env_values.get("OPENAI_API_KEY", "")
@@ -537,7 +540,9 @@ def doctor_cmd(
     missing = [key for key in openai_keys if not env_values.get(key)]
     host_runner = env_values.get("RB_HOST_RUNNER", "").strip().lower()
     openai_ready = not missing
-    codex_ready = host_runner == "codex"
+    host_ready = host_runner == "codex" or (
+        host_runner == "generic" and bool(env_values.get("RB_HOST_COMMAND"))
+    )
     config_source = ".env" if env_exists else "process env"
     if openai_ready:
         key = _mask_secret(env_values.get("OPENAI_API_KEY", ""))
@@ -547,8 +552,8 @@ def doctor_cmd(
             f"OPENAI_API_KEY={key}; "
             f"OPENAI_MODEL={env_values['OPENAI_MODEL']}"
         )
-    elif codex_ready:
-        _doctor_print(f"✓ {config_source} config: RB_HOST_RUNNER=codex")
+    elif host_ready:
+        _doctor_print(f"✓ {config_source} config: RB_HOST_RUNNER={host_runner}")
     else:
         reason = ".env missing" if not env_exists else f"missing {', '.join(missing)}"
         _doctor_print(f"✗ .env config: {reason}; run rb-setup")
