@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `/rb-setup` ignores `.env` and `.repobrain/` through the local Git exclude
+  file instead of editing `.gitignore`.
+- `rb doctor` accepts `RB_HOST_RUNNER=generic` with `RB_HOST_COMMAND`.
 - Ask can use complete knowledge generated with a different model or host
   command. Refresh and resume still require the original configuration to match.
 - Select completed local knowledge by Git commit when switching branches or
