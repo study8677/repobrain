@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+from itertools import groupby
 from pathlib import Path
 
 from repobrain_engine.hub._utils import run_git
@@ -68,9 +69,11 @@ def _saved_pointers(workspace: Path) -> list[dict]:
     return pointers
 
 
-def _usable(workspace: Path, pointer: dict, config: dict) -> bool:
+def _usable(workspace: Path, pointer: dict, config: dict, *, check_fingerprint: bool = True) -> bool:
     try:
-        baseline, _ = load_baseline(workspace, config, pointer=pointer)
+        baseline, _ = load_baseline(
+            workspace, config, pointer=pointer, check_fingerprint=check_fingerprint,
+        )
     except RuntimeError:
         return False
     return baseline is not None
@@ -96,7 +99,7 @@ def select_refresh_baseline(workspace: Path, head_sha: str, config: dict) -> dic
         if exact is not None:
             return exact
     load_baseline(workspace, config)
-    return select_ask_generation(workspace, head_sha, config)
+    return select_ask_generation(workspace, head_sha, config, check_fingerprint=True)
 
 
 def is_ancestor(workspace: Path, saved_head: str, head_sha: str) -> bool:
@@ -143,30 +146,49 @@ def _ancestor_distances(workspace: Path, head_sha: str, candidates: set[str]) ->
     return distances
 
 
-def select_ask_generation(workspace: Path, head_sha: str, config: dict) -> dict | None:
+def _preferred_generation(
+    workspace: Path, pointers: list[dict], config: dict, *, check_fingerprint: bool,
+) -> dict | None:
+    for pointer in pointers:
+        if _usable(workspace, pointer, config):
+            return pointer
+    if not check_fingerprint:
+        for pointer in pointers:
+            if _usable(workspace, pointer, config, check_fingerprint=False):
+                return pointer
+    return None
+
+
+def select_ask_generation(
+    workspace: Path, head_sha: str, config: dict, *, check_fingerprint: bool = False,
+) -> dict | None:
     """Read exact knowledge or the nearest compatible ancestor, never a sibling.
 
     Unlike refresh selection, damage to an unrelated active generation does
-    not prevent using a healthy ancestor for a read-only question.
+    not prevent using a healthy ancestor for a read-only question. At the
+    same distance, prefer a generation built with the exact settings.
     """
     pointers = _saved_pointers(workspace)
     if not pointers:
         return None
 
     # 1. Exact commit matches first (zero extra git subprocesses).
+    exact_candidates: list[dict] = []
     other_candidates: list[tuple[str, dict]] = []
     for pointer in pointers:
         saved_head = pointer.get("head_sha")
         if not isinstance(saved_head, str) or not _COMMIT_SHA_RE.fullmatch(saved_head):
             continue
         if saved_head == head_sha:
-            if _usable(workspace, pointer, config):
-                return pointer
-            continue
-        other_candidates.append((saved_head, pointer))
+            exact_candidates.append(pointer)
+        else:
+            other_candidates.append((saved_head, pointer))
 
-    if not other_candidates:
-        return None
+    exact = _preferred_generation(
+        workspace, exact_candidates, config, check_fingerprint=check_fingerprint,
+    )
+    if exact is not None or not other_candidates:
+        return exact
 
     # 2. Batch-resolve ancestor distances in one git rev-list call, then validate
     #    from nearest to farthest and stop at the first healthy generation.
@@ -183,7 +205,11 @@ def select_ask_generation(workspace: Path, head_sha: str, config: dict) -> dict 
         ),
         key=lambda item: (item[0], item[1]),
     )
-    for _dist, _idx, pointer in ranked:
-        if _usable(workspace, pointer, config):
-            return pointer
+    for _, candidates in groupby(ranked, key=lambda item: item[0]):
+        preferred = _preferred_generation(
+            workspace, [pointer for _, _, pointer in candidates], config,
+            check_fingerprint=check_fingerprint,
+        )
+        if preferred is not None:
+            return preferred
     return None

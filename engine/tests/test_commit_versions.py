@@ -283,6 +283,67 @@ async def test_matching_configuration_version_is_reused(project, full_worker, mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("advance_head", [False, True])
+async def test_ask_reuses_knowledge_after_host_command_change(
+    project, full_worker, answer_worker, monkeypatch, advance_head,
+):
+    head = git(project, "rev-parse", "HEAD")
+    await refresh_mod.refresh_pipeline(project)
+    original = read_current_pointer(project)
+    if advance_head:
+        change(project, 1)
+    monkeypatch.setenv("RB_HOST_COMMAND", "different-runner {output_file}")
+    reset_settings()
+
+    answer = await ask_mod.ask_pipeline(project, "Which version?")
+
+    assert answer.endswith(f"# Knowledge for {head}")
+    assert answer_worker == full_worker
+    assert read_current_pointer(project) == original
+    assert select_refresh_baseline(project, git(project, "rev-parse", "HEAD"), generation_config()) is None
+
+
+@pytest.mark.asyncio
+async def test_ask_prefers_matching_configuration_for_same_commit(
+    project, full_worker, answer_worker, monkeypatch,
+):
+    await refresh_mod.refresh_pipeline(project)
+    monkeypatch.setenv("RB_HOST_COMMAND", "different-runner {output_file}")
+    reset_settings()
+    await refresh_mod.refresh_pipeline(project)
+    active = read_current_pointer(project)
+    monkeypatch.setenv("RB_HOST_COMMAND", "test-runner {output_file}")
+    reset_settings()
+
+    await ask_mod.ask_pipeline(project, "Which configuration?")
+
+    assert answer_worker == [full_worker[0]]
+    assert read_current_pointer(project) == active
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("incompatible", ["scan_only", "grouping_version", "schema_version", "map"])
+async def test_ask_rejects_incompatible_knowledge_after_host_command_change(
+    project, full_worker, answer_worker, monkeypatch, incompatible,
+):
+    await refresh_mod.refresh_pipeline(project)
+    root = knowledge_root(project)
+    if incompatible == "map":
+        (root / "map.md").unlink()
+    else:
+        config_path = root / "refresh_config.json"
+        config = json.loads(config_path.read_text())
+        config[incompatible] = {"scan_only": True, "grouping_version": "obsolete", "schema_version": -1}[incompatible]
+        atomic_write_json(config_path, config)
+    monkeypatch.setenv("RB_HOST_COMMAND", "different-runner {output_file}")
+    reset_settings()
+
+    with pytest.raises(ValueError, match="rb-refresh"):
+        await ask_mod.ask_pipeline(project, "Which version?")
+    assert not answer_worker
+
+
+@pytest.mark.asyncio
 async def test_host_answer_health_uses_selected_commit(project, full_worker, monkeypatch):
     parent = git(project, "rev-parse", "HEAD")
     await refresh_mod.refresh_pipeline(project)

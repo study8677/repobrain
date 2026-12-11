@@ -96,15 +96,35 @@ jobs:
 
       - name: Set up Python
         uses: actions/setup-python@v6
+        env:
+          # pipx validates interpreter ownership and permissions before injection.
+          AGENT_TOOLSDIRECTORY: ${{ runner.temp }}/repobrain-python
         with:
           python-version: "3.12"
           cache: pip
 
       - name: Install clean-room test dependency
-        run: python -m pip install --upgrade pip pipx
+        run: |
+          python -m venv "$RUNNER_TEMP/repobrain-release-venv"
+          "$RUNNER_TEMP/repobrain-release-venv/bin/python" -m pip install --upgrade pip pipx
+          echo "$RUNNER_TEMP/repobrain-release-venv/bin" >> "$GITHUB_PATH"
 
       - name: Verify fresh install and v0.3.0 upgrade
-        run: python scripts/check_clean_install.py --mode all --from-tag v0.3.0
+        env:
+          TMPDIR: ${{ runner.temp }}
+        shell: bash
+        run: |
+          set +e
+          python scripts/check_clean_install.py --mode all --from-tag v0.3.0 2>&1 | tee "$RUNNER_TEMP/repobrain-install-check.log"
+          result=${PIPESTATUS[0]}
+          if (( result != 0 )); then
+            diagnostic=$(tail -n 35 "$RUNNER_TEMP/repobrain-install-check.log")
+            diagnostic=${diagnostic//%/%25}
+            diagnostic=${diagnostic//$'\r'/%0D}
+            diagnostic=${diagnostic//$'\n'/%0A}
+            printf '::error title=RepoBrain clean install failed::%s\n' "$diagnostic"
+          fi
+          exit "$result"
 
   windows-test:
     runs-on: windows-latest
