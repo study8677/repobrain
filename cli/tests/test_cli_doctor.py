@@ -278,3 +278,145 @@ def test_versioned_doctor_follows_checked_out_commit(tmp_path: Path, monkeypatch
         assert "knowledge from ancestor commit" in _git_commit_lag(tmp_path)
     finally:
         reset_settings()
+
+
+# ── User-level runner defaults (~/.config/repobrain/.env) ──────────
+
+
+def _write_user_defaults(home: Path, text: str) -> None:
+    config = home / ".config" / "repobrain"
+    config.mkdir(parents=True, exist_ok=True)
+    (config / ".env").write_text(text, encoding="utf-8")
+
+
+def _clear_config_env(monkeypatch) -> None:
+    for key in (
+        "OPENAI_BASE_URL",
+        "OPENAI_API_KEY",
+        "OPENAI_MODEL",
+        "RB_HOST_RUNNER",
+        "RB_HOST_COMMAND",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
+def test_doctor_reports_user_default_runner(
+    tmp_path: Path, monkeypatch, isolated_home: Path
+) -> None:
+    """A fresh checkout reports the user-level runner default as its config."""
+    _write_user_defaults(isolated_home, "RB_HOST_RUNNER=codex\n")
+    _write_knowledge(tmp_path)
+    _clear_config_env(monkeypatch)
+
+    def which(name, *args, **kwargs):
+        return {"rb-ask": "/usr/local/bin/rb-ask", "codex": "/usr/local/bin/codex"}.get(name)
+
+    def run(cmd, **kwargs):
+        if cmd and cmd[0] == "/usr/local/bin/codex":
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return _git_run_with_lag(0)(cmd, **kwargs)
+
+    with patch("rb_cli.cli.shutil.which", side_effect=which):
+        with patch("rb_cli.cli.subprocess.run", side_effect=run):
+            result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert "✓ user config: RB_HOST_RUNNER=codex" in result.output
+    assert "✓ Provider reachability: codex host runner login status ok" in result.output
+
+
+def test_doctor_project_env_beats_user_default(
+    tmp_path: Path, monkeypatch, isolated_home: Path
+) -> None:
+    """A project's own .env runner wins over the user-level default."""
+    _write_user_defaults(isolated_home, "RB_HOST_RUNNER=codex\n")
+    _write_knowledge(tmp_path)
+    (tmp_path / ".env").write_text(
+        "RB_HOST_RUNNER=generic\nRB_HOST_COMMAND=cli {prompt_file}\n", encoding="utf-8"
+    )
+    _clear_config_env(monkeypatch)
+
+    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
+        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
+            result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert "✓ .env config: RB_HOST_RUNNER=generic" in result.output
+    assert "⚠ Provider reachability: generic host runner is not checked" in result.output
+
+
+def test_doctor_process_env_beats_user_default(
+    tmp_path: Path, monkeypatch, isolated_home: Path
+) -> None:
+    """The process environment wins over the user-level default."""
+    _write_user_defaults(isolated_home, "RB_HOST_RUNNER=codex\n")
+    _write_knowledge(tmp_path)
+    for key in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("RB_HOST_RUNNER", "generic")
+    monkeypatch.setenv("RB_HOST_COMMAND", "cli {prompt_file}")
+
+    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
+        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
+            result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert "✓ process env config: RB_HOST_RUNNER=generic" in result.output
+
+
+def test_doctor_user_default_respects_explicit_api_backend(
+    tmp_path: Path, monkeypatch, isolated_home: Path
+) -> None:
+    """A user runner default must not take over an API-backend project."""
+    _write_user_defaults(isolated_home, "RB_HOST_RUNNER=codex\n")
+    _write_env(tmp_path)
+    _write_knowledge(tmp_path)
+    _clear_config_env(monkeypatch)
+
+    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
+        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
+            with _mock_provider_ok():
+                result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert "✓ .env config:" in result.output
+    assert "RB_HOST_RUNNER=codex" not in result.output
+
+
+def test_doctor_user_default_generic_still_requires_command(
+    tmp_path: Path, monkeypatch, isolated_home: Path
+) -> None:
+    """A generic user default without a command keeps the existing error."""
+    _write_user_defaults(isolated_home, "RB_HOST_RUNNER=generic\n")
+    _write_knowledge(tmp_path)
+    _clear_config_env(monkeypatch)
+
+    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
+        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
+            result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert (
+        "✗ user config: missing RB_HOST_COMMAND for RB_HOST_RUNNER=generic; run rb-setup"
+        in result.output
+    )
+
+
+def test_doctor_user_file_scope_is_runner_keys_only(
+    tmp_path: Path, monkeypatch, isolated_home: Path
+) -> None:
+    """Keys outside the runner pair are ignored, keeping current behavior."""
+    _write_user_defaults(
+        isolated_home,
+        "OPENAI_API_KEY=sk-hush\nRB_HOST_MODEL=some-model\n",
+    )
+    _write_knowledge(tmp_path)
+    _clear_config_env(monkeypatch)
+
+    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
+        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
+            result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert "✗ .env config: .env missing; run rb-setup" in result.output
+    assert "sk-hush" not in result.output

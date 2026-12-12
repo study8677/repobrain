@@ -6,6 +6,53 @@ from typing import Iterator, List, Optional
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# Optional user-level defaults (~/.config/repobrain/.env). Only these two
+# keys are honored, so the file cannot quietly widen its scope, and they apply
+# only when neither the process nor the project .env configured the runner
+# and the project has no explicit OpenAI-compatible backend.
+USER_ENV_RELATIVE_PATH = (".config", "repobrain", ".env")
+USER_ENV_KEYS = ("RB_HOST_RUNNER", "RB_HOST_COMMAND")
+API_BACKEND_KEYS = ("OPENAI_BASE_URL", "OPENAI_API_KEY")
+
+
+def read_user_env_defaults(home: Path | None = None) -> dict[str, str]:
+    """Read the optional user defaults file (~/.config/repobrain/.env).
+
+    Only ``RB_HOST_RUNNER`` and ``RB_HOST_COMMAND`` are honored; every other
+    key is ignored. Reading never creates or edits anything anywhere.
+    """
+    path = (home or Path.home()).joinpath(*USER_ENV_RELATIVE_PATH)
+    if not path.is_file():
+        return {}
+    values: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip("\"'")
+        if key in USER_ENV_KEYS and value:
+            values[key] = value
+    return values
+
+
+def _apply_user_env_defaults(settings: "Settings") -> None:
+    """Fill unset runner settings from the user defaults file.
+
+    Precedence, highest first: process environment, project ``.env``, user
+    defaults. A key the process or the project already set — even to an
+    empty value — is left alone, and a project with an explicitly configured
+    API backend is never taken over by a user runner default.
+    """
+    if any(getattr(settings, key, "").strip() for key in API_BACKEND_KEYS):
+        return
+    user_values = read_user_env_defaults()
+    for key in USER_ENV_KEYS:
+        if key in settings.model_fields_set or not user_values.get(key):
+            continue
+        setattr(settings, key, user_values[key])
+
 
 class MCPServerConfig(BaseSettings):
     """Configuration for a single MCP server."""
@@ -153,6 +200,10 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    def model_post_init(self, __context) -> None:
+        """Apply the user-level runner defaults after normal env/.env loading."""
+        _apply_user_env_defaults(self)
 
     @property
     def project_root_path(self) -> Path:
