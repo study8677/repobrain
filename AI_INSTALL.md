@@ -127,7 +127,7 @@ Check in this order and use the **first** one that is available and logged in:
    RB_HOST_RUNNER=generic
    RB_HOST_COMMAND=trae-cli exec --cd {workspace} --sandbox read-only --skip-git-repo-check --ephemeral -o {output_file}
    RB_HOST_OUTPUT_MODE=file
-   RB_HOST_TIMEOUT_SECONDS=240
+   RB_HOST_TIMEOUT_SECONDS=600
    ```
 
 2. **Codex** — `command -v codex` and `codex login status`. If OK, write to `.env`:
@@ -136,7 +136,7 @@ Check in this order and use the **first** one that is available and logged in:
    RB_HOST_RUNNER=codex
    # RB_HOST_MODEL is optional; leave it unset to use the codex login's default
    # model. Set it only to force a specific one, e.g. RB_HOST_MODEL=gpt-5.3-codex-spark
-   RB_HOST_TIMEOUT_SECONDS=240
+   RB_HOST_TIMEOUT_SECONDS=600
    RB_HOST_MAX_CONTEXT_CHARS=60000
    ```
 
@@ -146,7 +146,7 @@ Check in this order and use the **first** one that is available and logged in:
    RB_HOST_RUNNER=generic
    RB_HOST_COMMAND=claude -p --add-dir {workspace}
    RB_HOST_OUTPUT_MODE=stdout
-   RB_HOST_TIMEOUT_SECONDS=240
+   RB_HOST_TIMEOUT_SECONDS=600
    ```
 
 4. **Fallback — no local CLI found.** Only if none of the above is available, tell the user a

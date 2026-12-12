@@ -123,7 +123,7 @@ For the **Codex** local runner (built-in preset, no command template):
 ```
 RB_HOST_RUNNER=codex
 RB_HOST_MODEL=gpt-5.3-codex-spark
-RB_HOST_TIMEOUT_SECONDS=240
+RB_HOST_TIMEOUT_SECONDS=600
 RB_HOST_MAX_CONTEXT_CHARS=60000
 RB_ASK_TIMEOUT_SECONDS=120
 ```
@@ -136,7 +136,7 @@ For a **generic** local runner (Trae / Claude / other) — substitute the `RB_HO
 RB_HOST_RUNNER=generic
 RB_HOST_COMMAND=<the chosen command template>
 RB_HOST_OUTPUT_MODE=<file or stdout>
-RB_HOST_TIMEOUT_SECONDS=240
+RB_HOST_TIMEOUT_SECONDS=600
 RB_HOST_MAX_CONTEXT_CHARS=60000
 RB_ASK_TIMEOUT_SECONDS=120
 ```

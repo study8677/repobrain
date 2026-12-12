@@ -141,6 +141,35 @@ def _is_retryable_error(exc: Exception) -> bool:
     return is_retryable_provider_error(exc, retry_bare_timeout=False)
 
 
+# Overhead allowed on top of one host-runner call when the outer per-group
+# module budget is derived from it: process start, prompt assembly and parsing.
+MODULE_TIMEOUT_OVERHEAD_SECONDS = 60.0
+
+# Matches the RB_HOST_TIMEOUT_SECONDS default in config.py.
+DEFAULT_HOST_TIMEOUT_SECONDS = 600.0
+
+
+def module_agent_timeout() -> float:
+    """Outer per-group budget for module agents, in seconds.
+
+    An explicit RB_MODULE_AGENT_TIMEOUT_SECONDS always wins. Otherwise the
+    budget is the host runner's own timeout plus a small overhead, so a group
+    that legitimately uses the whole host call is not cut off by the outer
+    limit (#138).
+    """
+    explicit = os.environ.get("RB_MODULE_AGENT_TIMEOUT_SECONDS", "").strip()
+    if explicit:
+        return float(explicit)
+    raw_host = os.environ.get("RB_HOST_TIMEOUT_SECONDS", "").strip()
+    try:
+        host = float(raw_host) if raw_host else DEFAULT_HOST_TIMEOUT_SECONDS
+    except ValueError:
+        host = DEFAULT_HOST_TIMEOUT_SECONDS
+    if host <= 0:
+        host = DEFAULT_HOST_TIMEOUT_SECONDS
+    return host + MODULE_TIMEOUT_OVERHEAD_SECONDS
+
+
 async def _run_with_retry(
     coro_fn,
     *args,
@@ -386,7 +415,7 @@ async def _refresh_pipeline_into_generation(
         finish("git_insights", "skipped")
         finish("module_registry", "skipped")
     else:
-        module_timeout = float(os.environ.get("RB_MODULE_AGENT_TIMEOUT_SECONDS", "300"))
+        module_timeout = module_agent_timeout()
         need_git_insights = not completed("git_insights", ("modules/_git_insights.md",))
 
         async def _run_module_docs_stage() -> None:
