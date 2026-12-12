@@ -1,48 +1,27 @@
-# vhs tape file — RepoBrain README hero demo
-#
-# Prerequisites:
-#   brew install vhs
-#
-# Build:
-#   vhs docs/assets/demo.tape
-#
-# Outputs: docs/assets/demo.gif (≈ 30s, ≤ 5MB target)
-
+# Run from the repository root with Python 3.10+, Git, rb-context, VHS, ttyd,
+# Chrome and FFmpeg on PATH. Use "vhs docs/assets/demo.tape" to re-record.
+# The Python example creates temporary checkouts, calls rb-context once and
+# renders its JSON. Pass --json to the example to inspect the source response.
 Output docs/assets/demo.gif
-
-Set FontSize 18
-Set FontFamily "JetBrains Mono"
-Set Width 1280
-Set Height 720
-Set Padding 40
+Set Shell bash
+Set FontSize 24
+Set FontFamily "Menlo"
+Set Width 1120
+Set Height 542
+Set Padding 34
 Set Theme "Catppuccin Mocha"
-Set TypingSpeed 55ms
-Set PlaybackSpeed 1.0
+Set Framerate 12
+Set TypingSpeed 40ms
 
-# Use the demo mock so the recording doesn't depend on a live LLM call
 Hide
-Type "alias rb-ask='bash docs/assets/demo-mock.sh'"
+Type@1ms "export PS1='$ '; unset PROMPT_COMMAND NO_COLOR; clear"
 Enter
-Type "clear"
+Sleep 200ms
+Type@1ms '# What could a change to issue_refund affect?'
 Enter
+Sleep 250ms
 Show
-
-Sleep 800ms
-Type "rb-ask "
-Sleep 200ms
-Type `'How does the multi-agent cluster work?'`
-Sleep 500ms
+Type "python docs/examples/refund_demo.py"
+Sleep 300ms
 Enter
-
-# Mock script self-paces its output (sleeps + colorized lines)
-Sleep 8s
-
-# Tail: a second, structural question to show graph enrichment
-Type "rb-ask "
-Sleep 200ms
-Type `'Who calls refresh_pipeline?'`
-Sleep 500ms
-Enter
-Sleep 6s
-
-Sleep 1.5s
+Sleep 7s

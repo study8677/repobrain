@@ -217,9 +217,16 @@ def check_llm_configuration_docs() -> None:
 def check_positioning_contract() -> None:
     require_contains(
         "README.md",
-        "Cross-IDE repository knowledge engine for grounded codebase Q&A.",
+        "Trace a change across Git repos in one local query.",
     )
     require_contains("README.md", "## Support Matrix")
+    for readme in ("README.md", "README_CN.md", "README_ES.md"):
+        require_contains(readme, "python docs/examples/refund_demo.py")
+        require_contains(readme, "rb-context --workspace")
+        require_contains(readme, "docs/assets/impact.svg")
+    for asset in ("docs/assets/impact.svg", "docs/assets/demo.gif", "docs/examples/refund_demo.py"):
+        if not (ROOT / asset).is_file() or (ROOT / asset).stat().st_size == 0:
+            fail(f"Missing README example or asset: {asset}")
     require_contains(
         "docs/en/PHILOSOPHY.md",
         "RepoBrain is that repository knowledge layer.",

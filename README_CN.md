@@ -1,130 +1,88 @@
 <div align="center">
 
-<img src="docs/assets/logo.svg" alt="RepoBrain" width="200"/>
+<img src="docs/assets/logo.svg" width="76" alt="RepoBrain"/>
 
-# RepoBrain（仓库大脑）
+# RepoBrain
 
-把代码整理成知识库，让 AI 基于源码回答问题。
+**改动一个接口，哪些仓库会受影响？一次本地查询就能找到线索。**
 
-<sub>原名 <b>Antigravity Workspace Template</b> —— 同一个项目，全新的名字。</sub>
+让 Codex 和 Claude Code 找到调用方、接口实现和消息消费者，直接定位到源码文件和行号。
 
-[English](README.md) · **中文** · [Español](README_ES.md)
-
-[![License](https://img.shields.io/badge/License-MIT-green?style=for-the-badge)](LICENSE)
-[![Python](https://img.shields.io/badge/Python-3.10+-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://python.org/)
-[![CI](https://img.shields.io/github/actions/workflow/status/study8677/repobrain/test.yml?style=for-the-badge&label=CI)](https://github.com/study8677/repobrain/actions)
-[![DeepWiki](https://img.shields.io/badge/DeepWiki-Docs-blue?style=for-the-badge&logo=gitbook&logoColor=white)](https://deepwiki.com/study8677/repobrain)
-[![NLPM](https://img.shields.io/badge/NLPM-audited-7C3AED?style=for-the-badge)](https://github.com/xiaolai/nlpm-for-claude)
-
-<img src="docs/assets/demo.gif" alt="rb-ask 演示 — 向代码库提问,答案带文件路径和行号" width="800"/>
+[快速开始](#快速开始) · [多仓指南](docs/zh/AGENT_CONTEXT.md) · [English](README.md) · [Español](README_ES.md)
 
 </div>
 
-RepoBrain 帮你理解陌生项目、定位功能实现，并获得带源码引用的回答。
-项目知识保存在 `.repobrain/`，可以在支持的 IDE 和 Agent 之间共享。
+<img src="docs/assets/impact.svg" alt="退款 API 的潜在影响范围包括发起请求的前端和订阅 v2 事件的后台服务" width="980"/>
 
-## 项目理念
-
-> AI Agent 的能力上限 = **它能读到的上下文质量。**
-
-引擎是核心：`rb-refresh` 部署多智能体集群自主阅读代码——每个模块分配专属 Agent 生成知识文档。`rb-ask` 将问题路由到对应 Agent，答案有据可查，带文件路径和行号。
-
-**与其给 Claude Code / Codex 一个仓库 `grep` 让它自己找，不如给它一个仓库版本的 ChatGPT。**
-
-```
-传统做法：                           RepoBrain 做法：
-  CLAUDE.md = 5000 行文档              Claude Code 调用 ask_project("auth 怎么工作的？")
-  Agent 全部读入，大半遗忘              Router → ModuleAgent 读真实源码，返回精准答案
-  幻觉率居高不下                       有据可查，带文件路径和行号
-```
-
-| 痛点 | 没有 RepoBrain | 有 RepoBrain |
-|:----|:----------------|:--------------|
-| Agent 忘记代码风格 | 反复纠正同样的问题 | 读取 `.repobrain/conventions.md` —— 一次到位 |
-| 接手新代码库 | Agent 只能猜测架构 | `rb-refresh` → ModuleAgent 自主学习每个模块 |
-| 切换 IDE | 每个 IDE 规则不同 | 一个 `.repobrain/` 目录 —— 所有 IDE 共享 |
-| 问"X 怎么实现的？" | Agent 胡乱翻文件 | `ask_project` MCP → Router 精准路由到负责模块的 Agent |
-
-架构是**文件 + 实时问答引擎**，而非插件。跨 IDE、跨 LLM、零平台锁定。
-
-完整的产品主张与设计原则见[项目理念文档](docs/zh/PHILOSOPHY.md)。
+两个后台服务都有 `credit()`，但只有一个订阅了 `refund.approved.v2`。在这个[四仓示例](docs/examples/refund_demo.py)里，Agent 可以根据事件版本排除旧服务，再打开真正相关的代码。
 
 ## 快速开始
 
-把下面这句话交给能够在你项目里执行命令的 AI 助手：
-
-> 阅读 [AI_INSTALL.md](https://github.com/study8677/repobrain/blob/main/AI_INSTALL.md)，照着它在当前项目里安装 RepoBrain。
-
-安装指南会完成工具安装、模型配置、知识库构建和一次问答检查。本机已登录的
-Trae 等命令行工具可以作为后端，无需额外 API key；也支持 OpenAI 兼容 API。
-需要 Python 3.10+、至少有一次提交的 Git 仓库，以及刷新时干净的工作区。
-
-各平台安装和手动配置见 [安装指南](INSTALL.md)与[快速开始文档](docs/zh/QUICK_START.md)。
-在现有项目里建立知识库，不需要先运行 `rb init` 或 `rb-init`。
-
-## 给编程 Agent 的本地检索
-
-安装 Engine 后即可运行 `rb-context --anchor submitRefund`。查询读取当前源码和已有索引，无需 API Key。外层模型可以一次检索多个独立 Git 仓库，追踪 HTTP、RPC 和消息事件，再按引用补读代码。关联仅代表静态证据。
-
-参见[多仓清单、影响分析与批量刷新](docs/zh/AGENT_CONTEXT.md)。
-
-## 日常使用
-
-安装并配置好后，在项目目录中运行：
+准备好 Python 3.10+、Git 和 [pipx](https://pipx.pypa.io/)，就可以运行示例。**无需 API Key，无需先建库，也无需启动 MCP。**
 
 ```bash
-rb-refresh
-rb-ask "这个项目的认证逻辑是怎么实现的？"
+git clone https://github.com/study8677/repobrain.git
+cd repobrain
+pipx install ./engine
+python docs/examples/refund_demo.py
 ```
 
-`rb-refresh` 会自动选择首次构建、提交后的增量更新或匹配任务的中断续跑。
-知识库已是最新时直接跳过，不调用模型。上次失败了，再运行同一个命令即可继续。
+脚本在临时目录里创建四个独立 Git 仓库，实际执行 `rb-context --impact` 并精简展示返回的 JSON。不会改动你的业务仓库。
 
-只有需要重新生成全部知识时，才运行：
+<details>
+<summary>查看真实终端录屏</summary>
+
+<img src="docs/assets/demo.gif" width="900" alt="本地运行退款影响分析的终端录屏"/>
+
+</details>
+
+### 换成自己的项目
+
+把下面的路径和函数名换成项目里的实际值。单仓场景下，在仓库中运行 `rb-context --anchor myFunction` 即可。
 
 ```bash
-rb-refresh --full
+rb-context --workspace ./web --workspace ./api --workspace ./worker \
+  --anchor issue_refund --impact
 ```
 
-`rb-ask` 使用已有知识库回答，附带源码证据。代码有新提交时会提醒刷新，
-但提问过程中不会更新知识库。
+Agent 先拿到可能的关联和源码位置，需要更多细节时可以一次展开多条引用。常用的仓库组合可以[保存成一份项目清单](docs/zh/AGENT_CONTEXT.md)，后续无需反复传路径。
 
-可以这样提问：
+## Agent 可以查什么
 
-- 这个接口在哪里实现，哪些地方调用了它？
-- 数据从页面到后端经过了哪些步骤？
-- 修改这个函数，会影响哪些模块？
+- **谁在调用这个接口？** 按 HTTP 方法和路径，或 gRPC 服务名和方法名，查找调用方及实现线索。
+- **谁会收到这条事件？** 按主题和版本查找订阅者。要确认实际投递，还需核对消息系统配置和运行记录。
+- **证据和当前分支一致吗？** 分别检查各仓的提交、知识版本和未提交改动。缺少某个仓库时，保留其余仓库的结果并标记 `partial: true`。
+
+## 接入方式
+
+| 环境 | 使用方式 |
+|---|---|
+| Claude Code、Codex CLI | [安装插件](INSTALL.md)，让模型按任务选择 [rb-context 技能](skills/rb-context/SKILL.md)。 |
+| Cursor、Windsurf、Gemini CLI、VS Code + Copilot、Cline、Aider、DeepSeek Harness | 按宿主支持情况使用 CLI、可选规则文件或 MCP。 |
+| 脚本和其他 Agent | 直接读取 `rb-context` 的 JSON。仅支持 MCP 时，配置一个 `rb-mcp --project shop.json` 即可调用 `get_context`。 |
+
+## 历史评测
+
+2026 年 9 月的[代码问答评测](benchmarks/codegraph-comparison/results/latest-v2-full-report.zh-CN.md)在 Flask、ripgrep、Vite 和 Prometheus 上为每个工具执行了 60 次查询。结果对应当时使用模型的问答流程，未评测新版 `rb-context`。
+
+| 指标 | RepoBrain | CodeGraph + Trae |
+|---|---:|---:|
+| 盲评加权语义正确率 | **95.83%** | 84.17% |
+| 成功查询 | **60/60** | 53/60 |
+| 证据提及召回率 | 75.0% | **79.8%** |
+| 首次构建耗时 | 7,420.63 秒 | **9.58 秒** |
+
+RepoBrain 首次构建时生成了知识文档，CodeGraph 构建了静态代码图。单独的 Grafana 压力测试中，只有 CodeGraph 产出了可用结果。
 
 ## 工作原理
 
-```text
-源码 → rb-refresh → .repobrain/ 知识库 → rb-ask → 带代码引用的回答
-```
+`rb-context` 在本地检索当前源码和可用索引，不额外调用模型。每个仓库保留自己的 Git 历史和可选的 `.repobrain/` 知识库。一次查询最多沿静态契约追踪两跳，动态路由和自定义封装仍需核对。
 
-RepoBrain 把相关代码分组、生成模块知识，并为问题选择相关上下文。
-知识保存在项目里，支持的 IDE 可以共享同一份内容。更新先写入临时版本，
-完整成功后才生效；失败时继续保留原有可用知识库。
+- **建立静态索引**　工作区干净时执行 `rb-refresh --scan-only`。查看项目各仓状态用 `rb-refresh --project shop.json --status`。
+- **让 RepoBrain 生成独立回答**　[配置模型](INSTALL.md)并运行 `rb-refresh` 后，执行 `rb-ask "登录认证是怎么实现的？"`。
+- **让 AI 助手安装**　把 [AI_INSTALL.md](AI_INSTALL.md) 交给助手。已有项目可以跳过 `rb init`。
 
-首次构建会调用配置好的模型，可能需要数分钟，大仓库更久。
-刷新前需要提交修改，或用 `git stash` 暂时收起修改。IDE 规则文件和新项目模板属于可选功能，
-详见[完整用法](docs/zh/USAGE.md)。
-
-## 支持方式
-
-| 使用方式 | 环境 | 如何接入 |
-|:---------|:-----|:---------|
-| 原生插件 | Claude Code、Codex CLI | 用斜杠命令完成配置、刷新和提问。 |
-| 兼容 IDE | Cursor、Windsurf、Gemini CLI、VS Code + Copilot、Cline、Aider、DeepSeek Harness | 共享上下文文件、CLI 或 MCP 客户端。 |
-| 其他 Agent 和脚本 | 能执行命令或调用 MCP 的环境 | CLI/JSON 输出，或可选的 `rb-mcp`。 |
-
-平台命令差异、JSON 输出和 MCP 注册步骤见[完整用法](docs/zh/USAGE.md)与[安装指南](INSTALL.md)。
-
-## 评测
-
-项目在 Flask、ripgrep、Vite、Prometheus 上进行过固定源码访问权限和模型路由的
-RepoBrain / CodeGraph + Trae 对比。[完整报告](benchmarks/codegraph-comparison/results/latest-v2-full-report.zh-CN.md)
-包含正确率、查询耗时、Token 和首次建库成本。结果只适用于这组实验；
-AI 知识生成和静态代码图索引是不同的工作负载。
+[架构说明](docs/zh/SWARM_PROTOCOL.md) · [项目理念](docs/zh/PHILOSOPHY.md) · [快速上手](docs/zh/QUICK_START.md)
 
 ## 详细文档
 
@@ -266,3 +224,5 @@ MIT License. 详见 [LICENSE](LICENSE)。
 友情链接：[LINUX DO](https://linux.do/)
 
 </div>
+
+<sub>原名 Antigravity Workspace Template。</sub>
