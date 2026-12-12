@@ -16,6 +16,19 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 
+@pytest.fixture(autouse=True)
+def isolated_home(tmp_path, monkeypatch):
+    """Point HOME at an empty per-test directory.
+
+    Settings now read the optional user defaults file
+    (~/.config/repobrain/.env); tests must not inherit the developer's.
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    return home
+
+
 @pytest.fixture
 def commit_workspace():
     """Return a helper that initializes and commits a clean fixture repo."""
