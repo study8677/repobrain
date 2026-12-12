@@ -278,3 +278,116 @@ def test_versioned_doctor_follows_checked_out_commit(tmp_path: Path, monkeypatch
         assert "knowledge from ancestor commit" in _git_commit_lag(tmp_path)
     finally:
         reset_settings()
+
+
+def _write_user_runner(tmp_path: Path, monkeypatch, text: str) -> Path:
+    config_home = tmp_path / "xdg"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+    path = config_home / "repobrain" / ".env"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_doctor_reports_user_config_default(tmp_path: Path, monkeypatch) -> None:
+    """A user-level runner default is reported in a fresh checkout."""
+    _write_knowledge(tmp_path)
+    for key in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL", "RB_HOST_RUNNER", "RB_HOST_COMMAND"):
+        monkeypatch.delenv(key, raising=False)
+    _write_user_runner(tmp_path, monkeypatch, "RB_HOST_RUNNER=codex\n")
+
+    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
+        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
+            with patch("rb_cli.cli._check_provider", return_value=("✓", "mocked provider")):
+                result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert "✓ user config: RB_HOST_RUNNER=codex" in result.output
+    assert not (tmp_path / ".env").exists()
+
+
+def test_doctor_project_env_wins_over_user_default(tmp_path: Path, monkeypatch) -> None:
+    """An explicit project runner keeps priority over the user default."""
+    _write_knowledge(tmp_path)
+    for key in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL", "RB_HOST_RUNNER", "RB_HOST_COMMAND"):
+        monkeypatch.delenv(key, raising=False)
+    (tmp_path / ".env").write_text(
+        "RB_HOST_RUNNER=generic\nRB_HOST_COMMAND=project-cli\n", encoding="utf-8"
+    )
+    _write_user_runner(tmp_path, monkeypatch, "RB_HOST_RUNNER=codex\n")
+
+    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
+        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
+            with patch("rb_cli.cli._check_provider", return_value=("✓", "mocked provider")):
+                result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert "✓ .env config: RB_HOST_RUNNER=generic" in result.output
+
+
+def test_doctor_process_env_wins_over_user_default(tmp_path: Path, monkeypatch) -> None:
+    """A process-level runner keeps priority over the user default."""
+    _write_knowledge(tmp_path)
+    for key in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("RB_HOST_RUNNER", "generic")
+    monkeypatch.setenv("RB_HOST_COMMAND", "process-cli")
+    _write_user_runner(tmp_path, monkeypatch, "RB_HOST_RUNNER=codex\n")
+
+    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
+        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
+            with patch("rb_cli.cli._check_provider", return_value=("✓", "mocked provider")):
+                result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert "✓ process env config: RB_HOST_RUNNER=generic" in result.output
+
+
+def test_doctor_user_default_does_not_take_over_api_backend(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """An API-backed project ignores the personal host-runner default."""
+    _write_env(tmp_path)
+    _write_knowledge(tmp_path)
+    for key in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL", "RB_HOST_RUNNER", "RB_HOST_COMMAND"):
+        monkeypatch.delenv(key, raising=False)
+    _write_user_runner(tmp_path, monkeypatch, "RB_HOST_RUNNER=codex\n")
+
+    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
+        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
+            with _mock_provider_ok():
+                result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert "OPENAI_API_KEY=sk-t...7890" in result.output
+    assert "RB_HOST_RUNNER=codex" not in result.output
+
+
+def test_doctor_and_engine_agree_on_runner_across_workspaces(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Doctor diagnostics and engine settings resolve the same runner A, B, A."""
+    pytest.importorskip("repobrain_engine")
+    from repobrain_engine.config import Settings
+
+    from rb_cli.cli import _load_workspace_env
+
+    workspace_a = tmp_path / "a"
+    workspace_b = tmp_path / "b"
+    workspace_a.mkdir()
+    workspace_b.mkdir()
+    for key in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL", "RB_HOST_RUNNER", "RB_HOST_COMMAND"):
+        monkeypatch.delenv(key, raising=False)
+    _write_user_runner(tmp_path, monkeypatch, "RB_HOST_RUNNER=codex\n")
+    (workspace_b / ".env").write_text(
+        "RB_HOST_RUNNER=generic\nRB_HOST_COMMAND=workspace-b-cli\n", encoding="utf-8"
+    )
+
+    def resolved(workspace: Path) -> tuple[str, str]:
+        _, values, _ = _load_workspace_env(workspace)
+        settings = Settings(PROJECT_ROOT=str(workspace), _env_file=str(workspace / ".env"))
+        return values.get("RB_HOST_RUNNER", ""), settings.RB_HOST_RUNNER
+
+    assert resolved(workspace_a) == ("codex", "codex")
+    assert resolved(workspace_b) == ("generic", "generic")
+    assert resolved(workspace_a) == ("codex", "codex")
