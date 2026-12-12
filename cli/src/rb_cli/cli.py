@@ -138,9 +138,18 @@ def _run_hub(workspace: Path, *args: str) -> int:
     return 1
 
 
-def _load_workspace_env(workspace: Path) -> tuple[bool, dict[str, str]]:
-    """Load simple KEY=VALUE entries from the workspace .env plus process env."""
-    env_path = workspace / ".env"
+_USER_RUNNER_KEYS = ("RB_HOST_RUNNER", "RB_HOST_COMMAND")
+
+
+def _user_config_path() -> Path:
+    """Return the optional per-user RepoBrain config file."""
+    config_home = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(config_home).expanduser() if config_home else Path.home() / ".config"
+    return base / "repobrain" / ".env"
+
+
+def _read_env_values(env_path: Path) -> dict[str, str]:
+    """Read simple KEY=VALUE entries from a dotenv file, if it exists."""
     values: dict[str, str] = {}
     if env_path.is_file():
         for raw_line in env_path.read_text(encoding="utf-8").splitlines():
@@ -152,6 +161,19 @@ def _load_workspace_env(workspace: Path) -> tuple[bool, dict[str, str]]:
             value = value.strip().strip("\"'")
             if key:
                 values[key] = value
+    return values
+
+
+def _load_workspace_env(workspace: Path) -> tuple[bool, dict[str, str], bool]:
+    """Load workspace .env, process env, then user-level runner defaults.
+
+    Returns ``(workspace_env_exists, values, runner_from_user_default)``.
+    Precedence is process environment, project ``.env``, then
+    ``~/.config/repobrain/.env`` for ``RB_HOST_RUNNER`` and ``RB_HOST_COMMAND``
+    only. A project with an API backend configured keeps that backend.
+    """
+    env_path = workspace / ".env"
+    values = _read_env_values(env_path)
     for key in (
         "OPENAI_BASE_URL",
         "OPENAI_API_KEY",
@@ -161,7 +183,19 @@ def _load_workspace_env(workspace: Path) -> tuple[bool, dict[str, str]]:
     ):
         if os.environ.get(key):
             values[key] = os.environ[key]
-    return env_path.is_file(), values
+    runner_from_user = False
+    if not (values.get("OPENAI_BASE_URL") or values.get("OPENAI_API_KEY")):
+        defaults = {
+            key: value
+            for key, value in _read_env_values(_user_config_path()).items()
+            if key in _USER_RUNNER_KEYS
+        }
+        if defaults.get("RB_HOST_RUNNER") and not values.get("RB_HOST_RUNNER"):
+            values["RB_HOST_RUNNER"] = defaults["RB_HOST_RUNNER"]
+            runner_from_user = True
+        if defaults.get("RB_HOST_COMMAND") and not values.get("RB_HOST_COMMAND"):
+            values["RB_HOST_COMMAND"] = defaults["RB_HOST_COMMAND"]
+    return env_path.is_file(), values, runner_from_user
 
 
 def _mask_secret(value: str) -> str:
@@ -589,7 +623,7 @@ def doctor_cmd(
         _doctor_print(f"✗ Engine install: {engine_detail}")
         blocking = True
 
-    env_exists, env_values = _load_workspace_env(workspace_path)
+    env_exists, env_values, runner_from_user = _load_workspace_env(workspace_path)
     openai_keys = ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL")
     missing = [key for key in openai_keys if not env_values.get(key)]
     host_runner = env_values.get("RB_HOST_RUNNER", "").strip().lower()
@@ -599,6 +633,8 @@ def doctor_cmd(
         host_runner == "generic" and bool(host_command)
     )
     config_source = ".env" if env_exists else "process env"
+    if runner_from_user:
+        config_source = "user"
     if openai_ready:
         key = _mask_secret(env_values.get("OPENAI_API_KEY", ""))
         _doctor_print(

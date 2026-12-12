@@ -3,8 +3,42 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Iterator, List, Optional
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+USER_RUNNER_KEYS = ("RB_HOST_RUNNER", "RB_HOST_COMMAND")
+
+
+def user_config_path() -> Path:
+    """Return the optional per-user RepoBrain config file."""
+    config_home = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(config_home).expanduser() if config_home else Path.home() / ".config"
+    return base / "repobrain" / ".env"
+
+
+def read_user_runner_defaults() -> dict[str, str]:
+    """Read only the host-runner defaults from the optional user config file.
+
+    API keys, endpoints, and every other setting are deliberately out of scope
+    for this file. A missing file simply means no user defaults.
+    """
+    path = user_config_path()
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return {}
+    values: dict[str, str] = {}
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key not in USER_RUNNER_KEYS:
+            continue
+        values[key] = value.strip().strip("\"'")
+    return values
 
 
 class MCPServerConfig(BaseSettings):
@@ -153,6 +187,24 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    @model_validator(mode="after")
+    def _apply_user_runner_defaults(self) -> "Settings":
+        """Apply personal runner defaults below process env and project .env.
+
+        Only empty fields are filled, so an explicitly configured runner in the
+        process environment or project .env always wins. A project with an API
+        backend configured keeps that backend instead of inheriting a personal
+        host-runner default.
+        """
+        if self.OPENAI_BASE_URL or self.OPENAI_API_KEY:
+            return self
+        defaults = read_user_runner_defaults()
+        if not self.RB_HOST_RUNNER and defaults.get("RB_HOST_RUNNER"):
+            self.RB_HOST_RUNNER = defaults["RB_HOST_RUNNER"]
+        if not self.RB_HOST_COMMAND and defaults.get("RB_HOST_COMMAND"):
+            self.RB_HOST_COMMAND = defaults["RB_HOST_COMMAND"]
+        return self
 
     @property
     def project_root_path(self) -> Path:

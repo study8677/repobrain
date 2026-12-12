@@ -106,6 +106,24 @@ The generic runner never picks a model for you (`RB_HOST_MODEL` is ignored). To
 pin a model, add the CLI's own model flag directly to `RB_HOST_COMMAND`
 (e.g. `trae-cli exec --model <name> ...`).
 
+To use the same runner in every checkout, put only the runner defaults in
+`~/.config/repobrain/.env` (or `$XDG_CONFIG_HOME/repobrain/.env`) instead of
+adding a `.env` to each project:
+
+```
+mkdir -p ~/.config/repobrain
+cat > ~/.config/repobrain/.env <<'EOF'
+RB_HOST_RUNNER=codex
+# RB_HOST_COMMAND=trae-cli exec --cd {workspace} ...
+EOF
+```
+
+Only `RB_HOST_RUNNER` and `RB_HOST_COMMAND` are read from this file. Precedence
+is process environment, then project `.env`, then these user defaults. A project
+that already configures an API backend keeps using it. `rb doctor` reports
+`user config` when the default is active, and reading it never writes to the
+checkout.
+
 Then:
 
 ```
