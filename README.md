@@ -1,88 +1,153 @@
 <div align="center">
 
-<img src="docs/assets/logo.svg" width="76" alt="RepoBrain"/>
+<img src="docs/assets/logo.svg" alt="RepoBrain" width="140"/>
 
 # RepoBrain
 
-**Trace a change across Git repos in one local query.**
+Cross-IDE repository knowledge engine for grounded codebase Q&A.
 
-Give Codex and Claude Code the callers, handlers, and event consumers behind a change, with source files and line numbers.
+<sub>Formerly known as <b>Antigravity Workspace Template</b> — same project, new name.</sub>
 
-[Quick start](#quick-start) · [Multi-repo guide](docs/en/AGENT_CONTEXT.md) · [中文](README_CN.md) · [Español](README_ES.md)
+**English** · [中文](README_CN.md) · [Español](README_ES.md)
+
+[![License](https://img.shields.io/badge/License-MIT-22C55E?style=flat-square)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.10+-3776AB?style=flat-square&logo=python&logoColor=white)](https://python.org/)
+[![CI](https://img.shields.io/github/actions/workflow/status/study8677/repobrain/test.yml?style=flat-square&label=CI)](https://github.com/study8677/repobrain/actions)
+[![DeepWiki](https://img.shields.io/badge/DeepWiki-Docs-3B82F6?style=flat-square&logo=gitbook&logoColor=white)](https://deepwiki.com/study8677/repobrain)
+[![NLPM](https://img.shields.io/badge/NLPM-audited-7C3AED?style=flat-square)](https://github.com/xiaolai/nlpm-for-claude)
+[![Stars](https://img.shields.io/github/stars/study8677/repobrain?style=flat-square&color=F59E0B)](https://github.com/study8677/repobrain/stargazers)
+
+<img src="docs/assets/demo.gif" alt="rb-ask demo — ask your codebase, get grounded answers with file paths and line numbers" width="800"/>
 
 </div>
 
-<img src="docs/assets/impact.svg" alt="Changing issue_refund could affect the web caller and the worker that subscribes to refund.approved.v2." width="980"/>
+<div align="center">
 
-Two workers define `credit()`. Only one subscribes to `refund.approved.v2`. The [four-repo example](docs/examples/refund_demo.py) shows how your agent can pick the right file to inspect before changing the API.
+<p><strong>🚀 实测推荐:</strong> <a href="https://teamorouter.com/?i=e188641773">TeamoRouter</a> —— 非广告，我自己在 Codex、Claude Code 等 AI 编程工具里高强度使用：一个 API Key 接入 Claude、GPT-5.5 等，模型价格方便调整，价格优惠，并没有掺水的情况。接入指南见 <a href="https://github.com/xixiaoyao/openrouter-api-key">openrouter-api-key</a>。</p>
 
-## Quick start
+</div>
 
-With Python 3.10+, Git and [pipx](https://pipx.pypa.io/), run the example from this checkout. **No API key, initial indexing or MCP server required.**
+RepoBrain helps you understand an unfamiliar repository, trace an implementation,
+and ask questions with source-file references. It keeps project knowledge in
+`.repobrain/`, shared across supported IDEs and agents.
 
-```bash
-git clone https://github.com/study8677/repobrain.git
-cd repobrain
-pipx install ./engine
-python docs/examples/refund_demo.py
+## Project Philosophy
+
+**Cross-IDE repository knowledge engine for grounded codebase Q&A.** Same `.repobrain/` knowledge layer reads in every IDE; one engine, every host.
+
+> An AI Agent's capability ceiling = **the quality of context it can read.**
+
+`rb-refresh` deploys a multi-agent cluster that autonomously reads your code — each module gets its own Agent that generates a knowledge doc. `rb-ask` routes questions to the right Agent, grounded in real code with file paths and line numbers.
+
+**Instead of handing Claude Code / Codex a repo-wide `grep` and making it hunt on its own, give it a ChatGPT for your repository.**
+
+```
+Traditional approach:              RepoBrain approach:
+  CLAUDE.md = 5000 lines of docs     Claude Code calls ask_project("how does auth work?")
+  Agent reads it all, forgets most   Router → ModuleAgent reads actual source, returns exact answer
+  Hallucination rate stays high      Grounded in real code, file paths, and git history
 ```
 
-The demo creates four temporary Git repositories, runs `rb-context --impact` and summarizes its JSON output. It leaves your projects untouched.
-
 <details>
-<summary>Watch the command run</summary>
+<summary><b>Four concrete failure modes RepoBrain fixes</b> — click to expand</summary>
 
-<img src="docs/assets/demo.gif" width="900" alt="Terminal recording of the local refund impact query"/>
+| Problem | Without RepoBrain | With RepoBrain |
+|:--------|:-------------------|:-----------------|
+| Agent forgets coding style | Repeats the same corrections | Reads `.repobrain/conventions.md` — gets it right the first time |
+| Onboarding a new codebase | Agent guesses at architecture | `rb-refresh` → ModuleAgents self-learn each module |
+| Switching between IDEs | Different rules everywhere | One `.repobrain/` folder — every IDE reads it |
+| Asking "how does X work?" | Agent reads random files | `ask_project` MCP → Router routes to the responsible ModuleAgent |
+
+Architecture is **files + a live Q&A engine**, not plugins. Portable across any IDE, any LLM, zero vendor lock-in.
 
 </details>
 
-### Try it on your code
+Read the full [project philosophy](docs/en/PHILOSOPHY.md).
 
-Replace the paths and symbol with your own. For a single repository, run `rb-context --anchor myFunction` inside it.
+## Quick Start
+
+Ask an AI assistant that can run commands in your project to install RepoBrain:
+
+> Read [AI_INSTALL.md](https://github.com/study8677/repobrain/blob/main/AI_INSTALL.md) and follow it to install RepoBrain in this project.
+
+The guide installs the tools, configures a model backend, then builds the knowledge
+base and checks an answer. A logged-in headless CLI such as Trae can serve as the
+backend without an API key; an OpenAI-compatible API is also supported. Requirements:
+Python 3.10+, Git with at least one commit, and a clean worktree before refresh.
+
+For platform-specific installation or manual configuration, see
+[the installation guide](INSTALL.md) and [the quick-start guide](docs/en/QUICK_START.md).
+Installing RepoBrain into an existing project does not require `rb init` or `rb-init`.
+
+## Local evidence for coding agents
+
+Run `rb-context --anchor submitRefund` in a Git checkout. Search multiple
+repositories in one call, inspect potential HTTP, RPC and event consumers,
+then expand only the relevant source references. Queries need no model.
+See [project manifests, evidence, impact and refresh](docs/en/AGENT_CONTEXT.md).
+
+## Everyday Use
+
+Run these commands in your project directory after installation and configuration:
 
 ```bash
-rb-context --workspace ./web --workspace ./api --workspace ./worker \
-  --anchor issue_refund --impact
+rb-refresh
+rb-ask "How does authentication work in this project?"
 ```
 
-Your agent gets candidate relationships and source references. It can expand multiple references in one follow-up. For regular use, [save a project manifest](docs/en/AGENT_CONTEXT.md) instead of repeating paths.
+`rb-refresh` automatically builds the first knowledge base, updates affected groups
+after committed changes, or continues a matching interrupted task. If knowledge is
+already current, it skips without calling a model. After a failure, run the same
+command again to continue.
 
-## What your agent can check
+Use this only when you want to regenerate all knowledge:
 
-- **Who calls this endpoint?** Find HTTP callers by method and path or gRPC callers by service and method.
-- **Who consumes this event?** Match literal topics across repositories. Check routing and broker configuration before assuming delivery.
-- **Does this still match my branch?** Compare each repo’s Git HEAD, knowledge version and working tree. If one checkout is missing, the others still return evidence with `partial: true`.
+```bash
+rb-refresh --full
+```
+
+`rb-ask` reads the existing knowledge base and answers with source evidence. It
+reminds you when committed code is newer; it does not refresh during a question.
+
+Examples of useful questions:
+
+- Where is this API implemented, and what calls it?
+- How does data move from the UI to the backend?
+- Which modules are affected by changing this function?
+
+## How It Works
+
+```text
+Source code → rb-refresh → .repobrain/ knowledge → rb-ask → answer with code references
+```
+
+RepoBrain groups related code, generates module knowledge, and routes each question
+to relevant context. Knowledge lives in your project, so supported IDEs share the
+same base. Updates are staged separately and become active only when complete;
+a failed update preserves the existing usable generation.
+
+The first build can take several minutes or longer on large repositories and
+uses your configured model. Commit or stash local changes before refreshing.
+IDE rules and new-project scaffolding are optional; see [the usage reference](docs/en/USAGE.md).
 
 ## Support Matrix
 
-| Host | How to use RepoBrain |
-|---|---|
-| Claude Code, Codex CLI | [Install the plugin](INSTALL.md) to let your agent discover the [context skill](skills/rb-context/SKILL.md). |
-| Cursor, Windsurf, Gemini CLI, VS Code + Copilot, Cline, Aider, DeepSeek Harness | Use the CLI, optional IDE instructions or MCP where supported. |
-| Scripts and other agents | Read JSON from `rb-context`. MCP-only hosts can use `get_context` on one `rb-mcp --project shop.json` server. |
+| Use | Environments | How to connect |
+|:----|:-------------|:---------------|
+| Native plugins | Claude Code, Codex CLI | Setup, refresh, and ask via slash commands. |
+| Compatible IDEs | Cursor, Windsurf, Gemini CLI, VS Code + Copilot, Cline, Aider, DeepSeek Harness | Shared context files, CLI, or an MCP client. |
+| Other agents and scripts | Any host that can run commands or call MCP tools | CLI/JSON output or optional `rb-mcp`. |
 
-## Benchmark
+Platform-specific commands, JSON output, and MCP registration are documented in
+[the usage reference](docs/en/USAGE.md) and [INSTALL.md](INSTALL.md).
 
-The September 2026 [Q&A evaluation](benchmarks/codegraph-comparison/results/latest-v2-full-report.md) compared 60 runs per tool across Flask, ripgrep, Vite and Prometheus. It measured the earlier model-backed workflow. The new local `rb-context` query was outside that test.
+## Evaluation
 
-| Metric | RepoBrain | CodeGraph + Trae |
-|---|---:|---:|
-| Blind-judge weighted semantic accuracy | **95.83%** | 84.17% |
-| Successful queries | **60/60** | 53/60 |
-| Evidence-mention recall | 75.0% | **79.8%** |
-| Cold build time | 7,420.63 s | **9.58 s** |
-
-RepoBrain generated knowledge documents during the cold build. CodeGraph built a static graph and was the only tool to produce usable results on the separate Grafana stress test.
-
-## How it works
-
-`rb-context` checks live files and available indexes locally, without another model call. Each checkout keeps its own Git history and optional `.repobrain/` knowledge store. A query can follow up to two static contract hops. Dynamic routes and custom wrappers may need manual inspection.
-
-- **Index a clean checkout** with `rb-refresh --scan-only` or check a project's versions with `rb-refresh --project shop.json --status`.
-- **Get a generated answer** by [configuring a backend](INSTALL.md), running `rb-refresh`, then asking `rb-ask "How does authentication work?"`.
-- **Use an installation assistant** with [AI_INSTALL.md](AI_INSTALL.md). Existing projects can skip `rb init`.
-
-[Architecture](docs/en/SWARM_PROTOCOL.md) · [Project philosophy](docs/en/PHILOSOPHY.md) · [Quick-start guide](docs/en/QUICK_START.md)
+A locked comparison on Flask, ripgrep, Vite, and Prometheus used the same source
+access and model route for RepoBrain and CodeGraph + Trae. The
+[full report](benchmarks/codegraph-comparison/results/latest-v2-full-report.md)
+includes accuracy, query time, tokens, and cold-build cost. Results apply to that
+experiment; AI knowledge generation and static graph indexing are different workloads.
 
 ## Documentation
 
@@ -205,10 +270,6 @@ Ideas are contributions too! Open an [issue](https://github.com/study8677/repobr
   </tr>
 </table>
 
-## Community links
-
-The maintainer uses [TeamoRouter](https://teamorouter.com/?i=e188641773) for model-backed workflows. [Setup notes](https://github.com/xixiaoyao/openrouter-api-key). This optional service is independent of local context queries.
-
 ## Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=study8677/repobrain&type=Date)](https://star-history.com/#study8677/repobrain&Date)
@@ -223,8 +284,8 @@ MIT License. See [LICENSE](LICENSE) for details.
 
 **[📚 Full Documentation →](docs/en/)**
 
+*Built for the AI-native development era*
+
 Friendly Link: [LINUX DO](https://linux.do/)
 
 </div>
-
-<sub>Formerly Antigravity Workspace Template.</sub>
