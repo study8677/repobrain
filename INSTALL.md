@@ -82,7 +82,7 @@ RB_HOST_RUNNER=codex
 # RB_HOST_MODEL is optional. Leave it unset to use the model your codex login
 # defaults to; set it only to force a specific model, e.g.:
 # RB_HOST_MODEL=gpt-5.3-codex-spark
-RB_HOST_TIMEOUT_SECONDS=240
+RB_HOST_TIMEOUT_SECONDS=600
 RB_HOST_MAX_CONTEXT_CHARS=60000
 EOF
 ```
@@ -95,7 +95,7 @@ cat >> .env <<'EOF'
 RB_HOST_RUNNER=generic
 RB_HOST_COMMAND=trae-cli exec --cd {workspace} --sandbox read-only --skip-git-repo-check --ephemeral -o {output_file}
 RB_HOST_OUTPUT_MODE=file
-RB_HOST_TIMEOUT_SECONDS=240
+RB_HOST_TIMEOUT_SECONDS=600
 EOF
 ```
 

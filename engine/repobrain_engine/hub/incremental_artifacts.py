@@ -87,13 +87,16 @@ async def execute_affected_groups(
         _module, _group, agent = runtime
         try:
             async with semaphore:
-                from repobrain_engine.hub.refresh_pipeline import _run_with_retry
+                from repobrain_engine.hub.refresh_pipeline import (
+                    _run_with_retry,
+                    module_agent_timeout,
+                )
                 result = await _run_with_retry(
                     Runner.run,
                     agent,
                     "Analyze the pre-loaded source code and produce a comprehensive Markdown knowledge document.",
                     max_turns=3,
-                    timeout=float(os.environ.get("RB_MODULE_AGENT_TIMEOUT_SECONDS", "300")),
+                    timeout=module_agent_timeout(),
                     context=group_id,
                 )
         except Exception as exc:
