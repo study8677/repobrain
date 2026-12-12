@@ -6,13 +6,12 @@ Only an approved plan is executed and promoted as a new storage generation.
 """
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import os
 import re
 import subprocess
-from collections import defaultdict, deque
+from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Mapping
@@ -21,16 +20,27 @@ from repobrain_engine.hub._constants import SOURCE_CODE_EXTS
 from repobrain_engine.hub.contracts import (
     ChangeRecord,
     FailureRecord,
-    ImpactCandidate,
-    ImpactDecision,
+    ImpactCandidate as ImpactCandidate,
+    ImpactDecision as ImpactDecision,
     ImpactPlan,
-    ImpactVerification,
+    ImpactVerification as ImpactVerification,
     RefreshStatus,
+)
+from repobrain_engine.hub.impact import (
+    build_impact_plan,
+    build_initial_candidates as build_initial_candidates,
+    run_impact_planner as run_impact_planner,
+    run_impact_verifier as run_impact_verifier,
+)
+from repobrain_engine.hub.incremental_artifacts import (
+    _remove_orphan_agent_docs as _remove_orphan_agent_docs,
+    execute_affected_groups,
+    render_incremental_map,
+    update_related_artifacts,
 )
 from repobrain_engine.hub.storage import (
     active_generation_root,
     create_generation,
-    knowledge_root,
     new_generation_id,
     promote_generation,
     read_current_pointer,
@@ -299,6 +309,8 @@ def build_workspace_snapshot(
     previous: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Build the committed-source snapshot used by later incremental refreshes."""
+    from .context_index import build_context_index
+
     inventory = _group_inventory(workspace, previous)
     groups = dict(inventory["groups"])
     # Git blob ids cover every committed file (including docs/config/data) and
@@ -327,6 +339,7 @@ def build_workspace_snapshot(
         "created_at": datetime.now(timezone.utc).isoformat(),
         "merkle_root": merkle_root,
         "file_hashes": file_hashes,
+        "context_index": build_context_index(workspace, file_hashes, previous),
         "group_hashes": group_hashes,
         "groups": groups,
         "file_to_group": inventory["file_to_group"],
@@ -470,20 +483,6 @@ def build_change_set(workspace: Path, baseline_head: str, target_head: str) -> l
             )
         )
     return changes
-
-
-from repobrain_engine.hub.impact import (
-    build_impact_plan,
-    build_initial_candidates,
-    run_impact_planner,
-    run_impact_verifier,
-)
-from repobrain_engine.hub.incremental_artifacts import (
-    _remove_orphan_agent_docs,
-    execute_affected_groups,
-    render_incremental_map,
-    update_related_artifacts,
-)
 
 
 def _status_for_unresolved(

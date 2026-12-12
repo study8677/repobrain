@@ -1,6 +1,7 @@
 """CLI entry points for RepoBrain Engine.
 
 Provides:
+- rb-context          → local, versioned evidence for coding agents
 - rb-ask "question"   → ask the multi-agent cluster
 - rb-refresh          → refresh the knowledge base (module agents self-learn)
 - rb-mcp              → MCP server (see hub/mcp_server.py)
@@ -235,6 +236,56 @@ def ask_main(argv: Sequence[str] | None = None) -> None:
         _handle_unexpected_cli_exception(exc)
 
 
+def _workspace_arg(values: list[str] | None) -> Path | list[Path]:
+    roots = [Path(value).expanduser().resolve() for value in values or ["."]]
+    return roots if len(roots) > 1 else roots[0]
+
+
+def _scope_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--workspace", action="append", help="Workspace directory (repeat for independent Git roots)")
+    parser.add_argument("--project", help="Trusted project manifest (JSON file)")
+    parser.add_argument("--repo", action="append", dest="repos", help="Select member ID (repeatable)")
+
+
+def _report(payload: dict) -> None:
+    print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+    if payload.get("partial"):
+        sys.exit(3)
+
+
+def _json_failure(exc: Exception) -> None:
+    from repobrain_engine.hub._utils import redact_secrets
+
+    message = redact_secrets(_one_line_message(exc))
+    print(json.dumps({"error": message}, ensure_ascii=False), file=sys.stderr)
+    sys.exit(1)
+
+
+def context_main(argv: Sequence[str] | None = None) -> None:
+    """Return scoped local evidence. Never invoke a model or refresh a checkout."""
+    parser = argparse.ArgumentParser(prog="rb-context", description=context_main.__doc__)
+    _scope_options(parser)
+    parser.add_argument("--task", default="", help="Task text to tokenize when no exact anchors are given")
+    parser.add_argument("--anchor", dest="anchors", action="append", help="Literal symbol, route, event or error (repeatable)")
+    parser.add_argument("--file", dest="files", action="append", help="Seed file, repo:path for a project (repeatable)")
+    parser.add_argument("--expand", action="append", help="Expand a current evidence ref (repeatable)")
+    parser.add_argument("--impact", action="store_true", help="Trace potential contract consumers")
+    parser.add_argument("--budget", type=int, default=6000, help="Total JSON character budget (512–100000)")
+    parser.add_argument("--json", action="store_true", help="JSON is the default and only format")
+    args = _parse_args(parser, argv)
+    try:
+        from repobrain_engine.hub.context_pipeline import query_context
+        _report(query_context(
+            _workspace_arg(args.workspace), task=args.task, anchors=args.anchors, files=args.files,
+            project=args.project, repos=args.repos, expand=args.expand,
+            impact=args.impact, budget=args.budget,
+        ))
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Exception as exc:  # CLI boundary
+        _json_failure(exc)
+
+
 def refresh_main(argv: Sequence[str] | None = None) -> None:
     """Entry point for ``rb-refresh``.
 
@@ -246,7 +297,10 @@ def refresh_main(argv: Sequence[str] | None = None) -> None:
         prog="rb-refresh",
         description="Refresh the RepoBrain knowledge base",
     )
-    parser.add_argument("--workspace", default=".", help="Project root (default: cwd)")
+    _scope_options(parser)
+    parser.add_argument("--jobs", type=int, help="Concurrent project refreshes (default: 2)")
+    parser.add_argument("--scan-only", action="store_true", help="Build static indexes without a model")
+    parser.add_argument("--status", action="store_true", help="Report Git and knowledge versions without refreshing")
     parser.add_argument(
         "--full",
         action="store_true",
@@ -254,7 +308,25 @@ def refresh_main(argv: Sequence[str] | None = None) -> None:
     )
     args = _parse_args(parser, argv)
 
-    workspace = Path(args.workspace).resolve()
+    workspace = _workspace_arg(args.workspace)
+    if args.status and (args.full or args.scan_only or args.jobs is not None):
+        parser.error("--status cannot be combined with --full, --scan-only or --jobs")
+    if (isinstance(workspace, list) or args.status or args.project is not None
+            or args.repos or args.scan_only or args.jobs is not None):
+        from repobrain_engine.hub.project_pipeline import project_status, refresh_project
+        try:
+            if args.status:
+                _report(project_status(workspace, project=args.project, repos=args.repos))
+            else:
+                _report(refresh_project(
+                    workspace, project=args.project, repos=args.repos, full=args.full,
+                    scan_only=args.scan_only, jobs=args.jobs if args.jobs is not None else 2,
+                ))
+            return
+        except KeyboardInterrupt:
+            sys.exit(130)
+        except Exception as exc:  # CLI boundary
+            _json_failure(exc)
     os.environ["WORKSPACE_PATH"] = str(workspace)
 
     try:
@@ -309,7 +381,7 @@ def _dispatch_main(argv: Sequence[str] | None, prog: str) -> None:
     )
     parser.add_argument(
         "command",
-        choices=("ask", "refresh", "mcp"),
+        choices=("ask", "context", "refresh", "mcp"),
         help="Engine command to run",
     )
     parsed, remainder = parser.parse_known_args(
@@ -318,6 +390,9 @@ def _dispatch_main(argv: Sequence[str] | None, prog: str) -> None:
 
     if parsed.command == "ask":
         ask_main(remainder)
+        return
+    if parsed.command == "context":
+        context_main(remainder)
         return
     if parsed.command == "refresh":
         refresh_main(remainder)

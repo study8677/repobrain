@@ -88,6 +88,14 @@ def run_git(
 # ---------------------------------------------------------------------------
 
 _SECRET_PATTERNS = (
+    # Quoted source/config assignments may contain whitespace or punctuation.
+    (
+        re.compile(
+            r"""(?i)(\b[\w-]*(?:api[_-]?key|token|secret|password|pass|authorization)["']?\s*[:=]\s*)"""
+            r"""(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*')"""
+        ),
+        r"\1<redacted>",
+    ),
     (
         re.compile(
             r"(?i)\b([A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD|PASS))\s*=\s*([^\s,;]+)"

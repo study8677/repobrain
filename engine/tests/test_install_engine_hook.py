@@ -109,7 +109,7 @@ def test_old_engine_install_triggers_pipx_upgrade_and_cli_injection(
     def fake_pipx(args: list[str]) -> int:
         calls.append(args)
         if args[0] == "install":
-            commands.update({"rb-ask", "rb-refresh", "rb-mcp"})
+            commands.update({"rb-ask", "rb-context", "rb-refresh", "rb-mcp"})
             versions["engine"] = "0.2.1"
         elif args[0] == "inject":
             commands.add("rb")
@@ -149,7 +149,7 @@ def test_missing_commands_use_fresh_pipx_install_path(tmp_path: Path, monkeypatc
     def fake_pipx(args: list[str]) -> int:
         calls.append(args)
         if args[0] == "install":
-            commands.update({"rb-ask", "rb-refresh", "rb-mcp"})
+            commands.update({"rb-ask", "rb-context", "rb-refresh", "rb-mcp"})
             versions["engine"] = "0.2.1"
         elif args[0] == "inject":
             commands.add("rb")
@@ -189,7 +189,7 @@ def test_matching_complete_install_skips_work(tmp_path: Path, monkeypatch) -> No
     monkeypatch.setattr(
         hook,
         "has",
-        lambda command: command in {"rb", "rb-ask", "rb-refresh", "rb-mcp"},
+        lambda command: command in {"rb", "rb-ask", "rb-context", "rb-refresh", "rb-mcp"},
     )
     monkeypatch.setattr(hook, "get_installed_engine_version", lambda: "0.2.1")
     monkeypatch.setattr(hook, "get_installed_cli_version", lambda: "2.0.1")
@@ -203,7 +203,7 @@ def test_matching_engine_but_missing_cli_repairs_install(tmp_path: Path, monkeyp
     hook = _load_hook_module()
     plugin_root = tmp_path / "plugin"
     _write_plugin_packages(plugin_root)
-    commands = {"rb-ask", "rb-refresh", "rb-mcp"}
+    commands = {"rb-ask", "rb-context", "rb-refresh", "rb-mcp"}
     versions = {"engine": "0.2.1", "cli": None}
 
     def fake_has(command: str) -> bool:
@@ -246,7 +246,7 @@ def test_pipx_unavailable_falls_back_to_pip_user_upgrade(
 
     def fake_run(args: list[str]) -> int:
         run_calls.append(args)
-        commands.update({"rb", "rb-ask", "rb-refresh", "rb-mcp"})
+        commands.update({"rb", "rb-ask", "rb-context", "rb-refresh", "rb-mcp"})
         versions.update({"engine": "0.2.1", "cli": "2.0.1"})
         return 0
 
@@ -284,7 +284,7 @@ def test_failed_cli_injection_falls_back_to_pip_user(
 
     def fake_pipx(args: list[str]) -> int:
         if args[0] == "install":
-            commands.update({"rb-ask", "rb-refresh", "rb-mcp"})
+            commands.update({"rb-ask", "rb-context", "rb-refresh", "rb-mcp"})
             versions["engine"] = "0.2.1"
             return 0
         if args[0] == "inject":
@@ -340,7 +340,7 @@ def test_stale_versions_after_pipx_do_not_report_success(
     hook = _load_hook_module()
     plugin_root = tmp_path / "plugin"
     _write_plugin_packages(plugin_root)
-    commands = {"rb", "rb-ask", "rb-refresh", "rb-mcp"}
+    commands = {"rb", "rb-ask", "rb-context", "rb-refresh", "rb-mcp"}
     fallback_calls: list[list[str]] = []
 
     monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", str(plugin_root))

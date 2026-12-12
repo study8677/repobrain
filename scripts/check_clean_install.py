@@ -21,7 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 HOOK = ROOT / "hooks" / "install_engine.py"
-REQUIRED_COMMANDS = ("rb", "rb-ask", "rb-refresh", "rb-mcp")
+REQUIRED_COMMANDS = ("rb", "rb-ask", "rb-context", "rb-refresh", "rb-mcp")
 
 
 def project_version(package_dir: Path) -> str:
@@ -110,7 +110,7 @@ def verify_current_install(env: dict[str, str], bin_dir: Path, workspace: Path) 
     if engine_version not in mcp_version:
         raise RuntimeError(f"rb-mcp reported the wrong version: {mcp_version!r}")
 
-    for name in ("rb-ask", "rb-refresh", "rb-mcp"):
+    for name in ("rb-ask", "rb-context", "rb-refresh", "rb-mcp"):
         run([str(commands[name]), "--help"], env=env)
     run([str(commands["rb"]), "doctor", "--help"], env=env)
 

@@ -62,6 +62,12 @@ Trae 等命令行工具可以作为后端，无需额外 API key；也支持 Ope
 各平台安装和手动配置见 [安装指南](INSTALL.md)与[快速开始文档](docs/zh/QUICK_START.md)。
 在现有项目里建立知识库，不需要先运行 `rb init` 或 `rb-init`。
 
+## 给编程 Agent 的本地检索
+
+安装 Engine 后即可运行 `rb-context --anchor submitRefund`。查询读取当前源码和已有索引，无需 API Key。外层模型可以一次检索多个独立 Git 仓库，追踪 HTTP、RPC 和消息事件，再按引用补读代码。关联仅代表静态证据。
+
+参见[多仓清单、影响分析与批量刷新](docs/zh/AGENT_CONTEXT.md)。
+
 ## 日常使用
 
 安装并配置好后，在项目目录中运行：

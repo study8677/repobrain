@@ -1,6 +1,6 @@
 [project]
 name = "repobrain-engine"
-version = "0.4.1"
+version = "0.5.0"
 description = "Repository knowledge engine with grounded Q&A and optional MCP server"
 requires-python = ">=3.10"
 dependencies = [
@@ -15,6 +15,7 @@ dependencies = [
 ]
 
 [project.scripts]
+rb-context = "repobrain_engine._cli_entry:context_main"
 rb-ask = "repobrain_engine._cli_entry:ask_main"
 rb-refresh = "repobrain_engine._cli_entry:refresh_main"
 rb-mcp = "repobrain_engine.hub.mcp_server:main"

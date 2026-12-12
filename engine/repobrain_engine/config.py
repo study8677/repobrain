@@ -1,6 +1,8 @@
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import List, Optional
+from typing import Iterator, List, Optional
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -196,16 +198,34 @@ class Settings(BaseSettings):
 # Lazy global settings — instantiated on first access so that env-var
 # overrides in tests take effect.
 _settings: Settings | None = None
+_request_settings: ContextVar[Settings | None] = ContextVar("rb_request_settings", default=None)
+
+
+def active_workspace_root() -> Path:
+    """Resolve tool boundaries without loading a workspace's model configuration."""
+    scoped = _request_settings.get()
+    if scoped is not None:
+        return scoped.project_root_path
+    return Path(os.environ.get("WORKSPACE_PATH", "").strip() or ".").resolve()
+
+
+@contextmanager
+def use_workspace_settings(workspace: Path) -> Iterator[None]:
+    """Bind a single MCP request to its workspace, including nested tool calls."""
+    root = workspace.resolve()
+    scoped = Settings(PROJECT_ROOT=str(root), _env_file=str(root / ".env"))
+    token = _request_settings.set(scoped)
+    try:
+        yield
+    finally:
+        _request_settings.reset(token)
 
 
 def get_settings() -> Settings:
-    """Return the global Settings instance, creating it on first call.
-
-    Resolves the .env path from the *current* value of WORKSPACE_PATH
-    rather than the value frozen at class-definition time. This lets
-    runtime workspace upgrades (e.g. via MCP roots protocol) take effect
-    after `reset_settings()`.
-    """
+    """Prefer request-local settings, otherwise use the lazy CLI instance."""
+    scoped = _request_settings.get()
+    if scoped is not None:
+        return scoped
     global _settings
     if _settings is None:
         env_path = Path(os.environ.get("WORKSPACE_PATH", str(Path.cwd()))) / ".env"

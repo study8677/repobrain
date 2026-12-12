@@ -18,36 +18,41 @@ If the implementation is hard to explain, it's a bad idea.
 If the implementation is easy to explain, it may be a good idea.
 Namespaces are one honking great idea -- let's do more of those!
 
-## RepoBrain Knowledge Hub
+## RepoBrain code evidence
 
-**MANDATORY.** When `.repobrain/` exists, any *broad* codebase question MUST go
-through `rb-ask` first. Broad questions include: architecture, "where is X
-implemented", "how does X work", "what calls X", dependency or impact analysis,
-data flow, and onboarding.
+When the relevant files are unclear, a request crosses services, or a contract
+change could affect callers, start with `rb-context`. For a small edit in a
+known file, read it directly.
 
 ```bash
-rb-ask "<question>" --workspace .
+rb-context --anchor "$symbol"
 ```
 
-**Hard rule — do NOT manually `grep`, `rg`, `find`, or fan out file reads to
-answer a broad question before you have run `rb-ask` for it.** Doing so is
-wasteful and skips the grounded, cross-referenced answer the hub already has.
-`rb-ask` returns an answer backed by real source with file paths and line
-numbers; start there, then open only the specific files it points you to.
+Use an actual symbol from the task. Batch several clues with repeated
+`--anchor` or use `--task` when only a description is available. Use
+`--impact` to trace potential consumers. Run in the intended Git checkout
+or the workspace with a local `.repobrain/project.json`. For an explicitly
+trusted project manifest use `--project`. Only search authorized checkouts.
 
-This CLI is the lightweight way to let any agent that can run shell commands
-query RepoBrain — no long-running MCP server required. (An MCP server, `rb-mcp`,
-also exists for MCP-only clients, but the CLI is preferred when you can shell
-out.) Both paths run the same engine, so they work with an API-key provider or,
-with no API key, a local host runner (`RB_HOST_RUNNER` in `.env`) that drives a
-CLI you are already logged into (Codex / Trae / Claude / …).
+The command returns JSON without invoking a model or refreshing the project.
+Check `partial` (exit 3), individual repository states and omitted counts.
+Verify candidate links against source before making changes. Use direct
+reads, `rg`, or a separate query with repeated `--expand` references to
+resolve gaps. If the engine is unavailable, use ordinary code search.
+
+## Optional Q&A and maintenance
+
+For MCP-only clients, use `get_context` on the configured `rb-mcp` server.
+Use `rb-ask` when a separate model-generated answer is explicitly requested.
+It can use an API provider or a local host runner such as Codex, Trae or
+Claude configured through `RB_HOST_RUNNER` in `.env`.
 
 `rb-ask` is read-only. It pins the matching committed knowledge generation (or
 the nearest compatible ancestor commit) and folds in your current working-tree
 diff, so you can ask questions while editing without committing or refreshing
 first. It warns when committed code is newer than the active knowledge
-generation and never refreshes automatically. Run the same command for the first
-build, later committed changes, and an interrupted refresh:
+generation and never refreshes automatically. When a refresh is requested,
+use the same command for a first build, committed updates and an interrupted run.
 
 ```bash
 rb-refresh
@@ -56,15 +61,8 @@ rb-refresh
 The engine automatically builds, resumes a matching task, incrementally updates
 only affected Agent groups, or skips an already-current knowledge base. It
 requires a clean Git worktree. `--workspace` defaults to the current directory.
-Only when a complete rebuild is intended, use:
+Reserve the following command for an intentional complete rebuild.
 
 ```bash
 rb-refresh --full
 ```
-
-Direct file reads, `grep`, or `rg` are allowed **only** for:
-
-- verifying exact lines after `rb-ask` gives candidate files
-- narrow symbol or single-string lookups (not broad exploration)
-- editing or debugging specific files you already located
-- cases where `rb-ask` is genuinely unavailable or fails (state which)

@@ -1,8 +1,8 @@
 """RepoBrain Knowledge Hub — MCP Server.
 
-Exposes `ask_project` and `refresh_project` as MCP tools so that
-Claude Code (and any MCP-compatible AI IDE) can query the project
-knowledge base without doing its own grep/file search.
+Expose local evidence through `get_context` and single-workspace Q&A and
+refresh through `ask_project` and `refresh_project`. In --project mode
+only the read-only evidence tool is exposed.
 
 Usage (stdio transport):
     python -m repobrain_engine.hub.mcp_server --workspace /path/to/project
@@ -24,37 +24,38 @@ from __future__ import annotations
 
 import asyncio
 import os
-import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from mcp.server.fastmcp import Context, FastMCP
 
+from repobrain_engine.config import use_workspace_settings
+from repobrain_engine.hub._utils import redact_secrets as _redact_secrets
+
 
 class RepoBrainMCP(FastMCP):
-    """Reject removed refresh arguments instead of silently ignoring them."""
+    """Reject unexpected tool arguments, including workspace overrides."""
 
     async def list_tools(self):
         tools = await super().list_tools()
         for tool in tools:
-            if tool.name == "refresh_project":
-                tool.inputSchema["additionalProperties"] = False
+            tool.inputSchema["additionalProperties"] = False
         return tools
 
     async def call_tool(self, name: str, arguments: dict):
-        if name == "refresh_project":
-            unexpected = set(arguments) - {"full"}
+        for tool in await super().list_tools():
+            if tool.name != name:
+                continue
+            unexpected = set(arguments) - set(tool.inputSchema["properties"])
             if unexpected:
+                label = "refresh" if name == "refresh_project" else name
                 raise ValueError(
-                    "Unsupported refresh argument(s): "
-                    + ", ".join(sorted(unexpected))
-                    + ". Use full=true to force a complete rebuild."
+                    f"Unsupported {label} argument(s): " + ", ".join(sorted(unexpected))
                 )
+            break
         return await super().call_tool(name, arguments)
-
-
-from repobrain_engine.hub._utils import redact_secrets as _redact_secrets
 
 
 def _package_version() -> str:
@@ -119,6 +120,11 @@ def _format_tool_error(tool_name: str, exc: Exception) -> str:
     )
 
 
+def _usable(value: str | None) -> bool:
+    """Ignore empty inputs and unexpanded host placeholders."""
+    return bool(value and value.strip() and "${" not in value)
+
+
 def _resolve_workspace(workspace: str | None) -> Path:
     """Resolve workspace path from argument, env, or upward-scan from cwd.
 
@@ -133,16 +139,13 @@ def _resolve_workspace(workspace: str | None) -> Path:
 
     Treats values containing un-expanded `${...}` placeholders as missing.
     """
-    def _usable(v: str | None) -> bool:
-        return bool(v) and "${" not in v
-
     if _usable(workspace):
-        resolved = Path(workspace).resolve()
+        resolved = Path(workspace).expanduser().resolve()
         print(f"[rb-mcp] workspace from --arg: {resolved}", file=sys.stderr)
         return resolved
     env = os.environ.get("WORKSPACE_PATH", "")
     if _usable(env):
-        resolved = Path(env).resolve()
+        resolved = Path(env).expanduser().resolve()
         print(f"[rb-mcp] workspace from WORKSPACE_PATH env: {resolved}", file=sys.stderr)
         return resolved
 
@@ -158,99 +161,97 @@ def _resolve_workspace(workspace: str | None) -> Path:
     return cwd
 
 
-# Active workspace is module-level so MCP roots can upgrade it on the first
-# tool call after the protocol handshake completes. Initialized by serve().
-_active_workspace: Path | None = None
-_roots_attempted = False
-
-
 def _root_uri_to_path(uri: str) -> Path | None:
-    """Convert an MCP file:// root URI to a filesystem Path."""
-    from urllib.parse import unquote, urlparse
+    """Accept local, absolute file URIs, including Windows drive letters."""
+    from urllib.parse import urlparse
+    from urllib.request import url2pathname
 
     parsed = urlparse(uri)
-    if parsed.scheme != "file":
+    if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
         return None
-    raw = unquote(parsed.path or "")
-    if not raw:
-        return None
-    return Path(raw).resolve()
+    path = Path(url2pathname(parsed.path))
+    return path.resolve() if path.is_absolute() else None
 
 
-async def _maybe_upgrade_via_roots(ctx) -> None:
-    """If the MCP client supports the `roots` protocol, prefer its root.
-
-    MCP clients (Claude Code, Cursor, etc.) typically advertise the open
-    project as a workspace root. Asking the client directly is the most
-    reliable workspace source — better than args (host may not substitute
-    variables), better than env (same), better than cwd-scan (may pick a
-    nested git repo or miss entirely).
-
-    Idempotent: only attempts once per process. On success, updates
-    `_active_workspace`, sets WORKSPACE_PATH env var, and resets the
-    cached Settings so the new project's `.env` is read on next access.
-    """
-    global _active_workspace, _roots_attempted
-    if _roots_attempted:
-        return
-    _roots_attempted = True
-
-    try:
-        result = await ctx.request_context.session.list_roots()
-    except Exception as exc:  # noqa: BLE001 — client may not support roots
-        print(f"[rb-mcp] MCP roots/list unavailable ({exc.__class__.__name__}): keeping workspace = {_active_workspace}", file=sys.stderr)
-        return
-
+async def _workspace_for_request(fallback: Path, ctx: Context | None) -> Path:
+    """Only auto-detected workspaces consult client roots. Never cache a session root."""
+    if ctx is None:
+        return fallback
+    session = ctx.request_context.session
+    params = session.client_params
+    if params is None or params.capabilities.roots is None:
+        return fallback
+    result = await session.list_roots()
     if not result.roots:
-        print(f"[rb-mcp] MCP roots/list returned empty list: keeping workspace = {_active_workspace}", file=sys.stderr)
-        return
-
-    new_workspace = _root_uri_to_path(str(result.roots[0].uri))
-    if new_workspace is None or not new_workspace.exists():
-        print(f"[rb-mcp] MCP roots/list returned unusable URI {result.roots[0].uri!r}: keeping workspace = {_active_workspace}", file=sys.stderr)
-        return
-
-    if new_workspace == _active_workspace:
-        print(f"[rb-mcp] MCP roots confirmed workspace = {_active_workspace}", file=sys.stderr)
-        return
-
-    print(f"[rb-mcp] upgrading workspace via MCP roots: {_active_workspace} → {new_workspace}", file=sys.stderr)
-    _active_workspace = new_workspace
-    os.environ["WORKSPACE_PATH"] = str(new_workspace)
-    from repobrain_engine.config import reset_settings
-
-    reset_settings()
+        return fallback
+    roots = {_root_uri_to_path(str(root.uri)) for root in result.roots}
+    if len(roots) != 1:
+        raise ValueError(
+            "Ambiguous MCP roots. Start rb-mcp with --workspace for one repository "
+            "or --project for a repository manifest."
+        )
+    root = roots.pop()
+    if root is None or not root.is_dir():
+        raise ValueError("MCP root must be an existing local directory. Specify --workspace.")
+    return root
 
 
-def serve(workspace: Path) -> None:
-    """Start the MCP server on stdio.
-
-    Args:
-        workspace: Initial workspace guess from CLI/env/cwd-scan. Will be
-            upgraded to the MCP client's reported root on the first tool call
-            if the client supports the `roots` protocol.
-    """
-    global _active_workspace
-    _active_workspace = workspace
+def serve(workspace: Path, *, discover_roots: bool = False, project: str | None = None) -> None:
+    """Start a stdio server with its workspace or manifest bound at startup."""
     _log_mcp_event(f"starting rb-mcp workspace={workspace}")
-
-    mcp = RepoBrainMCP(
-        "RepoBrain Knowledge Hub",
-        instructions=(
-            "Use ask_project to answer any question about the codebase — "
-            "where code lives, why decisions were made, how things work. "
-            "Use refresh_project to automatically update the project knowledge base after "
-            "significant changes. Prefer ask_project over manual file search."
-        ),
+    instructions = (
+        "Use get_context to retrieve local code evidence. Supply relevant symbols, "
+        "paths or error fragments together. Expand returned references only as needed."
     )
+    if project is None:
+        instructions += (
+            " Use ask_project for a separate model-generated answer. "
+            "Use refresh_project to update the knowledge base when requested."
+        )
+    mcp = RepoBrainMCP("RepoBrain Knowledge Hub", instructions=instructions)
+
+    async def resolve(ctx: Context | None) -> Path:
+        if project is not None or not discover_roots:
+            return workspace
+        try:
+            return await _workspace_for_request(workspace, ctx)
+        except Exception as exc:
+            raise ValueError(_format_tool_error("roots/list", exc)) from None
 
     @mcp.tool()
+    async def get_context(
+        ctx: Context,
+        task: str = "",
+        anchors: list[str] | None = None,
+        files: list[str] | None = None,
+        repos: list[str] | None = None,
+        expand: list[str] | None = None,
+        impact: bool = False,
+        budget: int = 6000,
+    ) -> dict[str, Any]:
+        """Retrieve source evidence locally without calling a model or refreshing.
+
+        Pass task details, exact code anchors and file hints together. Use repos
+        to narrow the configured scope, impact to trace dependents, or expand
+        to fetch cited ranges. Inspect partial results before drawing conclusions.
+        """
+        from repobrain_engine.hub.context_pipeline import query_context
+
+        target = await resolve(ctx)
+        try:
+            return await asyncio.to_thread(
+                query_context, target, task=task, anchors=anchors, files=files,
+                project=project, repos=repos, expand=expand, impact=impact,
+                budget=budget, discover=False,
+            )
+        except Exception as exc:  # MCP errors must not expose private diagnostics.
+            raise ValueError(_format_tool_error("get_context", exc)) from None
+
     async def ask_project(question: str, ctx: Context) -> str:
         """Answer a question about the project using the knowledge hub.
 
         Searches the codebase, reads actual source files, checks git history,
         and synthesizes a grounded answer with file paths and line numbers.
-        Use this instead of manual grep or file reading.
 
         Args:
             question: Natural language question about the project, e.g.
@@ -261,15 +262,15 @@ def serve(workspace: Path) -> None:
         Returns:
             Grounded answer with file paths, line numbers, and context.
         """
-        await _maybe_upgrade_via_roots(ctx)
         from repobrain_engine.hub.pipeline import ask_pipeline
 
+        target = await resolve(ctx)
         try:
-            return await ask_pipeline(_active_workspace, question)
+            with use_workspace_settings(target):
+                return await ask_pipeline(target, question)
         except Exception as exc:  # noqa: BLE001
             return _format_tool_error("ask_project", exc)
 
-    @mcp.tool()
     async def refresh_project(full: bool = False, ctx: Context = None) -> str:
         """Automatically build, update or resume the project knowledge base.
 
@@ -283,12 +284,12 @@ def serve(workspace: Path) -> None:
         Returns:
             Confirmation message with updated file paths.
         """
-        if ctx is not None:
-            await _maybe_upgrade_via_roots(ctx)
         from repobrain_engine.hub.pipeline import refresh_pipeline
 
+        target = await resolve(ctx)
         try:
-            status = await refresh_pipeline(_active_workspace, full=full)
+            with use_workspace_settings(target):
+                status = await refresh_pipeline(target, full=full)
             from repobrain_engine.hub.refresh_result import format_refresh_result
 
             summary = format_refresh_result(status)
@@ -296,7 +297,7 @@ def serve(workspace: Path) -> None:
                 return summary
             from repobrain_engine.hub.storage import knowledge_root
 
-            rb_dir = knowledge_root(_active_workspace)
+            rb_dir = knowledge_root(target)
             return (
                 f"{summary}\n"
                 f"  {rb_dir / 'conventions.md'}\n"
@@ -305,6 +306,9 @@ def serve(workspace: Path) -> None:
         except Exception as exc:  # noqa: BLE001
             return _format_tool_error("refresh_project", exc)
 
+    if project is None:
+        mcp.tool()(ask_project)
+        mcp.tool()(refresh_project)
     mcp.run(transport="stdio")
 
 
@@ -316,7 +320,13 @@ def main() -> None:
         prog="rb-mcp",
         description="RepoBrain Knowledge Hub MCP server (stdio transport)",
     )
-    parser.add_argument(
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument(
+        "--project",
+        type=Path,
+        help="Server-managed repository manifest. Only get_context is available.",
+    )
+    scope.add_argument(
         "--workspace",
         default=None,
         help="Project root directory (default: WORKSPACE_PATH env or cwd)",
@@ -329,15 +339,18 @@ def main() -> None:
     args = parser.parse_args()
 
     try:
+        if args.project is not None:
+            manifest = args.project.expanduser().resolve()
+            if not manifest.is_file():
+                raise ValueError(f"project manifest is not a file: {manifest}")
+            serve(manifest.parent, project=str(manifest))
+            return
+
         workspace = _resolve_workspace(args.workspace)
-
-        if not workspace.exists():
-            raise RuntimeError(f"workspace does not exist: {workspace}")
-
-        # Set env so pipeline picks up the workspace
-        os.environ["WORKSPACE_PATH"] = str(workspace)
-
-        serve(workspace)
+        if not workspace.is_dir():
+            raise RuntimeError(f"workspace is not a directory: {workspace}")
+        pinned = _usable(args.workspace) or _usable(os.environ.get("WORKSPACE_PATH"))
+        serve(workspace, discover_roots=not pinned)
     except Exception as exc:  # noqa: BLE001
         message = _redact_secrets(str(exc) or exc.__class__.__name__)
         log_path = _log_mcp_event(f"fatal startup error: {exc.__class__.__name__}: {message}")

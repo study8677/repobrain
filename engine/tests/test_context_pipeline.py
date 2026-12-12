@@ -1,0 +1,281 @@
+"""Exercise real Git worktrees and the public context command without a provider."""
+
+import json
+
+import pytest
+
+from repobrain_engine import _cli_entry
+from repobrain_engine.hub import context_index
+from repobrain_engine.hub._utils import run_git
+from repobrain_engine.hub.context_pipeline import query_context
+from repobrain_engine.hub.project_pipeline import refresh_project
+from repobrain_engine.hub.storage import (
+    atomic_write_json,
+    atomic_write_text,
+    knowledge_root,
+)
+
+
+@pytest.fixture
+def shop(tmp_path, commit_workspace):
+    members = {
+        "web": (
+            "entry.ts",
+            "export function submitRefund() {\n return fetch('/v2/refund', {method:'POST'});\n}",
+        ),
+        "api": (
+            "main.py",
+            "@app.post('/v2/refund')\ndef issue_refund():\n    publish('refund.approved.v2', order)\n",
+        ),
+        "worker": (
+            "main.py",
+            "@bus.subscribe('refund.approved.v2')\ndef credit():\n    gateway.credit(order)\n",
+        ),
+        "legacy": (
+            "main.py",
+            "@bus.subscribe('refund.approved.v1')\ndef credit():\n    pass\n",
+        ),
+    }
+    for name, (file, source) in members.items():
+        atomic_write_text(tmp_path / name / file, source)
+        commit_workspace(tmp_path / name)
+    atomic_write_json(
+        tmp_path / ".repobrain/project.json",
+        dict(project="shop", members=[dict(id=n, root=n) for n in members]),
+    )
+    return tmp_path
+
+
+def _links(doc):
+    rows = doc["evidence"]
+    return {
+        (rows[e["source"]]["repo"], rows[e["target"]]["repo"], e["kind"])
+        for e in doc["links"]
+    }
+
+
+def test_query_is_read_only_and_expansion_validates_current_source(shop):
+    doc = query_context(shop, task="追踪退款", anchors=["submitRefund"])
+    assert not doc["partial"]
+    assert all(r["state"] == "source_only" for r in doc["repos"])
+    assert _links(doc) == {("web", "api", "http"), ("api", "worker", "event")}
+    assert all(e["confidence"] == "candidate" for e in doc["links"])
+    assert not any((shop / r["id"] / ".repobrain").exists() for r in doc["repos"])
+    refs = [e["ref"] for e in doc["evidence"] if e["repo"] in ("web", "worker")]
+    expanded = query_context(shop, expand=refs)
+    assert len(expanded["evidence"]) == len(refs)
+    with pytest.raises(ValueError, match="out-of-scope"):
+        query_context(shop, expand=refs, repos=["api"])
+    atomic_write_text(shop / "worker/main.py", "def changed(): pass")
+    with pytest.raises(ValueError, match="Stale"):
+        query_context(shop, expand=refs)
+
+
+def test_indexed_dirty_deleted_and_untracked_overlays(shop, monkeypatch):
+    result = refresh_project(shop, scan_only=True)
+    assert not result["partial"], result
+
+    extract = context_index.extract_relations
+    inspected = []
+
+    def tracked(path, text):
+        inspected.append(text)
+        return extract(path, text)
+
+    with monkeypatch.context() as m:
+        m.setattr(context_index, "extract_relations", tracked)
+        doc = query_context(
+            shop, anchors=["issue_refund"], files=["api:main.py"], impact=True
+        )
+    assert len(inspected) == 3  # Only reached contracts, once per file.
+    assert all("approved.v1" not in text for text in inspected)
+    assert all(r["state"] == "indexed" for r in doc["repos"])
+    assert {doc["evidence"][e["index"]]["repo"] for e in doc["impact"]} == {
+        "web",
+        "worker",
+    }
+    worker = shop / "worker/main.py"
+    atomic_write_text(worker, worker.read_text().replace("v2", "v3"))
+    doc = query_context(shop, anchors=["submitRefund"])
+    assert ("api", "worker", "event") not in _links(doc)
+    assert any(e.get("gap") for e in doc["evidence"] if e["kind"] == "publisher")
+    assert any(r["dirty"] and r["id"] == "worker" for r in doc["repos"])
+    worker.unlink()
+    atomic_write_text(
+        shop / "worker/new.py",
+        "@bus.subscribe('refund.approved.v2')\ndef apply(): pass\n",
+    )
+    doc = query_context(shop, anchors=["submitRefund"])
+    assert ("api", "worker", "event") in _links(doc)
+    assert [e["path"] for e in doc["evidence"] if e["repo"] == "worker"] == ["new.py"]
+    for args in (["add", "-A", "--", "main.py", "new.py"], ["commit", "-qm", "move"]):
+        run_git(args, cwd=shop / "worker").check_returncode()
+    doc = query_context(shop, anchors=["submitRefund"])
+    assert ("api", "worker", "event") in _links(doc)
+    assert next(r for r in doc["repos"] if r["id"] == "worker")["state"] == "ancestor"
+
+
+def test_damage_is_visible_and_does_not_leak_another_repository(shop):
+    assert not refresh_project(shop, repos=["worker"], scan_only=True)["partial"]
+    snapshot = knowledge_root(shop / "worker") / "snapshot.json"
+    atomic_write_text(snapshot, "{")
+    result = query_context(shop, anchors=["submitRefund"])
+    assert result["partial"]
+    assert (
+        next(r for r in result["repos"] if r["id"] == "worker")["state"]
+        == "unavailable"
+    )
+    assert _links(result) == {("web", "api", "http")}
+
+
+def test_cli_reports_partial_and_keeps_structured_evidence(shop, capsys):
+    (shop / "worker").rename(shop / "missing")
+    with pytest.raises(SystemExit) as exc:
+        _cli_entry.engine_main(
+            ["context", "--workspace", str(shop), "--anchor", "submitRefund"]
+        )
+    assert exc.value.code == 3
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["partial"] and _links(payload) == {("web", "api", "http")}
+    with pytest.raises(SystemExit) as exc:
+        _cli_entry.refresh_main(["--status", "--workspace", str(shop)])
+    assert exc.value.code == 3
+    assert json.loads(capsys.readouterr().out)["partial"]
+    with pytest.raises(SystemExit) as exc:
+        _cli_entry.context_main(
+            ["--workspace", str(shop), "--file", "web:../../outside.py"]
+        )
+    assert exc.value.code == 1
+    assert "error" in json.loads(capsys.readouterr().err)
+
+
+def test_budget_counts_whole_rows_and_preserves_endpoint_indices(shop):
+    atomic_write_text(
+        shop / "web/many.ts", "\n".join(f"submitRefund({i});" for i in range(700))
+    )
+    doc = query_context(shop, anchors=["submitRefund"], budget=2700)
+    assert (
+        doc["omitted"] > 0 and len(doc["evidence"]) + doc["omitted"] == doc["matches"]
+    )
+    assert len(json.dumps(doc, ensure_ascii=False, separators=(",", ":"))) <= 2700
+    assert len(_links(doc)) == 2
+    for row in doc["evidence"]:
+        start, end = row["lines"]
+        src = (shop / row["repo"] / row["path"]).read_text().splitlines()
+        assert row["text"] == "\n".join(src[start - 1 : end])
+
+
+def test_single_checkout_redaction_missing_terms_and_ignored_files(shop, monkeypatch):
+    api = shop / "api"
+    monkeypatch.setenv("RB_HOST_RUNNER", "invalid")
+    atomic_write_text(api / ".gitignore", "ignored.py\n")
+    atomic_write_text(api / "ignored.py", "needle_ignored")
+    atomic_write_text(api / ".env", "needle_ignored")
+    atomic_write_text(api / "secrets.json", "needle_ignored")
+    atomic_write_text(
+        api / "new.py", 'def run_test():\n    API_KEY = "sensitive-data"\n'
+    )
+    assert query_context(api, anchors=["needle_ignored"])["matches"] == 0
+    assert query_context(api, task="谁调用了退款函数")["matches"] == 0
+    doc = query_context(api, task="谁调用了run_test函数")
+    assert doc["evidence"] and "sensitive-data" not in json.dumps(doc)
+    with pytest.raises(ValueError, match="outside"):
+        query_context(api, files=[".env"])
+    with pytest.raises(ValueError):
+        query_context(api, anchors=["\n"])
+
+
+def test_rpc_declaration_is_distinct_from_a_runtime_call(shop):
+    atomic_write_text(
+        shop / "api/service.proto",
+        "package billing.v1;\nservice Shop { rpc Credit (Order) returns (Result); }",
+    )
+    atomic_write_text(
+        shop / "worker/use.py", "rpc = channel.unary_unary('/billing.v1.Shop/Credit')"
+    )
+    doc = query_context(shop, files=["api:service.proto"], impact=True)
+    assert _links(doc) == {("worker", "api", "rpc")}
+    assert "declaration" in doc["links"][0]["reason"]
+    assert doc["evidence"][doc["impact"][0]["index"]]["repo"] == "worker"
+
+
+def test_context_index_reuses_blobs_and_recomputes_changed_content(shop, monkeypatch):
+    root = shop / "api"
+    initial = context_index.build_context_index(root, {"main.py": "old"}, None)
+    assert initial["records"]["main.py"]
+    seen = []
+
+    def extract(path, text):
+        seen.append(path)
+        return []
+
+    monkeypatch.setattr(context_index, "extract_relations", extract)
+    previous = {"context_index": initial, "file_hashes": {"main.py": "old"}}
+    assert (
+        context_index.build_context_index(root, {"main.py": "old"}, previous) == initial
+    )
+    assert not seen
+    assert not context_index.build_context_index(root, {"main.py": "new"}, previous)[
+        "records"
+    ]
+    assert seen == ["main.py"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"line": 999, "end": 999},
+        {"symbol": None},
+        {"owner": "wrong"},
+        {"key": "POST /other"},
+    ],
+)
+def test_bad_cache_isolated_to_one_checkout(shop, change):
+    assert not refresh_project(shop, repos=["api"], scan_only=True)["partial"]
+    file = knowledge_root(shop / "api") / "snapshot.json"
+    snapshot = json.loads(file.read_text())
+    snapshot["context_index"]["records"]["main.py"][0].update(change)
+    atomic_write_json(file, snapshot)
+    doc = query_context(shop, anchors=["submitRefund", "issue_refund"])
+    assert doc["partial"]
+    assert next(r for r in doc["repos"] if r["id"] == "api")["state"] == "unavailable"
+    assert not doc["links"]
+    assert "web" in {e["repo"] for e in doc["evidence"]}
+
+
+def test_json_and_quoted_values_are_redacted(shop):
+    api = shop / "api"
+    atomic_write_text(
+        api / "sample.json", '{"mode":"needle_xyz","password":"private value 98"}'
+    )
+    atomic_write_text(api / "sample.py", "needle_xyz = 1\nAPI_KEY='private value 98'\n")
+    result = query_context(api, anchors=["needle_xyz"])
+    assert len(result["evidence"]) == 2
+    for row in result["evidence"]:
+        assert "<redacted>" in row["text"]
+        assert "private value 98" not in row["text"]
+
+
+def test_one_call_with_three_git_paths_without_manifest(shop, capsys):
+    (shop / ".repobrain/project.json").unlink()
+    args = [
+        flag
+        for name in ("web", "api", "worker")
+        for flag in ("--workspace", str(shop / name))
+    ]
+    _cli_entry.context_main([*args, "--anchor", "submitRefund"])
+    doc = json.loads(capsys.readouterr().out)
+    assert _links(doc) == {("web", "api", "http"), ("api", "worker", "event")}
+    _cli_entry.refresh_main([*args, "--scan-only", "--jobs", "2"])
+    results = json.loads(capsys.readouterr().out)
+    assert len(results["repos"]) == 3 and not results["partial"]
+    _cli_entry.refresh_main([*args, "--status"])
+    assert all(
+        r["state"] == "indexed" for r in json.loads(capsys.readouterr().out)["repos"]
+    )
+    with pytest.raises(SystemExit) as e:
+        _cli_entry.context_main(
+            [*args, "--workspace", str(shop / "web"), "--anchor", "x"]
+        )
+    assert e.value.code == 1
+    assert "distinct" in capsys.readouterr().err

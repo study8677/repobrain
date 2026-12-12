@@ -213,3 +213,26 @@ def select_ask_generation(
         if preferred is not None:
             return preferred
     return None
+
+
+def context_pointer(workspace: Path, head_sha: str) -> dict | None:
+    """Select a published structural snapshot on this history, regardless of model."""
+    if not has_generations(workspace):
+        return None
+    current = control_root(workspace) / "current.json"
+    if current.exists() and read_current_pointer(workspace) is None:
+        raise ValueError("Damaged knowledge pointer. Run rb-refresh --full.")
+    pointers = _saved_pointers(workspace)
+    for pointer in pointers:
+        if pointer.get("head_sha") == head_sha:
+            return pointer
+    candidates = {
+        p["head_sha"] for p in pointers
+        if isinstance(p.get("head_sha"), str) and _COMMIT_SHA_RE.fullmatch(p["head_sha"])
+    }
+    distances = _ancestor_distances(workspace, head_sha, candidates)
+    return min(
+        (p for p in pointers if isinstance(p.get("head_sha"), str) and p["head_sha"] in distances),
+        key=lambda p: distances[p["head_sha"]],
+        default=None,
+    )

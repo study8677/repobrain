@@ -229,6 +229,10 @@ def check_positioning_contract() -> None:
 
 
 def check_productization_contract() -> None:
+    require_contains("engine/pyproject.toml", 'rb-context = "repobrain_engine._cli_entry:context_main"')
+    require_contains("skills/rb-context/SKILL.md", "name: rb-context")
+    require_contains("hooks/install_engine.py", '"rb-context"')
+    require_contains("cli/src/rb_cli/templates/AGENTS.md", "rb-context")
     install_paths = ("engine/install.sh", "engine/install.bat")
     for path in install_paths:
         require_contains(path, "Python 3.10")

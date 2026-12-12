@@ -29,7 +29,7 @@ from pathlib import Path
 
 
 ENGINE_PACKAGE = "repobrain-engine"
-REQUIRED_COMMANDS = ("rb", "rb-ask", "rb-refresh", "rb-mcp")
+REQUIRED_COMMANDS = ("rb", "rb-ask", "rb-context", "rb-refresh", "rb-mcp")
 
 
 def log(msg: str) -> None:

@@ -6,19 +6,11 @@ operations with graph-first knowledge artifacts.
 from __future__ import annotations
 
 import asyncio
-import os
 from pathlib import Path
 
+from repobrain_engine.config import active_workspace_root
 from repobrain_engine.hub._utils import is_safe_path
 from repobrain_engine.hub.storage import knowledge_root
-
-
-def _workspace_root() -> Path:
-    """Resolve the trusted workspace root from env var or current directory."""
-    env = os.environ.get("WORKSPACE_PATH", "").strip()
-    if env:
-        return Path(env).resolve()
-    return Path.cwd().resolve()
 
 
 def _resolve_workspace(workspace: str | None = None) -> Path:
@@ -33,8 +25,8 @@ def _resolve_workspace(workspace: str | None = None) -> Path:
     Raises:
         ValueError: If the provided workspace escapes the trusted workspace root.
     """
-    root = _workspace_root()
-    candidate = Path(workspace).resolve() if workspace else root
+    root = active_workspace_root()
+    candidate = (root / workspace).resolve() if workspace else root
     if not is_safe_path(root, candidate):
         raise ValueError(
             "workspace must be inside the current project workspace"

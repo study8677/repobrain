@@ -1,0 +1,571 @@
+"""Contract extraction and cross-checkout impact without a model or external service."""
+
+import json
+
+import pytest
+
+from repobrain_engine.hub.context_relations import (
+    extract_relations,
+    impact_relations,
+    link_relations,
+    scoped_links,
+)
+
+
+def _rows(repo, path, text):
+    return [dict(row, path=path, repo=repo) for row in extract_relations(path, text)]
+
+
+def test_literal_http_event_chain_and_same_name_decoys():
+    records = [
+        *_rows(
+            "web",
+            "src/main.ts",
+            """
+export async function submitRefund() {
+    return fetch(
+        '/v2/refunds?debug=true',
+        {method: "POST", body: JSON.stringify(data)}
+    );
+}""",
+        ),
+        *_rows(
+            "api",
+            "src/main.py",
+            """@app.post("/v2/refunds")
+def refund():
+    publish("payments.refunded.v2", payload)
+""",
+        ),
+        *_rows(
+            "billing",
+            "src/main.py",
+            """@app.get("/v2/refunds")
+def refund():
+    return status()
+""",
+        ),
+        *_rows(
+            "jobs",
+            "src/main.py",
+            """@queue.subscribe("payments.refunded.v2")
+async def credit(order):
+    await gateway.credit(order)
+""",
+        ),
+        *_rows(
+            "legacy",
+            "src/main.py",
+            """@queue.subscribe("payments.refunded.v1")
+async def credit(order):
+    await gateway.credit(order)
+""",
+        ),
+    ]
+    assert [r["symbol"] for r in records] == [
+        "submitRefund",
+        "refund",
+        "refund",
+        "refund",
+        "credit",
+        "credit",
+    ]
+    assert [(r["line"], r["end"]) for r in records] == [
+        (3, 6),
+        (1, 2),
+        (3, 3),
+        (1, 2),
+        (1, 2),
+        (1, 2),
+    ]
+    links = link_relations(records)
+    assert [(e["source"], e["target"], e["kind"]) for e in links] == [
+        (0, 1, "http"),
+        (2, 4, "event"),
+    ]
+    assert all(e["confidence"] == "candidate" for e in links)
+    assert "broker" in links[1]["reason"]
+    assert sorted(r["index"] for r in impact_relations(records, links, [1])) == [0, 4]
+    assert impact_relations(records, links, [4]) == []
+    assert json.loads(json.dumps(records)) == records
+
+
+@pytest.mark.parametrize(
+    ("path", "text", "role", "key"),
+    [
+        ("client.ts", "fetch('/x')", "client", "GET /x"),
+        ("client.ts", "axios.patch('/x', body)", "client", "PATCH /x"),
+        (
+            "api.py",
+            "@blueprint.route('/x', methods=['POST'])\ndef save(): pass",
+            "server",
+            "POST /x",
+        ),
+        (
+            "api.py",
+            "requests.request('DELETE', 'https://api.local/x?q=1')",
+            "client",
+            "DELETE /x",
+        ),
+        ("server.ts", "router.put('/x', put)", "server", "PUT /x"),
+        ("service.java", '@PostMapping(value="/x")', "server", "POST /x"),
+        ("service.go", 'http.HandleFunc("GET /x", handle)', "server", "GET /x"),
+        (
+            "client.go",
+            'http.NewRequest("POST", "https://api.example.org/x", b)',
+            "client",
+            "POST /x",
+        ),
+        ("worker.py", '@bus.subscribe("orders.v1")', "subscriber", "orders.v1"),
+        (
+            "worker.ts",
+            "consumer.subscribe({topic:'foo-bar.v1'})",
+            "subscriber",
+            "foo-bar.v1",
+        ),
+        (
+            "service.ts",
+            "producer.send({topic:'foo-bar.v1', messages: records})",
+            "publisher",
+            "foo-bar.v1",
+        ),
+        (
+            "service.go",
+            'bus.Publish(ctx, "orders.v1", value)',
+            "publisher",
+            "orders.v1",
+        ),
+        (
+            "worker.java",
+            '@KafkaListener(topics="orders.v1",groupId="g")',
+            "subscriber",
+            "orders.v1",
+        ),
+        (
+            "client.java",
+            "var stub = ShopGrpc.newBlockingStub(channel); stub.getItem(req);",
+            "client",
+            "Shop/GetItem",
+        ),
+        (
+            "client.go",
+            "client := pb.NewShopClient(conn)\nclient.GetItem(ctx, req)",
+            "client",
+            "Shop/GetItem",
+        ),
+    ],
+)
+def test_adapter_examples(path, text, role, key):
+    [row] = extract_relations(path, text)
+    assert (row["role"], row["key"]) == (role, key)
+
+
+@pytest.mark.parametrize(
+    ("path", "text"),
+    [
+        ("README.md", "fetch('/x')"),
+        ("client.js", "fetch(`/items/${id}`)"),
+        ("client.ts", "fetch('/x', opts)"),
+        ("client.ts", "fetch('/x', {method: verb})"),
+        ("client.go", 'http.Get("/orders/" + suffix)'),
+        ("api.py", 'topic = "refund"\npublish(topic, payload)'),
+        ("api.py", 'publish("refund." + version, payload)'),
+        ("api.py", 'publish(f"refund.{version}", payload)'),
+        ("app.py", '# requests.post("/x")\nsample = """publish("refund", payload)"""'),
+        (
+            "test.ts",
+            """// axios.get('/x')
+/* app.get('/x', handler) */
+const example = "fetch('/example')";""",
+        ),
+        ("client.js", "http.get('https://foo:bar@example.org/path')"),
+        ("worker.py", "def issue_refund(): pass"),
+        ("service.go", "stub.Refund(req)"),
+    ],
+)
+def test_never_guess_dynamic_or_comment_calls(path, text):
+    assert extract_relations(path, text) == []
+
+
+def test_rpc_qualified_paths_prevent_collisions_and_disclose_declarations():
+    records = [
+        *_rows(
+            "cli",
+            "main.py",
+            """channel.unary_unary('/shop.v2.Pay/Refund')
+client = pb.PayStub(channel)
+client.Refund(req)
+""",
+        ),
+        *_rows(
+            "v1",
+            "pay.proto",
+            """package shop.v1;
+service Pay {
+  rpc Refund (Request) returns (Response);
+}""",
+        ),
+        *_rows(
+            "v2",
+            "pay.proto",
+            """package shop.v2;
+service Pay { rpc Refund (Request) returns (Response); }""",
+        ),
+        *_rows(
+            "other",
+            "other.proto",
+            "service Exchange { rpc Refund (Request) returns (Response); }",
+        ),
+    ]
+    links = link_relations(records)
+    assert [(edge["source"], edge["target"], edge["confidence"]) for edge in links] == [
+        (0, 3, "matched"),
+        (1, 2, "ambiguous"),
+        (1, 3, "ambiguous"),
+    ]
+    assert all("declaration" in link["reason"] for link in links)
+    assert sorted(r["index"] for r in impact_relations(records, links, [3])) == [0, 1]
+
+
+def test_http_and_event_scopes_and_no_secret_or_query_in_cached_keys(monkeypatch):
+    monkeypatch.setenv("MY_PRIVATE_TOKEN", "sensitive-literal")
+    assert extract_relations("file.ts", "fetch('/sensitive-literal')") == []
+    records = [
+        *_rows(
+            "client", "main.py", 'httpx.get("https://a.example/x?access_token=discard")'
+        ),
+        *_rows("client", "routes.py", '@api.get("/x")\ndef get_x(): pass'),
+        *_rows(
+            "other", "main.py", '@api.get("https://b.example/x")\ndef get_x(): pass'
+        ),
+        *_rows("orders", "events.py", 'publish("paid", payload, namespace="orders")'),
+        *_rows("other", "events.py", '@bus.subscribe("paid", namespace="reporting")'),
+        *_rows("jobs", "events.py", '@bus.subscribe("paid", namespace="orders")'),
+    ]
+    assert "discard" not in json.dumps(records)
+    assert records[0]["scope"] == "a.example"
+    assert [
+        (edge["source"], edge["target"], edge["confidence"])
+        for edge in link_relations(records)
+    ] == [(0, 1, "candidate"), (3, 5, "matched")]
+
+
+def test_ambiguous_routes_are_all_retained():
+    records = [
+        *_rows("web", "client.ts", "fetch('/health')"),
+        *_rows("api", "routes.py", "@router.get('/health')\ndef health(): pass"),
+        *_rows("admin", "routes.py", "@router.get('/health')\ndef health(): pass"),
+    ]
+    links = link_relations(records)
+    assert len(links) == 2
+    assert all(link["confidence"] == "ambiguous" for link in links)
+
+
+def test_impact_follows_reverse_callers_but_forward_events_with_cycle_cutoff():
+    records = [
+        *_rows("web", "main.ts", "axios.get('/pay')"),
+        *_rows(
+            "api",
+            "main.py",
+            """@app.get('/pay')
+def pay():
+    return requests.get('/tax')
+""",
+        ),
+        *_rows(
+            "tax",
+            "main.py",
+            """@app.get('/tax')
+def calc():
+    publish('tax.done', data)
+""",
+        ),
+        *_rows(
+            "jobs",
+            "main.py",
+            """@queue.subscribe('tax.done')
+def job():
+    publish('tax.done', data)
+""",
+        ),
+    ]
+    links = link_relations(records)
+    assert impact_relations(records, links, [3], max_hops=0) == []
+    assert {x["index"]: x["hops"] for x in impact_relations(records, links, [3])} == {
+        2: 1,
+        5: 1,
+        0: 2,
+    }
+    assert {x["index"] for x in impact_relations(records, links, [3], max_hops=1)} == {
+        2,
+        5,
+    }
+    with pytest.raises(ValueError):
+        impact_relations(records, links, [-1])
+
+
+def test_owner_identity_handles_inline_js_and_distinct_same_named_handlers():
+    records = [
+        *_rows(
+            "api",
+            "routes.ts",
+            """
+router.post('/submit', async (req, res) => {
+  bus.publish('orders.ready', req.body);
+});
+router.post('/confirm', confirm);
+function confirm() {
+  bus.publish('orders.confirmed', item);
+}
+""",
+        ),
+        *_rows(
+            "jobs",
+            "main.py",
+            """
+class New:
+    @bus.subscribe('orders.ready')
+    def run(self): pass
+class Confirmed:
+    @bus.subscribe('orders.confirmed')
+    def run(self): pass
+""",
+        ),
+    ]
+    links = link_relations(records)
+    assert records[0]["owner"] == records[1]["owner"]
+    assert records[2]["owner"] == records[3]["owner"]
+    assert records[4]["owner"] != records[5]["owner"]
+    assert [r["index"] for r in impact_relations(records, links, [0])] == [4]
+    assert [r["index"] for r in impact_relations(records, links, [2])] == [5]
+
+
+@pytest.mark.parametrize(
+    ("path", "text", "expected"),
+    [
+        (
+            "api.py",
+            """router = APIRouter(prefix='/v1')
+@router.post('/shop')
+def handler(): pass
+""",
+            ["POST /v1/shop"],
+        ),
+        (
+            "api.py",
+            """router = APIRouter(prefix=service_prefix)
+@router.post('/shop')
+def handler(): pass
+""",
+            [],
+        ),
+        (
+            "api.java",
+            """@RequestMapping("/v2")
+class ShopController {
+    @GetMapping("/shop")
+    public Shop getShop() { }
+}
+""",
+            ["GET /v2/shop"],
+        ),
+        (
+            "api.java",
+            '@RequestMapping(path="/shop", method=RequestMethod.POST)',
+            ["POST /shop"],
+        ),
+        (
+            "a.ts",
+            """fetch('/x', {body: JSON.stringify({method: 'PUT'})});""",
+            ["GET /x"],
+        ),
+        ("a.ts", "fetch('/x', {credentials:'include', ...opts})", []),
+        ("a.ts", "@GrpcMethod('Store', 'GetItem')", ["Store/GetItem"]),
+        (
+            "a.go",
+            'cc.Invoke(ctx, "/shop.Store/GetItem", in, out)',
+            ["shop.Store/GetItem"],
+        ),
+        (
+            "client.py",
+            """def send():
+    stub = pb.PayStub(channel)
+    stub.Refund(request)
+def unrelated(stub):
+    stub.Refund(request)
+""",
+            ["Pay/Refund"],
+        ),
+    ],
+)
+def test_preserve_explicit_namespaces_and_scope(path, text, expected):
+    assert [r["key"] for r in extract_relations(path, text)] == expected
+
+
+def test_literal_contract_selecting_both_endpoints_still_reports_consumers():
+    records = [
+        *_rows("web", "web.ts", "axios.get('/items')"),
+        *_rows("api", "main.py", "@app.get('/items')\ndef show(): pass"),
+        *_rows("api", "events.py", "publish('event.v1', item)"),
+        *_rows("worker", "main.py", "@bus.subscribe('event.v1')\ndef handle(): pass"),
+    ]
+    links = link_relations(records)
+    assert [
+        (r["via"], r["index"]) for r in impact_relations(records, links, [0, 1, 2, 3])
+    ] == [(1, 0), (2, 3)]
+
+
+def test_conflicting_brokers_never_create_a_cross_domain_link():
+    records = [
+        *_rows(
+            "billing",
+            "main.py",
+            "bus.publish('settlement', x, broker='amqp://private/orders')",
+        ),
+        *_rows(
+            "demo",
+            "worker.py",
+            "@queue.subscribe('settlement', broker='amqp://demo/orders')",
+        ),
+    ]
+    assert link_relations(records) == []
+
+
+def test_request_object_options_and_explicit_stub_reassignment():
+    [request] = extract_relations("a.js", "axios({ method: 'POST', url: '/v1/users' })")
+    assert request["key"] == "POST /v1/users"
+    assert not extract_relations(
+        "a.py",
+        """client = pb.ShopStub(channel)
+client = user_object
+client.DoNotLink(msg)
+""",
+    )
+
+
+def test_identical_rpc_method_names_in_one_idl_do_not_merge_service_owners():
+    records = [
+        *_rows("source", "client.py", "channel.unary_unary('/v1.Shop/Get')"),
+        *_rows("other", "client.py", "channel.unary_unary('/v1.Wallet/Get')"),
+        *_rows(
+            "api",
+            "shop.proto",
+            """
+package v1;
+service Shop { rpc Get(Request) returns (Response); }
+service Wallet { rpc Get(Request) returns (Response); }
+""",
+        ),
+    ]
+    links = link_relations(records)
+    assert [(edge["source"], edge["target"]) for edge in links] == [(0, 2), (1, 3)]
+    assert [row["index"] for row in impact_relations(records, links, [2])] == [0]
+
+
+def test_subscription_without_handler_is_not_bound_to_next_function():
+    rows = _rows(
+        "consumer",
+        "app.py",
+        """consumer.subscribe("item")
+def unrelated():
+    bus.publish("other")
+""",
+    )
+    assert "owner" not in rows[0]
+    assert rows[1]["symbol"] == "unrelated"
+
+
+def test_scoped_links_expand_only_matching_owners_up_to_two_hops():
+    records = [
+        *_rows("web", "send.ts", "fetch('/x')"),
+        *_rows(
+            "api",
+            "api.py",
+            """@app.get('/x')
+def start():
+    publish('order', x)
+def other():
+    publish('unrelated', x)
+""",
+        ),
+        *_rows(
+            "jobs",
+            "a.py",
+            """@bus.subscribe('order')
+def handle(x):
+    publish('done', x)
+""",
+        ),
+        *_rows("other", "b.py", "bus.subscribe('unrelated')"),
+        *_rows("third", "c.py", "bus.subscribe('done')"),
+    ]
+    assert scoped_links(records, [], limit=1) == ([], False)
+    assert scoped_links(records, [0], max_hops=0) == ([], False)
+    assert scoped_links(records, [0], limit=0) == ([], True)
+    first, limited = scoped_links(records, [0], max_hops=1, limit=1)
+    assert not limited
+    assert [(edge["source"], edge["target"]) for edge in first] == [(0, 1)]
+    edges, limited = scoped_links(records, [0, 0], limit=2)
+    assert not limited
+    assert [(edge["source"], edge["target"]) for edge in edges] == [(0, 1), (2, 4)]
+    assert scoped_links(records, [0], limit=1) == (first, True)
+    assert len(scoped_links(records, [0], max_hops=3)[0]) == 3
+
+
+def test_scoped_reverse_lookup_counts_unseen_candidates_and_excludes_same_file():
+    records = [
+        *_rows(
+            "a",
+            "api.py",
+            """publish('ok', obj, namespace="x")
+bus.subscribe('ok', namespace="x")
+""",
+        ),
+        *_rows("b", "worker.py", 'bus.subscribe("ok", namespace="x")'),
+        *_rows("c", "events.py", 'bus.subscribe("ok", namespace="x")'),
+        *_rows("d", "service.py", 'bus.subscribe("ok", namespace="z")'),
+    ]
+    [edge], limited = scoped_links(records, [3], max_hops=1, limit=1)
+    assert not limited
+    assert (edge["source"], edge["target"]) == (0, 3)
+    assert edge["confidence"] == "ambiguous"
+    assert "2 possible targets" in edge["reason"]
+    assert scoped_links(records, [3], limit=1) == ([edge], True)
+
+
+def test_scoped_lookup_does_not_build_a_full_join(monkeypatch):
+    from repobrain_engine.hub import context_relations as relations
+
+    records = [
+        dict(repo="noise", path=f"{role}-{i}.py", kind="event", key="global", role=role)
+        for role in ("publisher", "subscriber")
+        for i in range(1000)
+    ]
+    records += _rows("web", "client.ts", "fetch('/items')")
+    records += _rows("api", "items.py", "@app.get('/items')\ndef items(): pass")
+    calls = []
+    original = relations._link
+
+    def track(records, i, j, count):
+        calls.append((i, j))
+        return original(records, i, j, count)
+
+    monkeypatch.setattr(relations, "_link", track)
+    edges, limited = scoped_links(records, [2000])
+    assert not limited
+    assert calls == [(2000, 2001)]
+    assert edges[0]["key"] == "GET /items"
+    calls.clear()
+    edges, limited = scoped_links(records, [2], limit=5)
+    assert limited and len(calls) == len(edges) == 5
+    assert all("1000 possible targets" in edge["reason"] for edge in edges)
+
+
+@pytest.mark.parametrize(
+    "seeds,hops,limit", [([-1], 1, 1), ([0], -1, 1), ([0], 1, -1), ([1], 1, 1)]
+)
+def test_scoped_bounds_are_validated(seeds, hops, limit):
+    with pytest.raises(ValueError):
+        scoped_links(
+            _rows("a", "a.ts", "fetch('/a')"), seeds, max_hops=hops, limit=limit
+        )

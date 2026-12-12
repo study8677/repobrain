@@ -6,6 +6,7 @@
 ## 🎯 快速导航
 
 ### 入门
+- **[Agent 多仓上下文](AGENT_CONTEXT.md)** — 项目范围、取证、影响分析与统一刷新
 - **[快速开始](QUICK_START.md)** — 安装、本地开发、运行示例
 - **[使用参考](USAGE.md)** — 命令、脚本调用、可选规则文件和 MCP 服务端接入
 - **[项目理念](PHILOSOPHY.md)** — 核心理念与 Artifact-First 协议

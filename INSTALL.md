@@ -1,5 +1,8 @@
 # Installing the RepoBrain plugin
 
+For local agent evidence, install the Engine and run `rb-context --help`.
+This path needs no model setup. See [single and multi-repository usage](docs/en/AGENT_CONTEXT.md).
+
 ## Claude Code
 
 ```
@@ -11,7 +14,7 @@
 ```
 
 1. **Marketplace add** — clones the plugin manifest into Claude Code's cache.
-2. **Install** — first session triggers `hooks/install_engine.py`, which installs the engine (`rb-ask`, `rb-refresh`, `rb-mcp`) and injects the `rb` CLI into the same `pipx` environment. It falls back to `pip --user` or prints manual commands if installation fails. Cross-platform (macOS / Linux / Windows).
+2. **Install** — first session triggers `hooks/install_engine.py`, which installs the engine (`rb-context`, `rb-ask`, `rb-refresh`, `rb-mcp`) and injects the `rb` CLI into the same `pipx` environment. It falls back to `pip --user` or prints manual commands if installation fails. Cross-platform (macOS / Linux / Windows).
 3. **Setup** — interactive: it **first detects any logged-in local headless CLI** (Codex / Trae / Claude / Gemini) and offers a **no-API-key local host runner** as the easiest default — no key to paste, RepoBrain drives your existing CLI login for both `rb-ask` and `rb-refresh`. If you prefer a hosted model, it also offers API-key providers (OpenAI / DeepSeek / Groq / 阿里灵积 / NVIDIA / Ollama). Either way it writes a `.env` to the current project root and ensures it's git-ignored.
 4. **Refresh** — runs `rb-refresh` directly and builds `.repobrain/` for the current project. The first refresh creates the project knowledge directory automatically. With an API key you get the full tool-using / handoff refresh; in local host-runner mode refresh still runs its tool-free stages (module docs, map) through your CLI and automatically degrades tool/handoff stages (conventions → single-turn agent, git insights → deterministic pre-extracted data).
 5. **Ask** — runs `rb-ask` directly and queries the refreshed project knowledge base.
@@ -176,7 +179,11 @@ The plugin also bundles the `agent-repo-init` skill (description-matched in eith
 
 ## Optional MCP tools
 
-If you manually register `rb-mcp`, the `repobrain` MCP server exposes:
+Use `rb-mcp --project /absolute/path/shop.json` for a project-scoped
+`get_context` tool. A single-repository `rb-mcp --workspace /path/to/repo`
+server exposes the following tools.
+
+- `get_context` — local, model-free evidence and impact candidates
 
 - `ask_project(question)` — routed Q&A with file paths and line numbers
 - `refresh_project(full=False)` — automatically build, resume, update, or skip; `full=True` forces a new complete rebuild

@@ -1,0 +1,207 @@
+"""Real checkouts for project boundary, isolated refresh and read-only status."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+
+from repobrain_engine.hub._utils import run_git
+from repobrain_engine.hub.project_pipeline import project_status, refresh_project
+from repobrain_engine.hub.project_scope import resolve_scope, validate_checkout
+from repobrain_engine.hub.storage import (
+    atomic_write_json,
+    atomic_write_text,
+    knowledge_root,
+    read_current_pointer,
+    refresh_lock,
+)
+
+
+def _manifest(path: Path, *roots: tuple[str, str]) -> Path:
+    atomic_write_json(
+        path,
+        {
+            "project": "sample",
+            "members": [{"id": key, "root": value} for key, value in roots],
+        },
+    )
+    return path
+
+
+def _repo(path: Path, commit_workspace) -> str:
+    atomic_write_text(path / "src" / "main.py", f"def main(): return {path.name!r}\n")
+    return commit_workspace(path)
+
+
+def test_scope_discovery_and_filtering(tmp_path, commit_workspace):
+    root = tmp_path / "web"
+    _repo(root, commit_workspace)
+    assert resolve_scope(root / "src") == {"web": root}
+    with pytest.raises(ValueError, match="checkout root"):
+        resolve_scope(root / "src", discover=False)
+    _manifest(tmp_path / ".repobrain/project.json", ("ui", "web"), ("api", "missing"))
+    assert resolve_scope(tmp_path) == {"ui": root, "api": tmp_path / "missing"}
+    assert resolve_scope(tmp_path, repos=["api"]) == {"api": tmp_path / "missing"}
+    with pytest.raises(ValueError, match="Git checkout"):
+        resolve_scope(tmp_path, discover=False)
+    with pytest.raises(ValueError, match="Unknown"):
+        resolve_scope(tmp_path, repos=["other"])
+    with pytest.raises(ValueError, match="Duplicate"):
+        resolve_scope(tmp_path, repos=["ui", "ui"])
+    with pytest.raises(ValueError, match="positive"):
+        refresh_project(tmp_path, jobs=0)
+
+
+@pytest.mark.parametrize(
+    "members",
+    [
+        (),
+        (("a", "."), ("a", "other")),
+        (("a", "."), ("b", "./sub/..")),
+        (("bad:id", "."),),
+        (("empty", ""),),
+        (("..", "a"),),
+    ],
+)
+def test_invalid_scope_rejected(tmp_path, members):
+    manifest = _manifest(tmp_path / "members.json", *members)
+    with pytest.raises(ValueError):
+        resolve_scope(tmp_path, project=str(manifest))
+
+
+def test_external_member_requires_explicit_scope(tmp_path, commit_workspace):
+    workspace = tmp_path / "workspace"
+    sibling = tmp_path / "external"
+    _repo(sibling, commit_workspace)
+    manifest = _manifest(
+        workspace / ".repobrain/project.json", ("external", "../external")
+    )
+    with pytest.raises(ValueError, match="outside"):
+        resolve_scope(workspace)
+    assert resolve_scope(workspace, project=str(manifest)) == {"external": sibling}
+    with pytest.raises(ValueError, match="checkout root"):
+        validate_checkout(sibling / "src")
+
+
+def test_distinct_linked_worktrees_preserve_independent_indexes(
+    tmp_path, commit_workspace
+):
+    base, linked = tmp_path / "base", tmp_path / "worktree"
+    _repo(base, commit_workspace)
+    run_git(
+        ["worktree", "add", "--detach", str(linked), "HEAD"], cwd=base
+    ).check_returncode()
+    manifest = _manifest(
+        tmp_path / "scope.json", ("base", "base"), ("linked", "worktree")
+    )
+    assert resolve_scope(tmp_path, str(manifest)) == {"base": base, "linked": linked}
+    report = refresh_project(
+        tmp_path, project=str(manifest), repos=["linked"], scan_only=True
+    )
+    assert not report["partial"], report
+    assert report["repos"][0]["state"] == "indexed"
+    assert read_current_pointer(linked) is not None
+    assert not (base / ".repobrain").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlink privileges vary on Windows")
+def test_symlink_escape_and_redirected_storage_are_rejected(tmp_path, commit_workspace):
+    workspace = tmp_path / "workspace"
+    checkout = tmp_path / "external"
+    _repo(checkout, commit_workspace)
+    _manifest(workspace / ".repobrain/project.json", ("outside", "linked"))
+    (workspace / "linked").symlink_to(checkout, target_is_directory=True)
+    with pytest.raises(ValueError, match="outside"):
+        resolve_scope(workspace)
+    (checkout / ".repobrain").symlink_to(workspace, target_is_directory=True)
+    with pytest.raises(ValueError, match="redirected"):
+        validate_checkout(checkout)
+
+
+def test_parallel_scan_isolated_and_fails_per_member(
+    tmp_path, commit_workspace, monkeypatch
+):
+    monkeypatch.setenv("WORKSPACE_PATH", str(tmp_path / "unrelated"))
+    monkeypatch.delenv("RB_REFRESH_SCAN_ONLY", raising=False)
+    a, b = tmp_path / "a", tmp_path / "b"
+    heads = [_repo(root, commit_workspace) for root in (a, b)]
+    manifest = _manifest(
+        tmp_path / "sample.json", ("one", "a"), ("two", "b"), ("three", "c")
+    )
+    options = {"project": str(manifest)}
+    initial = project_status(tmp_path, **options)
+    assert initial["partial"]
+    assert [item["state"] for item in initial["repos"]] == [
+        "unindexed",
+        "unindexed",
+        "unavailable",
+    ]
+    assert not (a / ".repobrain").exists()
+
+    result = refresh_project(tmp_path, scan_only=True, **options)
+    assert result["partial"]
+    assert [item["id"] for item in result["repos"]] == ["one", "two", "three"]
+    first, second, missing = result["repos"]
+    assert missing["status"] == "failed"
+    for head, item in zip(heads, [first, second]):
+        assert item["status"] == "success", item
+        assert item["head"] == item["knowledge_head"] == head
+        assert item["mode"] == "full"
+        assert item["state"] == "indexed" and item["scan_only"]
+        assert item["token_usage"]["requests"] == 0
+    assert not (tmp_path / "c").exists()
+    assert not (tmp_path / "unrelated").exists()
+    assert "RB_REFRESH_SCAN_ONLY" not in os.environ
+    assert os.environ["WORKSPACE_PATH"] == str(tmp_path / "unrelated")
+
+    old = read_current_pointer(a)
+    atomic_write_text(a / "src/main.py", "def main(): return 'edited'\n")
+    result = refresh_project(tmp_path, repos=["one", "two"], scan_only=True, **options)
+    assert result["partial"]
+    failed, ok = result["repos"]
+    assert failed["status"] == "failed" and failed["dirty"]
+    assert read_current_pointer(a) == old
+    assert ok["mode"] == "noop" and ok["status"] == "success"
+    run_git(["commit", "-am", "change"], cwd=a).check_returncode()
+    row = project_status(tmp_path, repos=["one"], **options)["repos"][0]
+    assert row["state"] == "stale" and row["head"] != row["knowledge_head"]
+
+
+def test_each_member_uses_own_env_and_does_not_recurse(
+    tmp_path, commit_workspace, monkeypatch
+):
+    monkeypatch.delenv("RB_REFRESH_SCAN_ONLY", raising=False)
+    a, b = tmp_path / "a", tmp_path / "b"
+    for checkout, value in ((a, "1"), (b, "invalid-bool")):
+        atomic_write_text(checkout / ".env", f"RB_REFRESH_SCAN_ONLY={value}\n")
+        _repo(checkout, commit_workspace)
+    _manifest(tmp_path / ".repobrain/project.json", ("a", "a"), ("b", "b"))
+    _manifest(a / ".repobrain/project.json", ("nested", "../b"))
+    result = refresh_project(tmp_path)
+    assert result["partial"]
+    success, failed = result["repos"]
+    assert success["status"] == "success" and success["scan_only"], result
+    assert failed["status"] == "failed" and "RB_REFRESH_SCAN_ONLY" in failed["error"]
+    assert read_current_pointer(b) is None
+
+
+def test_scan_only_cannot_displace_complete_knowledge_or_bypass_lock(
+    tmp_path, commit_workspace
+):
+    _repo(tmp_path, commit_workspace)
+    with refresh_lock(tmp_path):
+        result = refresh_project(tmp_path, scan_only=True)
+        assert result["partial"] and "active" in result["repos"][0]["error"]
+    assert read_current_pointer(tmp_path) is None
+    assert not refresh_project(tmp_path, scan_only=True)["partial"]
+    old = read_current_pointer(tmp_path)
+    # Even a damaged generation marked model-backed requires explicit repair.
+    atomic_write_json(
+        knowledge_root(tmp_path) / "refresh_config.json", {"scan_only": False}
+    )
+    result = refresh_project(tmp_path, full=True, scan_only=True)
+    assert result["partial"]
+    assert "Refusing scan-only" in result["repos"][0]["error"]
+    assert read_current_pointer(tmp_path) == old

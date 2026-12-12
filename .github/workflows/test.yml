@@ -33,6 +33,7 @@ jobs:
 
       - name: Verify engine entrypoints
         run: |
+          rb-context --help
           rb-ask --help
           rb-refresh --help
           rb-mcp --help
@@ -81,6 +82,7 @@ jobs:
       - name: Verify CLI commands
         run: |
           rb --help
+          rb context --help
           rb ask --help
           rb refresh --help
           rb doctor --help

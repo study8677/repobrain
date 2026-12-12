@@ -455,7 +455,8 @@ def _extract_git_summary(root: Path) -> str:
         return ""
 
     try:
-        result = run_git(["shortlog", "-sn", "--since=3 months ago"], cwd=root)
+        # Without a revision, shortlog consumes stdin (the open MCP transport).
+        result = run_git(["shortlog", "-sn", "--since=3 months ago", "HEAD"], cwd=root)
         if result.returncode == 0 and result.stdout.strip():
             parts.append("Contributors (last 3 months):\n" + result.stdout.strip())
     except FileNotFoundError:
@@ -855,7 +856,7 @@ def extract_git_insights(root: Path) -> str:
         pass
 
     try:
-        result = run_git(["shortlog", "-sn", "--since=3 months ago"], cwd=root)
+        result = run_git(["shortlog", "-sn", "--since=3 months ago", "HEAD"], cwd=root)
         if result.returncode == 0 and result.stdout.strip():
             parts.append("## Contributors (3 months)\n```\n" + result.stdout.strip() + "\n```")
     except FileNotFoundError:

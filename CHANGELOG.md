@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add model-free `rb-context`, a coding-agent skill, scoped project manifests,
+  batch refresh/status, static HTTP, gRPC and event evidence and impact tracing.
+- Pin explicit MCP roots, isolate request settings and avoid waiting for stdin
+  during shortlog scans. Reject empty identifier matches in direct retrieval.
+
 - `/rb-setup` ignores `.env` and `.repobrain/` through the local Git exclude
   file instead of editing `.gitignore`.
 - `rb doctor` accepts `RB_HOST_RUNNER=generic` with `RB_HOST_COMMAND`.

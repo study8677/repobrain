@@ -60,9 +60,9 @@ sure `python3` on PATH is ≥ 3.10 before continuing.
 ### Step 2 — Install RepoBrain / 安装 RepoBrain
 
 Prefer `pipx` (isolated, does not pollute the environment). Fall back to `pip --user`.
-Install the **engine** (`rb-ask`, `rb-refresh`, `rb-mcp`) and inject the **CLI** (`rb`, `rb init`):
+Install the **engine** (`rb-context`, `rb-ask`, `rb-refresh`, `rb-mcp`) and inject the **CLI** (`rb`, `rb init`):
 
-优先用 `pipx`（隔离、不污染环境），失败则回退 `pip --user`。安装**引擎**（`rb-ask` / `rb-refresh` /
+优先用 `pipx`（隔离、不污染环境），失败则回退 `pip --user`。安装**引擎**（`rb-context` / `rb-ask` / `rb-refresh` /
 `rb-mcp`）并注入 **CLI**（`rb` / `rb init`）：
 
 ```bash
@@ -74,6 +74,10 @@ pipx inject --force --include-apps repobrain-engine "git+https://github.com/stud
 python3 -m pip install --user "git+https://github.com/study8677/repobrain.git#subdirectory=engine"
 python3 -m pip install --user "git+https://github.com/study8677/repobrain.git#subdirectory=cli"
 ```
+
+For Agent-only local evidence, verify `rb-context --help` and use [the context guide](docs/en/AGENT_CONTEXT.md). Skip provider setup, IDE file injection and model-backed refresh when only this path is requested.
+
+仅需给 Agent 提供本地证据时，验证 `rb-context --help` 后按[多仓指南](docs/zh/AGENT_CONTEXT.md)使用。无需配置模型、注入规则文件或执行完整建库。
 
 Verify: `rb-ask --help` prints usage. If the command is not found, the install bin directory
 is not on PATH — add it (the installer prints the path) and re-check.
@@ -167,11 +171,11 @@ Write the chosen `.env` to the **project root** after verifying the local Git ex
 
 ### Step 4 — Optional IDE context files / 可选的 IDE 规则文件
 
-If the user wants IDE rule files that guide future assistants to `rb-ask`,
+If the user wants IDE rule files that guide future assistants to `rb-context`,
 inject them with the command below. This is optional: refresh creates the
 knowledge directory itself. Preserve existing rules; do not use `--force`.
 
-如果用户需要引导后续助手调用 `rb-ask` 的 IDE 规则文件，可以执行下面的命令。
+如果用户需要引导后续助手调用 `rb-context` 的 IDE 规则文件，可以执行下面的命令。
 这一步是可选的：刷新会自行创建知识库目录。保留已有规则，不使用 `--force`。
 
 ```bash

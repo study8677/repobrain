@@ -66,6 +66,12 @@ Para instalación por plataforma o configuración manual, consulta
 [la guía de instalación](INSTALL.md) y [el inicio rápido](docs/es/QUICK_START.md).
 Un proyecto existente no necesita ejecutar primero `rb init` ni `rb-init`.
 
+## Contexto local para agentes
+
+Ejecuta `rb-context --anchor submitRefund` en un repositorio Git. El agente puede
+consultar varios repositorios y explorar relaciones HTTP, RPC y eventos sin
+invocar otro modelo. Consulta la [guía de proyectos en inglés](docs/en/AGENT_CONTEXT.md).
+
 ## Uso diario
 
 Tras instalar y configurar, ejecuta estos comandos en la carpeta del proyecto:

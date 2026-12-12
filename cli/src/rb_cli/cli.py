@@ -84,6 +84,7 @@ def _copy_tree(src: Path, dst: Path, force: bool = False) -> list[str]:
 _REPO_ROOT = Path(__file__).resolve().parents[3]  # cli/src/rb_cli/cli.py → repo root
 _ENGINE_SCRIPTS: Final[dict[str, str]] = {
     "ask": "rb-ask",
+    "context": "rb-context",
     "refresh": "rb-refresh",
     "mcp": "rb-mcp",
 }
@@ -458,7 +459,7 @@ def init_cmd(
         ("  2. ", "bold cyan"),
         ("Open the directory in your AI IDE (Cursor, VS Code, Windsurf…)\n", ""),
         ("  3. ", "bold cyan"),
-        ("Start prompting — RepoBrain context is already loaded.\n", ""),
+        ("Use rb-context for local evidence when the engine is installed.\n", ""),
     )
 
     console.print(
@@ -504,9 +505,55 @@ def ask_cmd(
     raise typer.Exit(code=code)
 
 
+def _scope_args(project: str | None, repo: list[str] | None) -> list[str]:
+    args = ["--project", str(Path(project).expanduser().resolve())] if project is not None else []
+    for alias in repo or []:
+        args.extend(["--repo", alias])
+    return args
+
+
+def _run_scoped(workspace: list[str] | None, args: list[str]) -> int:
+    paths = [Path(value).expanduser().resolve() for value in workspace or ["."]]
+    for member in paths[:-1]:
+        args.extend(["--workspace", str(member)])
+    return _run_hub(paths[-1], *args)
+
+
+@app.command("context")
+def context_cmd(
+    workspace: list[str] | None = typer.Option(None, "--workspace", "-w", help="Repeat for independent Git roots."),
+    project: str | None = typer.Option(None, "--project"),
+    repo: list[str] | None = typer.Option(None, "--repo"),
+    task: str = typer.Option("", "--task"),
+    anchor: list[str] | None = typer.Option(None, "--anchor"),
+    file: list[str] | None = typer.Option(None, "--file"),
+    expand: list[str] | None = typer.Option(None, "--expand"),
+    budget: int = typer.Option(6000, "--budget"),
+    impact: bool = typer.Option(False, "--impact"),
+    json_output: bool = typer.Option(False, "--json", help="JSON is the default format."),
+) -> None:
+    """Get local code evidence from one or more Git checkouts without a model."""
+    args = ["context", *_scope_args(project, repo), "--budget", str(budget)]
+    if task:
+        args.extend(["--task", task])
+    for flag, values in (("--anchor", anchor), ("--file", file), ("--expand", expand)):
+        for value in values or []:
+            args.append(f"{flag}={value}")
+    if impact:
+        args.append("--impact")
+    if json_output:
+        args.append("--json")
+    raise typer.Exit(code=_run_scoped(workspace, args))
+
+
 @app.command("refresh")
 def refresh_cmd(
-    workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
+    workspace: list[str] | None = typer.Option(None, "--workspace", "-w", help="Repeat for independent Git roots."),
+    project: str | None = typer.Option(None, "--project"),
+    repo: list[str] | None = typer.Option(None, "--repo"),
+    status: bool = typer.Option(False, "--status"),
+    scan_only: bool = typer.Option(False, "--scan-only"),
+    jobs: int | None = typer.Option(None, "--jobs"),
     full: bool = typer.Option(
         False,
         "--full",
@@ -514,11 +561,16 @@ def refresh_cmd(
     ),
 ) -> None:
     """Automatically build, update or resume project knowledge in .repobrain/."""
-    workspace_path = Path(workspace).resolve()
-    args: list[str] = ["refresh"]
+    args: list[str] = ["refresh", *_scope_args(project, repo)]
+    if status:
+        args.append("--status")
+    if scan_only:
+        args.append("--scan-only")
+    if jobs is not None:
+        args.extend(["--jobs", str(jobs)])
     if full:
         args.append("--full")
-    code = _run_hub(workspace_path, *args)
+    code = _run_scoped(workspace, args)
     raise typer.Exit(code=code)
 
 

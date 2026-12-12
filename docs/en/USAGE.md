@@ -1,5 +1,7 @@
 # RepoBrain usage reference
 
+[rb-context · Agent context and multi-repository refresh](AGENT_CONTEXT.md)
+
 For installation, backend configuration, and local runner templates (including Trae), see [INSTALL.md](../../INSTALL.md). This page covers commands after installation.
 
 ## Refresh and ask

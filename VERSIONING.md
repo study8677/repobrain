@@ -7,7 +7,7 @@ mean the same thing.
 
 | Surface | File | Meaning |
 |---|---|---|
-| Engine | `engine/pyproject.toml` | Runtime package that provides `rb-ask`, `rb-refresh`, and `rb-mcp`. |
+| Engine | `engine/pyproject.toml` | Runtime package that provides `rb-context`, `rb-ask`, `rb-refresh`, and `rb-mcp`. |
 | CLI | `cli/pyproject.toml` | Lightweight `rb` command for templates and offline helpers. |
 | Plugins | `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `.codex-plugin/plugin.json` | Host integration metadata for Claude Code and Codex CLI. |
 

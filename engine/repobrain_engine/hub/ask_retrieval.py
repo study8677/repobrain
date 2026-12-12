@@ -51,7 +51,8 @@ def _iter_shell_files(workspace: Path) -> list[Path]:
 
 def _extract_identifiers(question: str) -> list[str]:
     """Extract candidate symbol identifiers from user question."""
-    ids = re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b", question)
+    # Unicode word boundaries would merge the identifier with adjacent CJK text.
+    ids = re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b", question, re.ASCII)
     seen: set[str] = set()
     out: list[str] = []
     for item in ids:
@@ -73,6 +74,8 @@ def _find_function_defs(workspace: Path, identifiers: list[str]) -> list[dict[st
     """
     import ast as _ast  # lazy import for legacy path
 
+    if not identifiers:
+        return []
     targets = {x.lower() for x in identifiers}
     matches: list[dict[str, object]] = []
     for fpath in _iter_python_files(workspace):
@@ -91,7 +94,7 @@ def _find_function_defs(workspace: Path, identifiers: list[str]) -> list[dict[st
         for node in _ast.walk(tree):
             if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
                 name = node.name
-                if targets and name.lower() not in targets:
+                if name.lower() not in targets:
                     continue
                 start = int(getattr(node, "lineno", 1))
                 end = int(getattr(node, "end_lineno", start))
@@ -126,7 +129,7 @@ def _find_call_sites(workspace: Path, func_name: str, limit: int = 12) -> list[s
         except (OSError, ValueError):
             continue
         for i, line in enumerate(lines, start=1):
-            if pattern.search(line) and not line.lstrip().startswith("def "):
+            if pattern.search(line) and not line.lstrip().startswith(("def ", "async def ")):
                 calls.append(f"{rel}:{i}: {line.strip()}")
                 if len(calls) >= limit:
                     return calls
@@ -135,6 +138,8 @@ def _find_call_sites(workspace: Path, func_name: str, limit: int = 12) -> list[s
 
 def _find_shell_function_defs(workspace: Path, identifiers: list[str]) -> list[dict[str, object]]:
     """Find shell function definitions matching identifiers."""
+    if not identifiers:
+        return []
     targets = {x.lower() for x in identifiers}
     matches: list[dict[str, object]] = []
     def_pattern = re.compile(r"^\s*(?:function\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(\)\s*\{")
@@ -155,7 +160,7 @@ def _find_shell_function_defs(workspace: Path, identifiers: list[str]) -> list[d
                 continue
 
             name = m.group(1)
-            if targets and name.lower() not in targets:
+            if name.lower() not in targets:
                 i += 1
                 continue
 
@@ -249,12 +254,17 @@ def _build_retrieval_semantic_answer(workspace: Path, question: str) -> str | No
             return "\n".join(lines)
 
     identifiers = _extract_identifiers(q)
-    if not identifiers and ("函数" not in q and "调用" not in q and "function" not in q.lower()):
+    if not identifiers:
         return None
 
     py_defs = _find_function_defs(workspace, identifiers)
     sh_defs = _find_shell_function_defs(workspace, identifiers)
     if not py_defs and not sh_defs:
+        return None
+
+    # A capped list of same-named definitions cannot identify the implementation.
+    names = [str(item["name"]) for item in (*py_defs, *sh_defs)]
+    if len(set(names)) != len(names) or len(py_defs) > 3 or len(sh_defs) > 3:
         return None
 
     lines.append("基于检索到的函数实现与调用关系:")

@@ -1,5 +1,7 @@
 # RepoBrain 使用参考
 
+[rb-context · Agent 多仓上下文与项目刷新](AGENT_CONTEXT.md)
+
 安装、模型后端配置和本地 CLI 模板（包括 Trae）见 [INSTALL.md](../../INSTALL.md)。本文说明安装完成后的命令用法。
 
 ## 更新知识库与提问
