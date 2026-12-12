@@ -12,11 +12,17 @@ import os
 import re
 import subprocess
 from collections import defaultdict
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Mapping
 
 from repobrain_engine.hub._constants import SOURCE_CODE_EXTS
+from repobrain_engine.hub.module_grouping import (
+    DEFAULT_LOW_PRIORITY_WEIGHT,
+    GroupingPolicy,
+    save_grouping_policy,
+)
 from repobrain_engine.hub.contracts import (
     ChangeRecord,
     FailureRecord,
@@ -715,6 +721,53 @@ async def incremental_refresh(
         raise
 
 
+def _derive_grouping_policy_from_workspace(workspace: Path) -> GroupingPolicy:
+    """Derive a grouping policy by scanning the workspace directory structure.
+
+    This is a best-effort observation used on first ``--full`` refresh so that
+    the persisted policy exists for incremental reuse.  It does NOT invoke any
+    model — it only reads directory trees and file counts.
+    """
+    from repobrain_engine.hub.scanner import detect_modules, resolve_module_path
+    from repobrain_engine.hub.module_grouping import (
+        load_module_files, group_files, DEFAULT_TOKEN_BUDGET,
+        MAX_FILES_PER_GROUP,
+    )
+
+    low_priority_dirs = {"generated", "locales", "__mocks__", "stubs"}
+    domain_merges: dict[str, str] = {}
+    observed_paths: list[str] = []
+
+    for module in detect_modules(workspace):
+        mod_path = resolve_module_path(workspace, module)
+        files = load_module_files(mod_path, workspace)
+        if not files:
+            continue
+
+        # Observe low-priority directories
+        for f in files:
+            parent = Path(f.rel_path).parent.name
+            if parent in low_priority_dirs:
+                rel = f.rel_path
+                if rel not in observed_paths:
+                    observed_paths.append(rel)
+
+        # Observe token budget usage
+        groups = group_files(files, workspace, token_budget=DEFAULT_TOKEN_BUDGET)
+        total_non_test_eff = sum(
+            f.effective_tokens for f in groups[0].files
+        ) if groups else 0
+        observed_target = min(DEFAULT_TOKEN_BUDGET, max(total_non_test_eff, 1000))
+
+    return GroupingPolicy(
+        architecture_style="static-deterministic",
+        target_tokens_per_group=observed_target,
+        domain_merges=domain_merges,
+        low_priority_paths=observed_paths,
+        low_priority_weight=DEFAULT_LOW_PRIORITY_WEIGHT,
+    )
+
+
 def initialize_full_generation_metadata(
     workspace: Path,
     generation_root: Path,
@@ -725,6 +778,15 @@ def initialize_full_generation_metadata(
     snapshot = build_workspace_snapshot(workspace, head_sha)
     save_snapshot(generation_root, snapshot)
     render_incremental_map(generation_root, snapshot)
+    # Derive and persist a grouping policy from the just-completed full run.
+    # This policy will be loaded by subsequent incremental refreshes so that
+    # the static engine can use it to adjust token budgets and weight
+    # low-priority directories — no AI call required on a daily basis.
+    try:
+        policy = _derive_grouping_policy_from_workspace(workspace)
+        save_grouping_policy(workspace, policy)
+    except Exception:  # policy failure must not break the refresh
+        pass
     # Routing depends on the final documents and final module health. A full
     # recovery may have replaced fallback documents after the map stage had
     # finished, so finalize the derived registry without another model call.

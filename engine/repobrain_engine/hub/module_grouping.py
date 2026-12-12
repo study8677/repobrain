@@ -17,13 +17,90 @@ import json
 import os
 import re
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Sequence
 
 from repobrain_engine.hub._constants import SOURCE_CODE_EXTS
 from repobrain_engine.hub.language_adapters import FileSemantics
 from repobrain_engine.hub.semantic_index import analyze_source_file
+from repobrain_engine.hub.storage import atomic_write_json, control_root
+
+# ---------------------------------------------------------------------------
+# grouping_policy.json schema (persisted under .repobrain/)
+# ---------------------------------------------------------------------------
+
+#: Policy file name stored under .repobrain/ directory.
+GROUPING_POLICY_FILENAME = "grouping_policy.json"
+
+#: Default target tokens per group (used when policy absent or scan-only).
+DEFAULT_TARGET_TOKENS = 30_000
+
+#: Default low priority weight for deprioritized paths (e.g. generated/, locales/).
+DEFAULT_LOW_PRIORITY_WEIGHT = 0.3
+
+
+@dataclass
+class GroupingPolicy:
+    """Declares deterministic grouping policy persisted from a prior AI planning run."""
+    architecture_style: str              # e.g. "directory-prefix-mixed"
+    target_tokens_per_group: int         # token budget per group
+    domain_merges: dict[str, str]        # dir_prefix -> merged_domain
+    low_priority_paths: list[str]        # paths to compress/weight
+    low_priority_weight: float           # weight multiplier for low-priority paths
+
+
+def _policy_path(workspace: Path) -> Path:
+    """Return the path to the grouping_policy.json under .repobrain/."""
+    return control_root(workspace) / GROUPING_POLICY_FILENAME
+
+
+def load_grouping_policy(workspace: Path) -> GroupingPolicy | None:
+    """Load persisted grouping_policy.json if present and valid.
+
+    Returns None when the file is missing, unreadable, or schema-mismatched —
+    caller should fall back to pure-static grouping.
+    """
+    path = _policy_path(workspace)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    # Validate required keys
+    required = {"architecture_style", "target_tokens_per_group", "domain_merges",
+                "low_priority_paths", "low_priority_weight"}
+    if not required.issubset(set(data.keys())):
+        return None
+    # Type coercion / sanity
+    try:
+        architecture_style = str(data["architecture_style"])
+        target_tokens = int(data["target_tokens_per_group"])
+        low_weight = float(data["low_priority_weight"])
+        if target_tokens <= 0:
+            return None
+        if not isinstance(low_weight, (int, float)) or not (0 < low_weight <= 1.0):
+            return None
+    except (ValueError, TypeError):
+        return None
+    domain_merges = data["domain_merges"] if isinstance(data["domain_merges"], dict) else {}
+    low_priority_paths = data["low_priority_paths"] if isinstance(data["low_priority_paths"], list) else []
+    return GroupingPolicy(
+        architecture_style=architecture_style,
+        target_tokens_per_group=target_tokens,
+        domain_merges=domain_merges,
+        low_priority_paths=low_priority_paths,
+        low_priority_weight=low_weight,
+    )
+
+
+def save_grouping_policy(workspace: Path, policy: GroupingPolicy) -> None:
+    """Persist a GroupingPolicy to .repobrain/grouping_policy.json."""
+    path = _policy_path(workspace)
+    atomic_write_json(path, asdict(policy))
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -346,10 +423,23 @@ def build_file_dependency_graph(
 # Step 3: Multi-signal functional grouping
 # ---------------------------------------------------------------------------
 
+def _effective_tokens_with_policy(
+    f: SourceFile,
+    policy: GroupingPolicy | None,
+) -> int:
+    """Return effective_tokens possibly discounted by low-priority path weight."""
+    if policy is None:
+        return f.effective_tokens
+    if any(f.rel_path.startswith(low_path) for low_path in policy.low_priority_paths):
+        return int(f.effective_tokens * policy.low_priority_weight)
+    return f.effective_tokens
+
+
 def group_files(
     files: list[SourceFile],
     workspace: Path,
     token_budget: int = DEFAULT_TOKEN_BUDGET,
+    policy: GroupingPolicy | None = None,
 ) -> list[FileGroup]:
     """Group files into functional units using multiple signals.
 
@@ -359,10 +449,15 @@ def group_files(
     3. Filename prefix matching
     4. 30K token soft budget + 20 file limit
 
+    If *policy* is provided its ``target_tokens_per_group`` overrides the
+    *token_budget* argument and ``low_priority_paths``/``low_priority_weight``
+    discount the effective tokens of matching files.
+
     Args:
         files: All source files in the module.
         workspace: Project root.
-        token_budget: Soft token limit per group.
+        token_budget: Soft token limit per group (ignored when *policy* is set).
+        policy: Optional persisted grouping policy from a prior AI planning run.
 
     Returns:
         List of FileGroups ready for sub-agent assignment.
@@ -370,43 +465,84 @@ def group_files(
     if not files:
         return []
 
+    # Determine effective token budget from policy if available
+    effective_budget = (
+        policy.target_tokens_per_group if policy else token_budget
+    )
+
     # Separate test files — they always get their own group
     test_files = [f for f in files if f.category == "test"]
     non_test_files = [f for f in files if f.category != "test"]
 
+    # Apply low-priority weight discount to non-test files
+    discounted_files = [
+        SourceFile(
+            **{k: getattr(f, k) for k in (
+                "rel_path", "abs_path", "content", "language", "raw_tokens",
+                "category", "prefix", "package_identity", "imports_modules",
+                "signature_summary", "semantics"
+            )},
+            effective_tokens=_effective_tokens_with_policy(f, policy),
+        )
+        for f in non_test_files
+    ]
+
     # If non-test files fit in one group, keep them together, but still route
     # tests through chunking. Large all-test modules can otherwise produce a
     # single agent instruction string that exceeds provider limits.
-    total_eff = sum(f.effective_tokens for f in non_test_files)
-    if total_eff <= token_budget and len(non_test_files) <= MAX_FILES_PER_GROUP:
-        groups = [_make_group("main", non_test_files)] if non_test_files else []
+    total_eff = sum(f.effective_tokens for f in discounted_files)
+    if total_eff <= effective_budget and len(discounted_files) <= MAX_FILES_PER_GROUP:
+        groups = [_make_group("main", discounted_files)] if discounted_files else []
         if test_files:
-            groups.extend(_chunk_files("tests", test_files, token_budget))
+            test_discounted = [
+                SourceFile(
+                    **{k: getattr(f, k) for k in (
+                        "rel_path", "abs_path", "content", "language", "raw_tokens",
+                        "category", "prefix", "package_identity", "imports_modules",
+                        "signature_summary", "semantics"
+                    )},
+                    effective_tokens=_effective_tokens_with_policy(f, policy),
+                )
+                for f in test_files
+            ]
+            groups.extend(_chunk_files("tests", test_discounted, effective_budget))
         return groups
 
     # Signal 1: Import graph connected components
-    dep_graph = build_file_dependency_graph(non_test_files, workspace)
-    components = _find_connected_components(dep_graph, non_test_files)
+    dep_graph = build_file_dependency_graph(discounted_files, workspace)
+    components = _find_connected_components(dep_graph, discounted_files)
 
-    # Signal 2+3: Merge orphan files by directory + prefix
-    groups = _merge_by_directory_and_prefix(components, token_budget)
+    # Signal 2+3: Merge orphan files by directory + prefix, respecting domain_merges
+    groups = _merge_by_directory_and_prefix_with_policy(
+        components, effective_budget, policy, discounted_files
+    )
 
     # Signal 4: Split oversized groups via min-cut
     final_groups: list[FileGroup] = []
     for group in groups:
-        if group.total_effective_tokens > token_budget or len(group.files) > MAX_FILES_PER_GROUP:
-            splits = _split_large_group(group, dep_graph, token_budget)
+        if group.total_effective_tokens > effective_budget or len(group.files) > MAX_FILES_PER_GROUP:
+            splits = _split_large_group(group, dep_graph, effective_budget)
             final_groups.extend(splits)
         else:
             final_groups.append(group)
 
     # Merge tiny groups (< 3K effective tokens) with neighbors
-    final_groups = _merge_tiny_groups(final_groups, token_budget)
+    final_groups = _merge_tiny_groups(final_groups, effective_budget)
 
     # Add test group
     if test_files:
-        # Split tests into budget-sized chunks if needed
-        test_groups = _chunk_files("tests", test_files, token_budget)
+        test_discounted = [
+            SourceFile(
+                **{k: getattr(f, k) for k in (
+                    "rel_path", "abs_path", "content", "language", "raw_tokens",
+                    "category", "prefix", "package_identity", "imports_modules",
+                    "signature_summary", "semantics"
+                )},
+                effective_tokens=_effective_tokens_with_policy(f, policy),
+            )
+            for f in test_files
+        ]
+        test_groups = _chunk_files("tests", test_discounted, effective_budget)
         final_groups.extend(test_groups)
 
     return final_groups
@@ -451,15 +587,21 @@ def _find_connected_components(
     return components
 
 
-def _merge_by_directory_and_prefix(
+def _merge_by_directory_and_prefix_with_policy(
     components: list[list[SourceFile]],
     token_budget: int,
+    policy: GroupingPolicy | None,
+    all_files: list[SourceFile],
 ) -> list[FileGroup]:
     """Merge small connected components by directory and prefix signals.
 
     Small orphan files in the same directory with the same prefix
     get merged together. Remaining small files in the same directory
     get merged into a directory group up to the token budget.
+
+    When *policy* is present, ``domain_merges`` may cause files from
+    different directories to be grouped together, and
+    ``low_priority_paths``/``low_priority_weight`` affect token budgeting.
     """
     # First pass: create initial groups from components
     groups: list[FileGroup] = []
@@ -497,10 +639,53 @@ def _merge_by_directory_and_prefix(
             dir_buckets[dir_name].append(f)
 
         for dir_name, bucket in dir_buckets.items():
-            chunks = _chunk_files(Path(dir_name).name or "misc", bucket, token_budget)
+            # Apply domain_merges: if this directory has a merge target,
+            # merge with the target directory's files
+            merged_bucket = _apply_domain_merges(bucket, dir_name, policy, all_files)
+            chunks = _chunk_files(Path(dir_name).name or "misc", merged_bucket, token_budget)
             groups.extend(chunks)
 
     return groups
+
+
+def _apply_domain_merges(
+    files: list[SourceFile],
+    dir_name: str,
+    policy: GroupingPolicy | None,
+    all_files: list[SourceFile],
+) -> list[SourceFile]:
+    """Apply domain_merges to potentially merge files from other directories.
+
+    If *policy* has domain_merges, files whose parent directory maps to the
+    same merge target are included in the current bucket (if not low-priority).
+    """
+    if policy is None or not policy.domain_merges:
+        return files
+
+    merged = list(files)
+    # Build reverse map: domain -> list of directory names that merge into it
+    domain_to_dirs: dict[str, list[str]] = defaultdict(list)
+    for dir_prefix, domain in policy.domain_merges.items():
+        domain_to_dirs[domain].append(dir_prefix)
+
+    # For each file, check if its parent directory merges into a domain
+    # that also includes other directories we should pull from
+    for f in all_files:
+        if any(f.rel_path.startswith(low_path) for low_path in policy.low_priority_paths):
+            continue
+        file_dir = Path(f.rel_path).parent.name
+        for domain, dirs in domain_to_dirs.items():
+            if file_dir in dirs:
+                # There are other directories in the same domain;
+                # include files from those other directories if present
+                for other_dir in dirs:
+                    if other_dir == file_dir:
+                        continue
+                    for af in all_files:
+                        if af.rel_path.startswith(other_dir + "/") and af.rel_path not in {m.rel_path for m in merged}:
+                            merged.append(af)
+                break
+    return merged
 
 
 _MERGE_THRESHOLD = 3000  # Groups below this effective token count get merged

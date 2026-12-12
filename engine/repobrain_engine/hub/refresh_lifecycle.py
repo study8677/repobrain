@@ -4,8 +4,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from dataclasses import asdict
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
     from repobrain_engine.config import Settings
@@ -15,13 +16,24 @@ from repobrain_engine.hub.storage import (
     control_root,
     read_current_pointer,
 )
+from repobrain_engine.hub.module_grouping import (
+    GROUPING_POLICY_FILENAME,
+    load_grouping_policy,
+    save_grouping_policy,
+)
+from repobrain_engine.config import get_settings
 
 RECOVERY_SCHEMA_VERSION = 1
 
 
-def generation_config(settings: Settings | None = None) -> dict[str, object]:
-    """Fingerprint output-affecting settings without persisting credentials."""
-    from repobrain_engine.config import get_settings
+def generation_config(settings: Settings | None = None,
+                      workspace: Optional[Path] = None) -> dict[str, object]:
+    """Fingerprint output-affecting settings without persisting credentials.
+
+    If *workspace* is given the persisted ``grouping_policy.json`` is loaded
+    and its hash is included in the fingerprint so that a change in the
+    grouping policy invalidates the old baseline.
+    """
     from repobrain_engine.hub.incremental import GROUPING_VERSION
 
     settings = settings if settings is not None else get_settings()
@@ -46,6 +58,12 @@ def generation_config(settings: Settings | None = None) -> dict[str, object]:
             "RB_REASONING_EFFORT",
         )},
     }
+    # Include grouping policy fingerprint if workspace is available
+    if workspace is not None:
+        policy = load_grouping_policy(workspace)
+        if policy is not None:
+            values["grouping_policy_fingerprint"] = hashlib.sha256(
+                json.dumps(asdict(policy), sort_keys=True).encode()).hexdigest()
     fingerprint = hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
     # Only the fingerprint and generation kind are written: command templates
     # can themselves contain credentials, so do not persist the raw values.
