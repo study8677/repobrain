@@ -94,8 +94,38 @@ def get_head_sha(workspace: Path) -> str:
     return result.stdout.strip()
 
 
+def _get_git_exclude_file(workspace: Path) -> Path | None:
+    """Return the path to the repo's local .git/info/exclude file, or None."""
+    result = _run_git(workspace, ["rev-parse", "--git-path", "info/exclude"])
+    if result.returncode != 0:
+        return None
+    return Path(result.stdout.strip())
+
+
+def _ensure_git_local_excludes(workspace: Path) -> None:
+    """Ensure .git/info/exclude has .env and .repobrain/ exclusion patterns.
+
+    This mirrors the Bash from AI_INSTALL.md Step 3 so that git status
+    does not report .env or .repobrain/ as untracked, without touching
+    the version‑controlled .gitignore.
+    """
+    exclude_file = _get_git_exclude_file(workspace)
+    if exclude_file is None:
+        return
+    exclude_file.parent.mkdir(parents=True, exist_ok=True)
+    exclude_file.touch(exist_ok=True)
+    content = exclude_file.read_text(encoding="utf-8", errors="replace")
+    patterns = ["/.env", "/.repobrain/"]
+    for pattern in patterns:
+        if pattern not in content:
+            exclude_file.write_text(content + "\n" + pattern + "\n", encoding="utf-8")
+
+
 def ensure_clean_worktree(workspace: Path) -> None:
     """Require a clean committed source tree, excluding RepoBrain outputs."""
+
+    _ensure_git_local_excludes(workspace)
+
     result = _run_git(
         workspace,
         [
@@ -113,6 +143,17 @@ def ensure_clean_worktree(workspace: Path) -> None:
     dirty = [line for line in result.stdout.splitlines() if line.strip()]
     if dirty:
         sample = "; ".join(dirty[:8])
+        # If the only dirty files are .env (and .env is local‑excluded),
+        # give a friendly hint instead of a generic error.
+        env_dirty = any(line.startswith("?? .env") or line.startswith(" M .env") or line.startswith("A .env") or line.startswith(".env") for line in dirty)
+        if env_dirty:
+            raise DirtyWorktreeError(
+                "RepoBrain committed-only refresh requires a clean worktree. "
+                f"Commit, stash, or remove these changes first: {sample}. "
+                "If .env is the only modified file, add / .env to your local "
+                "Git exclude (`.git/info/exclude`) or use a user‑level "
+                "configuration file (e.g. ~/.config/repobrain/.env)."
+            )
         raise DirtyWorktreeError(
             "RepoBrain committed-only refresh requires a clean worktree. "
             f"Commit, stash, or remove these changes first: {sample}"

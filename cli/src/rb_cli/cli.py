@@ -138,10 +138,35 @@ def _run_hub(workspace: Path, *args: str) -> int:
     return 1
 
 
+def _user_global_env_path() -> Path:
+    """Return the user‑level global RepoBrain env path (checked in preference order)."""
+    for base in (Path.home() / ".config" / "repobrain", Path.home()):
+        p = base / ".env"
+        if p.is_file():
+            return p
+    return Path()
+
+
 def _load_workspace_env(workspace: Path) -> tuple[bool, dict[str, str]]:
-    """Load simple KEY=VALUE entries from the workspace .env plus process env."""
+    """Load simple KEY=VALUE entries from the workspace .env plus process env.
+
+    Priority: process env vars > project .env > user‑level global .env.
+    """
     env_path = workspace / ".env"
     values: dict[str, str] = {}
+    # 1. User‑level global .env (lowest priority)
+    global_path = _user_global_env_path()
+    if global_path is not None and global_path.is_file():
+        for raw_line in global_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip("\"'")
+            if key:
+                values[key] = value
+    # 2. Project‑level .env (overrides user global)
     if env_path.is_file():
         for raw_line in env_path.read_text(encoding="utf-8").splitlines():
             line = raw_line.strip()
@@ -152,6 +177,7 @@ def _load_workspace_env(workspace: Path) -> tuple[bool, dict[str, str]]:
             value = value.strip().strip("\"'")
             if key:
                 values[key] = value
+    # 3. Process environment variables (highest priority)
     for key in (
         "OPENAI_BASE_URL",
         "OPENAI_API_KEY",
@@ -161,7 +187,7 @@ def _load_workspace_env(workspace: Path) -> tuple[bool, dict[str, str]]:
     ):
         if os.environ.get(key):
             values[key] = os.environ[key]
-    return env_path.is_file(), values
+    return env_path.is_file() or global_path is not None, values
 
 
 def _mask_secret(value: str) -> str:
@@ -402,6 +428,11 @@ def init_cmd(
         "-f",
         help="Overwrite existing files instead of skipping them.",
     ),
+    local_only: bool = typer.Option(
+        False,
+        "--local-only",
+        help="Skip writing template files (AGENTS.md, CLAUDE.md, .cursorrules).",
+    ),
 ) -> None:
     """Inject RepoBrain context files into TARGET_DIR."""
 
@@ -421,13 +452,19 @@ def init_cmd(
         raise typer.Exit(code=1)
 
     # ── Copy templates with spinner ─────────────────────────────────
-    with console.status(
-        "[cyan]⚛  Injecting RepoBrain context files…[/cyan]",
-        spinner="dots",
-    ):
-        created = _copy_tree(templates, target, force=force)
-        # let the user enjoy the spinner for a beat
-        time.sleep(0.6)
+    if not local_only:
+        with console.status(
+            "[cyan]⚛  Injecting RepoBrain context files…[/cyan]",
+            spinner="dots",
+        ):
+            created = _copy_tree(templates, target, force=force)
+            # let the user enjoy the spinner for a beat
+            time.sleep(0.6)
+    else:
+        console.print(
+            "[dim]Skipping template file injection (--local-only mode).[/dim]"
+        )
+        created: list[str] = []
 
     # ── Create artifacts scaffold ───────────────────────────────────
     with console.status(

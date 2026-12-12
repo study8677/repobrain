@@ -117,6 +117,57 @@ them. For a local-only setup, skip the optional `rb init .` in Step 4.
 确认 Git 输出两个路径后再继续。Git 已跟踪的文件不受本地排除规则影响，且项目的
 `.gitignore` 规则优先。仅在本地使用时，跳过步骤 4 的 `rb init .`。
 
+### Pure local / no-pollution Git mode / 纯本地\/不污染 Git 模式
+
+When using RepoBrain for personal local development without modifying any files
+in a team Git repository, use the following pattern. This avoids adding entries
+to the shared `.gitignore` and prevents `rb init .` from writing template files
+that would show as untracked changes.
+
+**Workflow:**
+
+1. During initial setup, the local Git exclude file is populated so that `.env`
+   and `.repobrain/` are ignored by `git status` without touching `.gitignore`:
+   ```bash
+   (
+     set -e
+     exclude_file="$(git rev-parse --git-path info/exclude)"
+     mkdir -p "$(dirname "$exclude_file")"
+     : >> "$exclude_file"
+     for pattern in '/.env' '/.repobrain/'; do
+       grep -Fxq "$pattern" "$exclude_file" || printf '\n%s\n' "$pattern" >> "$exclude_file"
+     done
+   )
+   ```
+
+2. If only `.env` appears as a dirty file during `rb-refresh`, the error message
+   will suggest adding `/ .env` to `.git/info/exclude` or using a user-level
+   configuration file (see below).
+
+3. The `rb init .` command accepts a `--local-only` flag that skips writing
+   `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, and other template files into the
+   project root. Use this when you only need `rb-refresh` + `rb-ask` without
+   IDE rule injection.
+
+4. **User-level global configuration** (recommended for multi-repo users):
+   Instead of placing `.env` in every project, configure it once at the user
+   level. RepoBrain checks the following locations in preference order (lowest
+   to highest priority):
+
+   1. `~/.config/repobrain/.env`
+   2. `~/.repobrain/.env`
+   3. Project-level `.env` (in the repository root)
+   4. Environment variables (e.g. `RB_HOST_RUNNER=codex`, `RB_HOST_COMMAND=...`)
+
+   A user-level `.env` file uses the same `KEY=VALUE` format as a project `.env`
+   and allows `RB_HOST_RUNNER=codex` to take effect across all local repositories
+   without any per-repository file changes.
+
+5. When `ensure_clean_worktree()` detects that the only dirty files are `.env`
+   (or `.gitignore`-related), it provides a friendly hint suggesting the use of
+   `.git/info/exclude` or a user-level config file rather than a generic “commit
+   or stash” error.
+
 #### Choose a backend / 选择后端
 
 **Prefer no API key.** Detect a logged-in local headless CLI and write a host-runner `.env`.
