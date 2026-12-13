@@ -584,7 +584,10 @@ async def _refresh_pipeline_into_generation(
         f", tokens={status.token_usage.total_tokens:,}"
         if status.token_usage.total_tokens > 0 else ""
     )
-    print(f"Refresh status: {status.overall_status} (exit code {status.exit_code}, {status.duration_seconds:.1f}s{usage_note})")
+    print(
+        f"Refresh status: {status.overall_status} (exit code {status.exit_code}, {status.duration_seconds:.1f}s{usage_note})",
+        file=sys.stderr,
+    )
     return status
 
 

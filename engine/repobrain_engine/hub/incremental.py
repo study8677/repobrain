@@ -77,13 +77,17 @@ class MissingBaselineError(IncrementalRefreshError):
 
 
 def _run_git(workspace: Path, args: list[str], *, text: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(workspace),
-        capture_output=True,
-        text=text,
-        check=False,
-    )
+    kwargs: dict[str, object] = {
+        "cwd": str(workspace),
+        "stdin": subprocess.DEVNULL,
+        "capture_output": True,
+        "text": text,
+        "check": False,
+    }
+    if text:
+        kwargs["encoding"] = "utf-8"
+        kwargs["errors"] = "replace"
+    return subprocess.run(["git", *args], **kwargs)
 
 
 def get_head_sha(workspace: Path) -> str:

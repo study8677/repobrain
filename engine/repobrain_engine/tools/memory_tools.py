@@ -84,6 +84,7 @@ def search_memory_md(
     try:
         completed = subprocess.run(
             rg_cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
