@@ -6,6 +6,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 from mcp import ClientSession, StdioServerParameters, types
@@ -178,3 +179,34 @@ async def test_get_context_does_not_discover_manifests_or_widen_pinned_subdirect
         result = await client.call_tool("get_context", {"anchors": ["get_origin"]})
         assert result.isError
         assert "checkout root" in result.content[0].text
+
+
+def test_git_helpers_detach_stdin_from_mcp_stdio(tmp_path, monkeypatch):
+    """Git subprocesses spawned under rb-mcp must never inherit stdin."""
+    from repobrain_engine.hub import _utils, incremental
+
+    recorded_stdin: list[object] = []
+
+    def fake_run(cmd, **kwargs):
+        recorded_stdin.append(kwargs.get("stdin"))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    _utils.run_git(["status"], cwd=tmp_path)
+    incremental._run_git(tmp_path, ["status"])
+    assert recorded_stdin == [subprocess.DEVNULL, subprocess.DEVNULL]
+
+
+@pytest.mark.asyncio
+async def test_scan_only_refresh_does_not_write_to_stdout(tmp_path, monkeypatch, capsys):
+    """refresh_pipeline must keep stdout clean for MCP JSON-RPC framing."""
+    api = _project(tmp_path, "api")
+    monkeypatch.setenv("RB_REFRESH_SCAN_ONLY", "1")
+    monkeypatch.setenv("RB_HOST_RUNNER", "generic")
+    monkeypatch.setenv("RB_HOST_COMMAND", "")
+
+    status = await pipeline.refresh_pipeline(api, full=True)
+    captured = capsys.readouterr()
+    assert status.overall_status == "success"
+    assert captured.out == ""
+    assert "Refresh status: success" in captured.err
