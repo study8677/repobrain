@@ -14,7 +14,7 @@ from .context_relations import extract_relations
 from .storage import control_root, use_knowledge_root
 from .versions import workspace_head
 
-_INDEX_VERSION = 1
+_INDEX_VERSION = 2
 _MAX_BYTES = 2 * 1024 * 1024
 _EXTENSIONS = SOURCE_CODE_EXTS | {
     ".proto",
