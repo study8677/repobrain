@@ -61,28 +61,30 @@ def _members(manifest: Path, *, boundary: Path | None) -> dict[str, Path]:
         base = base.parent
     members: dict[str, Path] = {}
     roots: set[Path] = set()
-    for entry in entries:
+    for index, entry in enumerate(entries):
+        member = f"members[{index}]"
         if not isinstance(entry, dict):
             raise ValueError(
-                "Each project member must be an object with 'id' and 'root'."
+                f"{member}: Each project member must be an object with 'id' and 'root'."
             )
         key, location = entry.get("id"), entry.get("root")
         if not isinstance(key, str) or not _ID.fullmatch(key):
             raise ValueError(
-                "Invalid repository id. Use letters, digits, dots, dashes and underscores."
+                f"{member}.id: Invalid repository id. "
+                "Use letters, digits, dots, dashes and underscores."
             )
         if key in members:
-            raise ValueError(f"Duplicate repository id: {key}")
+            raise ValueError(f"{member}.id: Duplicate repository id: {key}")
         if not isinstance(location, str) or not location.strip():
-            raise ValueError(f"Repository {key} requires a non-empty 'root'.")
+            raise ValueError(f"{member}.root: Repository {key} requires a non-empty 'root'.")
         path = (base / Path(location).expanduser()).resolve()
         if boundary is not None and not path.is_relative_to(boundary):
             raise ValueError(
-                f"Repository {key} is outside the workspace. "
+                f"{member}.root: Repository {key} is outside the workspace. "
                 "Pass --project with a trusted manifest to include external checkouts."
             )
         if path in roots:
-            raise ValueError(f"Duplicate Git checkout for repository {key}: {path}")
+            raise ValueError(f"{member}.root: Duplicate Git checkout for repository {key}.")
         members[key] = path
         roots.add(path)
     return members
