@@ -143,6 +143,13 @@ async def test_manifest_mode_binds_get_context_to_server_manifest(tmp_path):
     async with _session(tmp_path, "--project", str(manifest), roots=None) as client:
         tools = (await client.list_tools()).tools
         assert [t.name for t in tools] == ["get_context"]
+        description = tools[0].description or ""
+        assert "instead of task keywords" in description
+        assert "repo:path" in description
+        assert "512 to 100000 JSON characters" in description
+        assert 'Search: {"anchors": ["get_origin"], "files": ["api:app.py"]}' in description
+        assert 'Expand: {"expand": ["<returned ref>"], "repos": ["api"]}' in description
+        assert "Do not include task, anchors, files or impact" in description
         schema = tools[0].inputSchema
         assert not {"project", "workspace"} & schema["properties"].keys()
         assert schema["additionalProperties"] is False
