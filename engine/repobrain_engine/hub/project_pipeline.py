@@ -36,7 +36,7 @@ def _current_config(path: Path, pointer: dict) -> dict:
     return config
 
 
-def _describe(path: Path) -> dict:
+def describe_checkout(path: Path) -> dict:
     """Report the published pointer independently of model settings and pending runs."""
     validate_checkout(path)
     head = workspace_head(path)
@@ -94,7 +94,7 @@ def _describe(path: Path) -> dict:
 
 def _status(key: str, path: Path) -> dict:
     try:
-        return {"id": key, **_describe(path)}
+        return {"id": key, **describe_checkout(path)}
     except _MEMBER_ERRORS as exc:
         return {
             "id": key,

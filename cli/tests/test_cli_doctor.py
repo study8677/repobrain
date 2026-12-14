@@ -278,3 +278,75 @@ def test_versioned_doctor_follows_checked_out_commit(tmp_path: Path, monkeypatch
         assert "knowledge from ancestor commit" in _git_commit_lag(tmp_path)
     finally:
         reset_settings()
+
+
+@pytest.mark.parametrize("condition", ["current", "damaged", "stale", "dirty"])
+def test_doctor_scan_only_generation(tmp_path: Path, monkeypatch, condition: str) -> None:
+    pytest.importorskip("repobrain_engine")
+    from repobrain_engine.hub.project_pipeline import refresh_project
+    from repobrain_engine.hub.storage import active_generation_root
+
+    def git(*args: str) -> None:
+        subprocess.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True,
+        )
+
+    git("init", "-q")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test")
+    git("config", "commit.gpgsign", "false")
+    git("config", "core.hooksPath", str(tmp_path / ".git" / "no-hooks"))
+    (tmp_path / "app.py").write_text("def value(): return 7\n", encoding="utf-8")
+    git("add", "app.py")
+    git("commit", "-qm", "Add example")
+    monkeypatch.delenv("RB_REFRESH_SCAN_ONLY", raising=False)
+
+    refreshed = refresh_project(tmp_path, scan_only=True)
+    assert not refreshed["partial"], refreshed
+    assert refreshed["repos"][0]["scan_only"] is True
+
+    if condition == "damaged":
+        root = active_generation_root(tmp_path)
+        assert root is not None
+        (root / "snapshot.json").write_text("{}", encoding="utf-8")
+    elif condition == "stale":
+        git("commit", "--allow-empty", "-qm", "Advance HEAD")
+    elif condition == "dirty":
+        (tmp_path / "app.py").write_text("def value(): return 8\n", encoding="utf-8")
+
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.example.test/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "unit-test-placeholder")
+    monkeypatch.setenv("OPENAI_MODEL", "test")
+    with _mock_provider_ok():
+        result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0, result.exception
+    if condition == "current":
+        assert "✓ Knowledge base health: scan-only index matches current commit" in result.output
+        assert "rb-context" in result.output
+        assert "no model-generated documents" in result.output
+    elif condition == "dirty":
+        assert "⚠ Knowledge base health: scan-only index matches current commit" in result.output
+        assert "working tree has uncommitted changes" in result.output
+    else:
+        assert "⚠ Knowledge base health:" in result.output
+        assert "scan-only index matches current commit" not in result.output
+
+
+def test_knowledge_health_without_installed_engine(tmp_path: Path) -> None:
+    from rb_cli.cli import _knowledge_health
+
+    control = tmp_path / ".repobrain"
+    control.mkdir()
+    (control / "current.json").write_text("{}", encoding="utf-8")
+
+    def import_without_engine(name, *args, **kwargs):
+        if name.startswith("repobrain_engine"):
+            raise ImportError("No module named repobrain_engine")
+        return _ORIGINAL_IMPORT(name, *args, **kwargs)
+
+    with patch("builtins.__import__", side_effect=import_without_engine):
+        prefix, message = _knowledge_health(tmp_path)
+
+    assert prefix == "⚠"
+    assert "scan-only index matches current commit" not in message

@@ -355,9 +355,34 @@ def _status_health(workspace: Path) -> str:
     )
 
 
+def _current_scan_only_health(workspace: Path) -> tuple[str, str] | None:
+    """Use the engine's read-only validation for a published scan-only index."""
+    if not (workspace / ".repobrain" / "current.json").is_file():
+        return None
+    try:
+        from repobrain_engine.hub.project_pipeline import describe_checkout
+
+        status = describe_checkout(workspace)
+    except (ImportError, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        # Keep normal knowledge warnings for unavailable engines and invalid indexes.
+        return None
+    if status["state"] != "indexed" or status["scan_only"] is not True:
+        return None
+    detail = (
+        "scan-only index matches current commit; rb-context can use it; "
+        "no model-generated documents"
+    )
+    if status["dirty"]:
+        return "⚠", f"{detail}; working tree has uncommitted changes"
+    return "✓", detail
+
+
 def _knowledge_health(workspace: Path) -> tuple[str, str]:
     """Check .repobrain artifact existence and health summaries."""
     control_dir = workspace / ".repobrain"
+    scan_only_health = _current_scan_only_health(workspace)
+    if scan_only_health is not None:
+        return scan_only_health
     rb_dir = _active_knowledge_root(workspace)
     map_path = rb_dir / "map.md"
     agents_dir = rb_dir / "agents"
