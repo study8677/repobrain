@@ -57,6 +57,8 @@ def _file_keys(files: list[str], scope: dict[str, Path]) -> set[tuple[str, str]]
             raise ValueError("Qualify --file with repo:path for a project.")
         if repo not in scope:
             raise ValueError(f"Unknown repository for --file: {repo}")
+        while path.startswith("./"):
+            path = path[2:]
         selected.add((repo, path))
     return selected
 

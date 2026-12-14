@@ -298,3 +298,36 @@ def test_one_call_with_three_git_paths_without_manifest(shop, capsys):
         )
     assert e.value.code == 1
     assert "distinct" in capsys.readouterr().err
+
+
+def test_file_hint_accepts_leading_dot_slash_and_deduplicates(shop):
+    api = shop / "api"
+    plain = query_context(api, files=["main.py"])
+    prefixed = query_context(api, files=["./main.py"])
+    assert prefixed == plain
+    assert prefixed["evidence"] and {row["path"] for row in prefixed["evidence"]} == {
+        "main.py"
+    }
+    expanded = query_context(api, expand=[prefixed["evidence"][0]["ref"]])
+    assert expanded["evidence"][0]["path"] == "main.py"
+
+    web_plain = query_context(shop, files=["web:entry.ts"])
+    web_prefixed = query_context(shop, files=["web:./entry.ts"])
+    web_dedup = query_context(
+        shop, files=["web:./entry.ts", "web:entry.ts", "web:././entry.ts"]
+    )
+    assert web_prefixed == web_plain
+    assert web_dedup == web_plain
+    web_rows = [row for row in web_prefixed["evidence"] if row["repo"] == "web"]
+    assert web_rows and {row["path"] for row in web_rows} == {"entry.ts"}
+    assert query_context(shop, expand=[web_rows[0]["ref"]])["evidence"]
+
+    atomic_write_text(api / ".env", "SECRET=1\n")
+    for bad in ("/etc/passwd", ".//main.py", "../outside.py", "./../outside.py", "./.env"):
+        with pytest.raises(ValueError, match="outside"):
+            query_context(api, files=[bad])
+    for bad in ("web:/entry.ts", "web:./../outside.py"):
+        with pytest.raises(ValueError, match="outside"):
+            query_context(shop, files=[bad])
+    with pytest.raises(ValueError, match="Unknown repository"):
+        query_context(shop, files=["unknown:./entry.ts"])
