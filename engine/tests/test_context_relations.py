@@ -90,6 +90,49 @@ async def credit(order):
     assert json.loads(json.dumps(records)) == records
 
 
+def test_js_named_route_uses_final_handler_for_impact():
+    records = [
+        *_rows("web", "orders.ts", "fetch('/orders', {method: 'POST'});"),
+        *_rows(
+            "api",
+            "routes.ts",
+            """
+app.post('/orders', auth, handle);
+function auth() { bus.publish('auth.check', req); }
+function handle() { bus.publish('order.new', item); }
+app.get('/single', handle);
+""",
+        ),
+        *_rows(
+            "jobs",
+            "worker.ts",
+            "queue.subscribe('auth.check', check); queue.subscribe('order.new', save);",
+        ),
+    ]
+    route = next(
+        i for i, r in enumerate(records)
+        if r["key"] == "POST /orders" and r["role"] == "server"
+    )
+    assert records[route]["symbol"] == "handle"
+    assert next(r for r in records if r["key"] == "GET /single")["symbol"] == "handle"
+    impacted = impact_relations(records, link_relations(records), [route])
+    assert {
+        records[row["index"]]["key"]
+        for row in impacted
+        if records[row["index"]]["role"] == "subscriber"
+    } == {"order.new"}
+
+
+def test_js_route_does_not_guess_handler_from_dynamic_registration():
+    records = _rows(
+        "api",
+        "routes.ts",
+        "app.post('/orders', auth, wrap(handle));\nfunction auth() {}",
+    )
+    route = next(row for row in records if row["key"] == "POST /orders")
+    assert "symbol" not in route
+
+
 @pytest.mark.parametrize(
     ("path", "text", "role", "key"),
     [
