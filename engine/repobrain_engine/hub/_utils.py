@@ -84,6 +84,28 @@ def run_git(
     )
 
 
+def worktree_is_dirty(root: Path) -> bool:
+    """Report staged, unstaged, and untracked changes outside tool metadata."""
+    status = run_git(
+        [
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--",
+            ".",
+            ":(exclude).repobrain",
+            ":(exclude).repobrain/**",
+        ],
+        cwd=root,
+    )
+    if status.returncode:
+        raise RuntimeError(
+            redact_secrets(status.stderr.strip() or "Could not inspect worktree.")
+        )
+    return bool(status.stdout.strip())
+
+
 # ---------------------------------------------------------------------------
 # Secret redaction (single source of truth)
 # ---------------------------------------------------------------------------
