@@ -70,8 +70,11 @@ def _literal_hits(
     for name, repo in checkouts.items():
         for alias, path in files:
             if alias == name:
-                repo.lines(path)
-                if not terms:
+                # Seed files need a real line to point at; an eligible empty
+                # file has none, so it contributes no hit (issue #147). The
+                # lines() call still runs so missing paths keep their error.
+                file_lines = repo.lines(path)
+                if not terms and file_lines:
                     hits.append((100, (name, path, 1)))
         if needle is None:
             continue

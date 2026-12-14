@@ -279,3 +279,40 @@ def test_one_call_with_three_git_paths_without_manifest(shop, capsys):
         )
     assert e.value.code == 1
     assert "distinct" in capsys.readouterr().err
+
+
+def test_empty_seed_file_contributes_no_hit_and_keeps_valid_evidence(shop):
+    """An eligible empty seed file is skipped, while a sibling seed keeps its
+    evidence (issue #147). Previously the empty file forced the whole batch to
+    fail with "Invalid evidence line range".
+    """
+    api = shop / "api"
+    atomic_write_text(api / "empty.py", "")
+    run_git(["add", "-f", "empty.py"], cwd=api).check_returncode()
+    run_git(["commit", "-qm", "add empty seed"], cwd=api).check_returncode()
+
+    # An eligible empty file alone yields no matches and no invented reference.
+    doc = query_context(api, files=["empty.py"])
+    assert doc["matches"] == 0
+    assert doc["evidence"] == []
+    assert not doc["links"]
+
+    # A batch with an empty and a nonempty seed keeps the valid evidence.
+    doc = query_context(api, files=["empty.py", "main.py"])
+    assert doc["matches"] >= 1
+    paths = {row["path"] for row in doc["evidence"]}
+    assert "main.py" in paths
+    assert "empty.py" not in paths
+
+
+def test_empty_seed_file_does_not_change_path_errors(shop):
+    """Missing and excluded seed paths still raise their existing errors (issue #147)."""
+    api = shop / "api"
+    atomic_write_text(api / "empty.py", "")
+    run_git(["add", "-f", "empty.py"], cwd=api).check_returncode()
+    run_git(["commit", "-qm", "add empty seed"], cwd=api).check_returncode()
+
+    with pytest.raises(ValueError, match="outside"):
+        query_context(api, files=["nonexistent.py"])
+    with pytest.raises(ValueError, match="outside"):
+        query_context(api, files=[".env"])
