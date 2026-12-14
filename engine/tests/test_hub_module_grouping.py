@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from repobrain_engine.hub import module_grouping
 from repobrain_engine.hub._constants import WORKSPACE_ROOT_MODULE_ID
 from repobrain_engine.hub.module_grouping import (
     MAX_FILES_PER_GROUP,
@@ -127,6 +128,27 @@ def _write_text(path: Path, content: str) -> None:
     """Write a text fixture file, creating parent directories as needed."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("file_limit", "token_slots", "sizes"),
+    [(4, 5, [4, 1]), (2, 5, [2, 2, 1]), (5, 2, [2, 2, 1])],
+)
+def test_tiny_group_merges_respect_limits(
+    tmp_path: Path, monkeypatch, file_limit, token_slots, sizes
+) -> None:
+    monkeypatch.setattr(module_grouping, "MAX_FILES_PER_GROUP", file_limit)
+    for idx in range(5):
+        _write_text(tmp_path / f"part{idx}.py", "value = 1\n")
+    files = load_module_files(tmp_path, tmp_path)
+    budget = files[0].effective_tokens * token_slots
+
+    groups = group_files(files, tmp_path, token_budget=budget)
+
+    assert [len(group.files) for group in groups] == sizes
+    assert [file for group in groups for file in group.files] == files
+    assert all(group.total_effective_tokens <= budget for group in groups)
+    assert len({group.name for group in groups}) == len(groups)
 
 
 def test_group_files_chunks_all_test_modules(tmp_path: Path) -> None:
