@@ -13,6 +13,24 @@ from repobrain_engine.hub.module_grouping import (
 from repobrain_engine.hub.scanner import detect_modules, resolve_module_path
 
 
+def test_module_doc_path_check_reports_colliding_groups(tmp_path: Path) -> None:
+    from repobrain_engine.hub.refresh_pipeline import _check_module_doc_paths
+
+    with pytest.raises(ValueError) as error:
+        _check_module_doc_paths(tmp_path / "agents", {"用户": ["users"], "订单": ["orders"]})
+
+    message = str(error.value)
+    assert "用户" in message and "users" in message
+    assert "订单" in message and "orders" in message
+    assert "agents/group.md" in message
+
+
+def test_module_doc_path_check_accepts_distinct_paths(tmp_path: Path) -> None:
+    from repobrain_engine.hub.refresh_pipeline import _check_module_doc_paths
+
+    _check_module_doc_paths(tmp_path / "agents", {"users": ["api"], "orders": ["api", "models"]})
+
+
 @pytest.mark.parametrize(
     ("rel_path", "source"),
     [

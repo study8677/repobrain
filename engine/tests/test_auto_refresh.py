@@ -262,3 +262,44 @@ async def test_root_level_code_full_build_has_valid_incremental_baseline(project
     call_count = len(calls)
     assert (await refresh_pipeline(project)).mode == "noop"
     assert len(calls) == call_count
+
+
+@pytest.mark.asyncio
+async def test_full_refresh_rejects_colliding_module_docs_before_writing(project, monkeypatch):
+    from types import SimpleNamespace
+
+    from agents import Runner
+
+    from repobrain_engine.hub import agents, refresh_pipeline as pipeline
+    from repobrain_engine.hub._utils import run_git
+    from repobrain_engine.hub.refresh_result import format_refresh_result
+
+    for module in ("用户", "订单"):
+        (project / module).mkdir()
+        (project / module / "service.py").write_text("def service():\n    return 1\n", encoding="utf-8")
+    run_git(["add", "."], cwd=project).check_returncode()
+    run_git(["commit", "-qm", "Add modules with colliding document paths"], cwd=project).check_returncode()
+    monkeypatch.setattr(agents, "create_model", lambda _: "test-model")
+    called_agents = []
+
+    async def analyze(agent, *args, **kwargs):
+        called_agents.append(agent.name)
+        if agent.name == "RefreshGitAgent":
+            atomic_write_text(knowledge_root(project) / "modules/_git_insights.md", "# Git history\n")
+        return SimpleNamespace(final_output="# Source knowledge\n")
+
+    async def generate_map(*args):
+        return "# Module map\n"
+
+    monkeypatch.setattr(Runner, "run", analyze)
+    monkeypatch.setattr(pipeline, "_generate_map_md", generate_map)
+
+    status = await refresh_pipeline(project, full=True)
+
+    assert status.overall_status == status.stages["module_docs"] == "failed"
+    assert status.exit_code != 0
+    message = format_refresh_result(status)
+    assert all(value in message for value in ("用户", "订单", "agents/group.md"))
+    assert not any(name.startswith("RefreshModule_") for name in called_agents)
+    assert not list((project / ".repobrain" / "generations").glob("*/agents/**/*.md"))
+    assert read_current_pointer(project) is None
