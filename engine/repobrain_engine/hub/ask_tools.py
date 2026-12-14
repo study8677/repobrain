@@ -317,6 +317,11 @@ def create_ask_tools(workspace: Path) -> dict[str, Callable]:
             return f"Error: '{file_path}' does not exist or is not a file."
 
         start_line = max(1, start_line)
+        if end_line < start_line:
+            return (
+                f"Error: invalid line range for '{file_path}': end_line "
+                f"({end_line}) is before start_line ({start_line})."
+            )
         end_line = min(end_line, start_line + _MAX_READ_LINES - 1)
 
         selected: list[str] = []
@@ -329,6 +334,14 @@ def create_ask_tools(workspace: Path) -> dict[str, Callable]:
                         selected.append(raw_line.rstrip("\r\n"))
         except OSError as exc:
             return f"Error reading '{file_path}': {exc}"
+
+        if total_lines == 0:
+            return f"File '{file_path}' is empty (0 lines)."
+        if start_line > total_lines:
+            return (
+                f"Error: start_line {start_line} is past the end of "
+                f"'{file_path}', which has {total_lines} line(s)."
+            )
 
         numbered = [
             f"{start_line + i:>5}  {line}"
