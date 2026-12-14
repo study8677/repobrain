@@ -160,6 +160,30 @@ def test_working_context_excludes_lockfiles_from_diff(tmp_path) -> None:
     assert ctx2.fingerprint != ctx1.fingerprint
 
 
+def test_working_context_fingerprint_sees_edits_beyond_the_prompt_window(tmp_path) -> None:
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.email", "test@example.com")
+    _git(tmp_path, "config", "user.name", "Test")
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "z.py").write_text("z = 1\n", encoding="utf-8")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-qm", "init")
+    head = _git(tmp_path, "rev-parse", "HEAD")
+
+    # a.py's diff alone overflows the 9,000-char prompt window, so z.py's
+    # diff never reaches the prompt.
+    (tmp_path / "a.py").write_text("# filler line\n" * 2000, encoding="utf-8")
+    (tmp_path / "z.py").write_text("z = 2\n", encoding="utf-8")
+    ctx1 = collect_working_context(tmp_path, head, head)
+    assert "z = 2" not in ctx1.prompt
+    assert len(ctx1.prompt) < 14000
+
+    (tmp_path / "z.py").write_text("z = 3\n", encoding="utf-8")
+    ctx2 = collect_working_context(tmp_path, head, head)
+    assert ctx2.prompt == ctx1.prompt
+    assert ctx2.fingerprint != ctx1.fingerprint
+
+
 def test_valid_artifact_checks_non_empty_and_full_utf8(tmp_path) -> None:
     empty = tmp_path / "empty.md"
     empty.write_text("", encoding="utf-8")
