@@ -60,6 +60,21 @@ def test_load_module_files_supports_detected_non_python_modules(
     assert loaded[0].rel_path == rel_path
 
 
+@pytest.mark.parametrize("parent", ["projects", "build", "sandbox.egg-info"])
+def test_load_module_files_ignores_artifact_names_above_checkout(tmp_path, parent):
+    workspace = tmp_path / parent / "checkout"
+    _write_text(workspace / "src/main.py", "def main(): return 1\n")
+    _write_text(workspace / "src/build/output.py", "def generated(): return 2\n")
+    _write_text(workspace / "entry.py", "def entry(): return 3\n")
+
+    assert [f.rel_path for f in load_module_files(workspace / "src", workspace)] == [
+        "src/main.py",
+    ]
+    assert [f.rel_path for f in load_module_files(workspace, workspace)] == [
+        "entry.py",
+    ]
+
+
 def test_load_module_files_limits_workspace_root_to_direct_files(tmp_path: Path) -> None:
     """Workspace-root module loading should not recurse into child directories."""
     (tmp_path / "main.go").write_text("package main\nfunc main() {}\n", encoding="utf-8")
