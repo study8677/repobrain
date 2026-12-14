@@ -165,6 +165,24 @@ def test_budget_counts_whole_rows_and_preserves_endpoint_indices(shop):
         assert row["text"] == "\n".join(src[start - 1 : end])
 
 
+def test_empty_file_seeds_do_not_create_evidence(tmp_path, commit_workspace):
+    atomic_write_text(tmp_path / "empty.py", "")
+    atomic_write_text(tmp_path / "main.py", "def run(): return 1")
+    commit_workspace(tmp_path)
+
+    empty = query_context(tmp_path, files=["empty.py"])
+    assert empty["matches"] == empty["omitted"] == 0
+    assert empty["evidence"] == []
+
+    mixed = query_context(tmp_path, files=["empty.py", "main.py"])
+    assert mixed["matches"] == 1
+    assert mixed["omitted"] == 0
+    (row,) = mixed["evidence"]
+    assert row["path"] == "main.py"
+    expanded = query_context(tmp_path, expand=[row["ref"]])
+    assert expanded["evidence"][0]["text"] == "def run(): return 1"
+
+
 def test_single_checkout_redaction_missing_terms_and_ignored_files(shop, monkeypatch):
     api = shop / "api"
     monkeypatch.setenv("RB_HOST_RUNNER", "invalid")
@@ -179,8 +197,9 @@ def test_single_checkout_redaction_missing_terms_and_ignored_files(shop, monkeyp
     assert query_context(api, task="谁调用了退款函数")["matches"] == 0
     doc = query_context(api, task="谁调用了run_test函数")
     assert doc["evidence"] and "sensitive-data" not in json.dumps(doc)
-    with pytest.raises(ValueError, match="outside"):
-        query_context(api, files=[".env"])
+    for path in (".env", "missing.py"):
+        with pytest.raises(ValueError, match="outside"):
+            query_context(api, files=[path])
     with pytest.raises(ValueError):
         query_context(api, anchors=["\n"])
 
