@@ -535,7 +535,7 @@ def context_cmd(
     """Get local code evidence from one or more Git checkouts without a model."""
     args = ["context", *_scope_args(project, repo), "--budget", str(budget)]
     if task:
-        args.extend(["--task", task])
+        args.append(f"--task={task}")
     for flag, values in (("--anchor", anchor), ("--file", file), ("--expand", expand)):
         for value in values or []:
             args.append(f"{flag}={value}")
