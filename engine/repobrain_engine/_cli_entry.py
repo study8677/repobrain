@@ -17,6 +17,8 @@ import traceback
 from pathlib import Path
 from typing import Sequence
 
+from repobrain_engine._answer_format import WORKSPACE_CHANGE_SUFFIX
+
 
 def _parse_args(
     parser: argparse.ArgumentParser,
@@ -81,11 +83,13 @@ def _split_answer_sections(answer_text: str) -> dict[str, object]:
         ]
         return text[: match.start()], [item for item in items if item]
 
-    remaining, limitations = _pop_block(answer_text, "Limitations")
+    # The pipeline appends its warning after the host's structured Markdown.
+    body = answer_text.removesuffix(WORKSPACE_CHANGE_SUFFIX)
+    remaining, limitations = _pop_block(body, "Limitations")
     remaining, sources = _pop_block(remaining, "Sources")
 
     return {
-        "answer": remaining.strip(),
+        "answer": (remaining + answer_text[len(body):]).strip(),
         "sources": sources,
         "limitations": limitations,
     }
