@@ -11,7 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from repobrain_engine.hub._utils import redact_secrets, run_git
+from repobrain_engine.hub._utils import redact_secrets, worktree_is_dirty
 from repobrain_engine.hub.project_scope import resolve_scope, validate_checkout
 from repobrain_engine.hub.refresh_lifecycle import load_baseline, read_json_object
 from repobrain_engine.hub.storage import (
@@ -42,24 +42,10 @@ def _describe(path: Path) -> dict:
     head = workspace_head(path)
     if head is None:
         raise ValueError("Cannot determine HEAD. A committed Git checkout is required.")
-    status = run_git(
-        [
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-            "--",
-            ".",
-            ":(exclude).repobrain",
-            ":(exclude).repobrain/**",
-        ],
-        cwd=path,
-    )
-    if status.returncode:
-        raise RuntimeError(status.stderr.strip() or "Could not inspect worktree.")
     result = {
         "status": "success",
         "head": head,
-        "dirty": bool(status.stdout.strip()),
+        "dirty": worktree_is_dirty(path),
         "state": "unindexed",
         "knowledge_head": None,
         "scan_only": None,

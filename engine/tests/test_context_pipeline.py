@@ -8,7 +8,10 @@ from repobrain_engine import _cli_entry
 from repobrain_engine.hub import context_index
 from repobrain_engine.hub._utils import run_git
 from repobrain_engine.hub.context_pipeline import query_context
-from repobrain_engine.hub.project_pipeline import refresh_project
+from repobrain_engine.hub.project_pipeline import (
+    project_status,
+    refresh_project,
+)
 from repobrain_engine.hub.storage import (
     atomic_write_json,
     atomic_write_text,
@@ -113,6 +116,34 @@ def test_indexed_dirty_deleted_and_untracked_overlays(shop, monkeypatch):
     doc = query_context(shop, anchors=["submitRefund"])
     assert ("api", "worker", "event") in _links(doc)
     assert next(r for r in doc["repos"] if r["id"] == "worker")["state"] == "ancestor"
+
+
+def test_context_reports_staged_edits_without_using_staged_source(shop):
+    root = shop / "web"
+    source = root / "entry.ts"
+    original = source.read_text()
+    staged = original.replace("/v2/refund", "/staged/refund")
+
+    def statuses(expected):
+        status = project_status(shop, repos=["web"])
+        doc = query_context(shop, anchors=["submitRefund"], repos=["web"])
+        assert status["repos"][0]["dirty"] is expected
+        assert doc["repos"][0]["dirty"] is expected
+        return doc
+
+    statuses(False)
+    private_state = root / ".repobrain" / "report.txt"
+    atomic_write_text(private_state, "only local tool metadata")
+    run_git(["add", "-f", "--", ".repobrain/report.txt"], cwd=root).check_returncode()
+    statuses(False)
+
+    atomic_write_text(source, staged)
+    run_git(["add", "--", "entry.ts"], cwd=root).check_returncode()
+    atomic_write_text(source, original)
+    assert "MM entry.ts" in run_git(["status", "--short"], cwd=root).stdout
+    doc = statuses(True)
+    assert any("/v2/refund" in row["text"] for row in doc["evidence"])
+    assert not any("/staged/refund" in row["text"] for row in doc["evidence"])
 
 
 def test_damage_is_visible_and_does_not_leak_another_repository(shop):

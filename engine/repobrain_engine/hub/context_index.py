@@ -9,7 +9,7 @@ from pathlib import Path, PurePosixPath
 from typing import Mapping
 
 from ._constants import SOURCE_CODE_EXTS, SKIP_DIRS
-from ._utils import redact_secrets, run_git
+from ._utils import redact_secrets, run_git, worktree_is_dirty
 from .context_relations import extract_relations
 from .storage import control_root, use_knowledge_root
 from .versions import workspace_head
@@ -175,7 +175,7 @@ class Checkout:
     root: Path
     head: str
     files: set[str]
-    dirty: set[str]
+    dirty: bool
     snapshot: dict
     scan_only: bool
     records: list[dict] = field(default_factory=list)
@@ -195,7 +195,7 @@ class Checkout:
             else "indexed"
             if base == self.head
             else "ancestor",
-            dirty=bool(self.dirty),
+            dirty=self.dirty,
             scan_only=self.scan_only,
             skipped=self.skipped,
         )
@@ -267,7 +267,11 @@ def load_checkout(
         )
     )
     changed.discard("")
-    repo = Checkout(name, root, head, files, changed, snapshot, scan_only)
+    # Status describes the index and worktree separately; the net diff above
+    # still determines which cached evidence differs from the working source.
+    repo = Checkout(
+        name, root, head, files, worktree_is_dirty(root), snapshot, scan_only
+    )
     if expanding:
         return repo
 
