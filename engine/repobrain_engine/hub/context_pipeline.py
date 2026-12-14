@@ -70,8 +70,8 @@ def _literal_hits(
     for name, repo in checkouts.items():
         for alias, path in files:
             if alias == name:
-                repo.lines(path)
-                if not terms:
+                lines = repo.lines(path)
+                if lines and not terms:
                     hits.append((100, (name, path, 1)))
         if needle is None:
             continue
