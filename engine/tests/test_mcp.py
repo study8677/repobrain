@@ -12,6 +12,7 @@ import json
 import os
 import pytest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch, AsyncMock
 from typing import Dict, Any
 
@@ -395,3 +396,52 @@ class TestMCPShutdown:
         assert "Error disconnecting" not in printed
         assert manager.servers == {}
         assert manager._initialized is False
+
+
+class TestMCPToolDiscoveryPagination:
+    """tools/list can be paginated; discovery must follow nextCursor."""
+
+    @staticmethod
+    def _tool(name):
+        return SimpleNamespace(
+            name=name, description=f"{name} tool", inputSchema={"type": "object"}
+        )
+
+    @staticmethod
+    def _connection(session):
+        from repobrain_engine.mcp_client import MCPServerConnection
+
+        config = MCPServerConfig(name="srv", transport="stdio", command="echo")
+        return MCPServerConnection(config=config, session=session)
+
+    @pytest.mark.asyncio
+    async def test_discovers_tools_from_every_page(self):
+        from repobrain_engine.mcp_client import MCPClientManager
+
+        pages = {
+            None: SimpleNamespace(tools=[self._tool("a"), self._tool("b")], nextCursor="p2"),
+            "p2": SimpleNamespace(tools=[self._tool("c")], nextCursor="p3"),
+            "p3": SimpleNamespace(tools=[self._tool("d")], nextCursor=None),
+        }
+        session = AsyncMock()
+        session.list_tools.side_effect = lambda cursor=None: pages[cursor]
+        connection = self._connection(session)
+
+        manager = MCPClientManager.__new__(MCPClientManager)
+        await manager._discover_tools(connection)
+
+        assert [t.name for t in connection.tools] == ["a", "b", "c", "d"]
+
+    @pytest.mark.asyncio
+    async def test_unpaginated_server_is_listed_once(self):
+        from repobrain_engine.mcp_client import MCPClientManager
+
+        session = AsyncMock()
+        session.list_tools.return_value = SimpleNamespace(tools=[self._tool("a")])
+        connection = self._connection(session)
+
+        manager = MCPClientManager.__new__(MCPClientManager)
+        await manager._discover_tools(connection)
+
+        assert [t.name for t in connection.tools] == ["a"]
+        session.list_tools.assert_awaited_once_with()
