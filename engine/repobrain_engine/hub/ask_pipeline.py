@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from repobrain_engine._answer_format import WORKSPACE_CHANGE_SUFFIX
 from repobrain_engine.hub.ask_context import (  # noqa: F401
     _build_ask_context,
     _build_graph_skill_context,
@@ -227,7 +228,7 @@ async def ask_pipeline(workspace: Path, question: str) -> str:
         raise ValueError("Git HEAD changed during the answer; ask again / 回答期间切换了代码版本，请重新提问。")
     latest = collect_working_context(workspace, knowledge_head, head_sha)
     if (latest.fingerprint or latest.prompt) != (context.fingerprint or context.prompt):
-        answer += "\n\n⚠ 回答期间工作区又有修改，请对照最新源码核对以上结论。"
+        answer += WORKSPACE_CHANGE_SUFFIX
     return f"{context.notice}\n{answer}" if context.notice else answer
 
 
