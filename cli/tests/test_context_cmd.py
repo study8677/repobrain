@@ -98,3 +98,68 @@ def test_repeat_workspaces_keep_all_selected_paths(tmp_path):
             "--workspace",
             str(tmp_path.resolve() / "api"),
         )
+
+
+def test_context_wrapper_forwards_task_as_joined_option(tmp_path):
+    runner = CliRunner()
+    with patch("rb_cli.cli._run_hub", return_value=2) as run:
+        result = runner.invoke(
+            app,
+            [
+                "context",
+                "--workspace",
+                str(tmp_path),
+                "--task=--enable-feature",
+                "--impact",
+            ],
+        )
+        assert result.exit_code == 2
+        assert run.call_args.args == (
+            tmp_path.resolve(),
+            "context",
+            "--budget",
+            "6000",
+            "--task=--enable-feature",
+            "--impact",
+        )
+
+    with patch("rb_cli.cli._run_hub", return_value=0) as run:
+        result = runner.invoke(
+            app,
+            [
+                "context",
+                "--workspace",
+                str(tmp_path),
+                "--task",
+                "trace refund flow",
+                "--json",
+            ],
+        )
+        assert result.exit_code == 0
+        assert run.call_args.args == (
+            tmp_path.resolve(),
+            "context",
+            "--budget",
+            "6000",
+            "--task=trace refund flow",
+            "--json",
+        )
+
+    with patch("rb_cli.cli._run_hub", return_value=0) as run:
+        result = runner.invoke(
+            app,
+            [
+                "context",
+                "--workspace",
+                str(tmp_path),
+                "--task",
+                "",
+            ],
+        )
+        assert result.exit_code == 0
+        assert run.call_args.args == (
+            tmp_path.resolve(),
+            "context",
+            "--budget",
+            "6000",
+        )
