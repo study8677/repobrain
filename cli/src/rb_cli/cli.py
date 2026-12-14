@@ -363,6 +363,11 @@ def _current_scan_only_health(workspace: Path) -> tuple[str, str] | None:
         from repobrain_engine.hub.project_pipeline import describe_checkout
 
         status = describe_checkout(workspace)
+        if status["state"] != "indexed" or status["scan_only"] is not True:
+            return None
+        from repobrain_engine.hub.context_index import load_checkout
+
+        status = load_checkout("doctor", workspace, []).metadata()
     except (ImportError, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         # Keep normal knowledge warnings for unavailable engines and invalid indexes.
         return None

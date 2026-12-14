@@ -280,7 +280,7 @@ def test_versioned_doctor_follows_checked_out_commit(tmp_path: Path, monkeypatch
         reset_settings()
 
 
-@pytest.mark.parametrize("condition", ["current", "damaged", "stale", "dirty"])
+@pytest.mark.parametrize("condition", ["current", "damaged", "null-records", "invalid-row", "old-cache", "stale", "dirty"])
 def test_doctor_scan_only_generation(tmp_path: Path, monkeypatch, condition: str) -> None:
     pytest.importorskip("repobrain_engine")
     from repobrain_engine.hub.project_pipeline import refresh_project
@@ -309,6 +309,21 @@ def test_doctor_scan_only_generation(tmp_path: Path, monkeypatch, condition: str
         root = active_generation_root(tmp_path)
         assert root is not None
         (root / "snapshot.json").write_text("{}", encoding="utf-8")
+    elif condition in {"null-records", "invalid-row", "old-cache"}:
+        import json
+
+        root = active_generation_root(tmp_path)
+        assert root is not None
+        snapshot_path = root / "snapshot.json"
+        snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+        cache = snapshot["context_index"]
+        if condition == "invalid-row":
+            cache["records"]["app.py"] = [{"kind": "not-a-contract"}]
+        else:
+            cache["records"] = None
+        if condition == "old-cache":
+            cache["version"] = -1
+        snapshot_path.write_text(json.dumps(snapshot), encoding="utf-8")
     elif condition == "stale":
         git("commit", "--allow-empty", "-qm", "Advance HEAD")
     elif condition == "dirty":
@@ -321,7 +336,7 @@ def test_doctor_scan_only_generation(tmp_path: Path, monkeypatch, condition: str
         result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
 
     assert result.exit_code == 0, result.exception
-    if condition == "current":
+    if condition in {"current", "old-cache"}:
         assert "✓ Knowledge base health: scan-only index matches current commit" in result.output
         assert "rb-context" in result.output
         assert "no model-generated documents" in result.output
