@@ -30,6 +30,39 @@ def _manifest(path: Path, *roots: tuple[str, str]) -> Path:
     return path
 
 
+@pytest.mark.parametrize(
+    ("bad", "field", "reason"),
+    [
+        ("private sentinel", "", "must be an object"),
+        ({"id": "bad alias", "root": "worker"}, ".id", "Invalid repository id"),
+        ({"id": "worker"}, ".root", "requires a non-empty 'root'"),
+        ({"id": "api", "root": "worker"}, ".id", "Duplicate repository id: api"),
+        ({"id": "worker", "root": "./api"}, ".root", "Duplicate Git checkout"),
+    ],
+)
+def test_manifest_member_error_has_location(tmp_path, bad, field, reason):
+    manifest = tmp_path / "project.json"
+    atomic_write_json(
+        manifest,
+        {
+            "project": "sample",
+            "members": [
+                {"id": "ui", "root": "web"},
+                {"id": "api", "root": "api"},
+                bad,
+            ],
+        },
+    )
+    with pytest.raises(ValueError) as exc:
+        resolve_scope(tmp_path, project=str(manifest))
+    message = str(exc.value)
+    assert message.startswith(f"members[2]{field}: ")
+    assert reason in message
+    assert "private sentinel" not in message
+    assert "bad alias" not in message
+    assert str(tmp_path) not in message
+
+
 def _repo(path: Path, commit_workspace) -> str:
     atomic_write_text(path / "src" / "main.py", f"def main(): return {path.name!r}\n")
     return commit_workspace(path)
