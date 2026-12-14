@@ -154,7 +154,8 @@ def load_module_files(module_path: Path, workspace: Path) -> list[SourceFile]:
             continue
         if fpath.suffix.lower() not in SOURCE_EXTENSIONS:
             continue
-        if _is_artifact(fpath):
+        relative = fpath.relative_to(workspace)
+        if _is_artifact(relative):
             continue
 
         try:
@@ -162,7 +163,7 @@ def load_module_files(module_path: Path, workspace: Path) -> list[SourceFile]:
         except OSError:
             continue
 
-        rel = fpath.relative_to(workspace).as_posix()
+        rel = relative.as_posix()
         raw_tokens = len(content) // 4
 
         # Skip oversized files (likely bundled/generated, not source)
