@@ -103,10 +103,7 @@ def project_status(
 ) -> dict:
     """Read active versions and Git state without initializing or updating any repository."""
     members = resolve_scope(workspace, project, repos)
-    if len(members) == 1:
-        key, path = next(iter(members.items()))
-        return _summary([_status(key, path)])
-
+    
     def check(item: tuple[str, Path]) -> dict:
         return _status(*item)
 
