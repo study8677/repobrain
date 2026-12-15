@@ -597,6 +597,23 @@ async def test_ask_detects_same_size_edits_to_untracked_source(project, full_wor
     assert result.endswith(ask_mod.WORKSPACE_CHANGE_SUFFIX)
 
 
+def test_working_context_detects_untracked_edit_beyond_first_64_kib(project):
+    from repobrain_engine.hub.working_context import collect_working_context
+
+    head = git(project, "rev-parse", "HEAD")
+    source = project / "src" / "large.py"
+    prefix = b"# private header" + b" " * (64 * 1024) + b"\n"
+    source.write_bytes(prefix + b"private_tail = 1\n")
+    before = collect_working_context(project, head, head)
+    source.write_bytes(prefix + b"private_tail = 2\n")
+    after = collect_working_context(project, head, head)
+
+    assert before.fingerprint != after.fingerprint
+    assert before.prompt == after.prompt
+    assert "private header" not in before.prompt
+    assert "private_tail" not in before.prompt
+
+
 def test_working_context_skips_untracked_symlink(project, tmp_path_factory):
     from repobrain_engine.hub.working_context import collect_working_context
 
