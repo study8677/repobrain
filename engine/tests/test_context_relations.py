@@ -270,6 +270,58 @@ service Pay { rpc Refund (Request) returns (Response); }""",
     assert sorted(r["index"] for r in impact_relations(records, links, [3])) == [0, 1]
 
 
+@pytest.fixture
+def refund_services():
+    return [
+        row
+        for version in ("v1", "v2")
+        for row in _rows(
+            version,
+            "pay.proto",
+            f"package billing.{version};\n"
+            "service Pay { rpc Refund (Request) returns (Response); }",
+        )
+    ]
+
+
+def test_scoped_rpc_impact_isolates_qualified_callers_by_package(refund_services):
+    records = [
+        *refund_services,
+        *_rows("old", "use.py", "channel.unary_unary('/billing.v1.Pay/Refund')"),
+        *_rows("new", "use.py", "channel.unary_unary('/billing.v2.Pay/Refund')"),
+    ]
+    assert [row["key"] for row in records] == [
+        "billing.v1.Pay/Refund",
+        "billing.v2.Pay/Refund",
+        "billing.v1.Pay/Refund",
+        "billing.v2.Pay/Refund",
+    ]
+    # Start at the v2 declaration, not at either caller.
+    [edge], limited = scoped_links(records, [1])
+    assert not limited
+    assert (edge["source"], edge["target"], edge["confidence"]) == (3, 1, "matched")
+    [impact] = impact_relations(records, [edge], [1])
+    assert impact["index"] == 3
+    assert "declaration only" in impact["reason"]
+    assert "runtime" not in impact["reason"]
+
+
+def test_scoped_rpc_impact_preserves_unqualified_ambiguity(refund_services):
+    records = [
+        *refund_services,
+        *_rows("client", "use.py", "channel.unary_unary('/Pay/Refund')"),
+    ]
+    edges, limited = scoped_links(records, [1])
+    assert not limited
+    assert {(e["source"], e["target"], e["confidence"]) for e in edges} == {
+        (2, 0, "ambiguous"),
+        (2, 1, "ambiguous"),
+    }
+    assert all("declaration only" in edge["reason"] for edge in edges)
+    [impact] = impact_relations(records, edges, [1])
+    assert (impact["index"], impact["confidence"]) == (2, "ambiguous")
+
+
 def test_http_and_event_scopes_and_no_secret_or_query_in_cached_keys(monkeypatch):
     monkeypatch.setenv("MY_PRIVATE_TOKEN", "sensitive-literal")
     assert extract_relations("file.ts", "fetch('/sensitive-literal')") == []
