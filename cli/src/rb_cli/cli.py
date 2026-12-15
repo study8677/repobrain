@@ -279,10 +279,16 @@ def _git_commit_lag(workspace: Path) -> str:
         root = _active_knowledge_root(workspace)
         if root == control / "unavailable":
             return "no knowledge matches the current commit; run rb-refresh"
-        snapshot = json.loads((root / "snapshot.json").read_text(encoding="utf-8"))
+        try:
+            snapshot = json.loads((root / "snapshot.json").read_text(encoding="utf-8"))
+            head_sha = snapshot.get("head_sha") if isinstance(snapshot, dict) else None
+            if not isinstance(head_sha, str) or not head_sha:
+                raise ValueError("snapshot has no head commit")
+        except (UnicodeDecodeError, json.JSONDecodeError, OSError, ValueError, AttributeError) as exc:
+            return f"knowledge snapshot damaged ({_one_line_error(exc)}); run rb-refresh"
         from repobrain_engine.hub.versions import workspace_head
-        if snapshot["head_sha"] != workspace_head(workspace):
-            return f"knowledge from ancestor commit {snapshot['head_sha'][:12]}; run rb-refresh to update knowledge"
+        if head_sha != workspace_head(workspace):
+            return f"knowledge from ancestor commit {head_sha[:12]}; run rb-refresh to update knowledge"
         return "0 commit(s) behind HEAD (knowledge matches current commit)"
 
     sha_path = workspace / ".repobrain" / ".last_refresh_sha"
@@ -311,17 +317,36 @@ def _git_commit_lag(workspace: Path) -> str:
 
 
 def _active_knowledge_root(workspace: Path) -> Path:
-    """Resolve exact or ancestor knowledge; legacy flat data needs no engine."""
+    """Resolve exact or ancestor knowledge; legacy flat data needs no engine.
+
+    A scan-only generation carries no model settings, so the provider-backed
+    selection misses it whenever the process env has no scan flag (rb doctor
+    does not take one): the pointer is then read the way rb-context selects
+    its structural snapshot, which ignores the model fingerprint (#150).
+    """
     control = workspace / ".repobrain"
     if (control / "current.json").exists() or (control / "generations").is_dir():
         try:
             from repobrain_engine.config import Settings
             from repobrain_engine.hub.refresh_lifecycle import generation_config
-            from repobrain_engine.hub.versions import select_ask_generation, workspace_head
+            from repobrain_engine.hub.versions import (
+                context_pointer,
+                select_ask_generation,
+                workspace_head,
+            )
 
             head = workspace_head(workspace)
             config = generation_config(Settings(_env_file=str(workspace / ".env")))
             selected = select_ask_generation(workspace, head, config) if head else None
+            if selected is None and head is not None:
+                # Only a scan-only generation may stand in: a model-backed one
+                # the provider-backed selection passed over was built with
+                # other settings, and doctor must not call it healthy.
+                candidate = context_pointer(workspace, head)
+                if candidate is not None and _scan_only_generation(
+                    control / "generations" / candidate["generation"]
+                ):
+                    selected = candidate
             if selected is not None:
                 return control / "generations" / selected["generation"]
             return control / "unavailable"
@@ -370,9 +395,16 @@ def _knowledge_health(workspace: Path) -> tuple[str, str]:
         )
         if not exists
     ]
-    existence = "artifacts present" if not missing else f"missing {', '.join(missing)}"
     lag = _git_commit_lag(workspace)
     status = _status_health(workspace)
+    scan_only = _scan_only_generation(rb_dir)
+    if scan_only:
+        # A healthy scan-only index is what rb-context reads; map.md and the
+        # agents' docs are model-generated and never exist in one (#150).
+        missing = [label for label in missing if not label.startswith(("map.md", "agents/"))]
+        existence = "artifacts present (scan-only index; rb-context can use it)"
+    else:
+        existence = "artifacts present" if not missing else f"missing {', '.join(missing)}"
     degraded = not lag.startswith("0 commit(s)") and not lag.startswith(
         "git freshness skipped"
     )
@@ -381,6 +413,23 @@ def _knowledge_health(workspace: Path) -> tuple[str, str]:
     )
     prefix = "⚠" if missing or degraded else "✓"
     return prefix, f"{existence}; {lag}; {status}"
+
+
+def _scan_only_generation(rb_dir: Path) -> bool:
+    """Return whether the generation at rb_dir was built by a scan-only refresh.
+
+    Anything unreadable or shaped wrong is treated as not scan-only, so a
+    damaged record degrades to the ordinary diagnostics instead of a new
+    reading.
+    """
+    config_path = rb_dir / "refresh_config.json"
+    if not config_path.is_file():
+        return False
+    try:
+        payload = json.loads(config_path.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, OSError):
+        return False
+    return isinstance(payload, dict) and payload.get("scan_only") is True
 
 
 def _doctor_print(message: str) -> None:
