@@ -10,7 +10,7 @@ import pytest
 from repobrain_engine.config import reset_settings
 from repobrain_engine.hub.contracts import RefreshStatus
 from repobrain_engine.hub.incremental import build_workspace_snapshot, save_snapshot
-from repobrain_engine.hub.refresh_lifecycle import generation_config, save_recovery
+from repobrain_engine.hub.refresh_lifecycle import generation_config, load_baseline, save_recovery
 from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
 from repobrain_engine.hub.storage import (
     atomic_write_json, atomic_write_text, create_generation, knowledge_root,
@@ -90,6 +90,49 @@ async def test_changed_commit_selects_incremental(project, full_worker, monkeypa
     result = await refresh_pipeline(project)
     assert result.mode == "incremental" and calls == [project]
     assert len(full_worker) == 1
+
+
+@pytest.mark.asyncio
+async def test_grouping_upgrade_rebuilds_after_readme_change(project, full_worker, monkeypatch):
+    from repobrain_engine.hub import incremental, module_grouping
+
+    # Reproduce the v1 layout: the tiny remainder joined the full 50-file group.
+    for i in range(50):
+        (project / "src" / f"part{i}.py").write_text("value = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "src"], cwd=project, check=True)
+    subprocess.run(["git", "commit", "-qm", "51 source files"], cwd=project, check=True)
+    with monkeypatch.context() as old:
+        old.setattr(incremental, "GROUPING_VERSION", "functional-groups-v1")
+        old.setattr(module_grouping, "MAX_FILES_PER_GROUP", 51)
+        await refresh_pipeline(project)
+
+    pointer = read_current_pointer(project)
+    old_doc = knowledge_root(project) / "agents/src.md"
+    original = old_doc.read_text(encoding="utf-8")
+    assert (await incremental.incremental_refresh(project)).overall_status == "unresolved"
+
+    (project / "README.md").write_text("# Project\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=project, check=True)
+    subprocess.run(["git", "commit", "-qm", "docs only"], cwd=project, check=True)
+
+    async def fail(workspace, *, resume=False):
+        return RefreshStatus(refresh_run_id="failure", overall_status="partial")
+
+    with monkeypatch.context() as failed:
+        failed.setattr("repobrain_engine.hub.refresh_pipeline._refresh_pipeline_into_generation", fail)
+        assert (await refresh_pipeline(project)).overall_status == "partial"
+    assert read_current_pointer(project) == pointer
+    assert old_doc.read_text(encoding="utf-8") == original
+
+    result = await refresh_pipeline(project)
+    assert result.mode == "full" and result.overall_status == "success"
+    active, snapshot = load_baseline(project, generation_config())
+    assert active == read_current_pointer(project)
+    assert active != pointer
+    paths = {group["artifact_path"] for group in snapshot["groups"].values()}
+    assert paths == {"agents/src/src.md", "agents/src/misc.md"}
+    for path in paths:
+        assert (knowledge_root(project) / path).read_text(encoding="utf-8").strip()
 
 
 @pytest.mark.asyncio
