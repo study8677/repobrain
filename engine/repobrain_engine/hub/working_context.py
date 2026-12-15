@@ -142,7 +142,12 @@ def collect_working_context(workspace: Path, knowledge_head: str, head_sha: str)
     )
     excluded_paths = _extract_dirty_excluded_paths(status.stdout)
     excluded_fp = _fingerprint_excluded_files(workspace, excluded_paths)
+    # Hash the full tracked diff, not just the bounded prompt: an edit past
+    # the prompt window must still change the fingerprint. Only the digest
+    # is kept; the patch itself is never persisted or logged.
     fp = hashlib.sha256(
-        f"{prompt}\x00{status.stdout}\x00{excluded_fp}".encode("utf-8", errors="replace")
+        f"{prompt}\x00{status.stdout}\x00{excluded_fp}\x00{diff_text}".encode(
+            "utf-8", errors="replace"
+        )
     ).hexdigest()
     return WorkingContext(prompt=prompt, notice=notice, fingerprint=fp)
