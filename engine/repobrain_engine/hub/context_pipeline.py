@@ -304,6 +304,11 @@ def query_context(
         raise ValueError("Use --expand separately from query terms and --impact.")
     terms = _terms(task, anchors or [])
     if not terms and not expand and not files:
+        if task.strip():
+            raise ValueError(
+                "Task text produced no searchable terms. Retry with --anchor SYMBOL "
+                "(or MCP anchors) for an exact identifier, or supply a file."
+            )
         raise ValueError(
             "Supply a code anchor, file, searchable task or evidence reference."
         )

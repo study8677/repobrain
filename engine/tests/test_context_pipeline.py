@@ -362,3 +362,24 @@ def test_file_hint_accepts_leading_dot_slash_and_deduplicates(shop):
             query_context(shop, files=[bad])
     with pytest.raises(ValueError, match="Unknown repository"):
         query_context(shop, files=["unknown:./entry.ts"])
+
+
+def test_nonblank_task_without_usable_terms_suggests_exact_anchor(tmp_path, commit_workspace):
+    repo = tmp_path / "repo"
+    atomic_write_text(repo / "main.py", "ID = 1\ndef run(): return ID\n")
+    commit_workspace(repo)
+
+    for task in ("ID", "the and for"):
+        with pytest.raises(ValueError) as raised:
+            query_context(repo, task=task)
+        message = str(raised.value)
+        assert "--anchor" in message
+        assert "anchors" in message
+        assert task not in message
+
+    with pytest.raises(ValueError, match="Supply a code anchor"):
+        query_context(repo)
+
+    doc = query_context(repo, anchors=["ID"])
+    assert doc["matches"] > 0
+    assert any(row["path"] == "main.py" for row in doc["evidence"])
