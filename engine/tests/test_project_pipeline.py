@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+import threading
 
 import pytest
 
+from repobrain_engine import _cli_entry
+from repobrain_engine.hub import project_pipeline
 from repobrain_engine.hub._utils import run_git
 from repobrain_engine.hub.project_pipeline import project_status, refresh_project
 from repobrain_engine.hub.project_scope import resolve_scope, validate_checkout
@@ -238,3 +242,108 @@ def test_scan_only_cannot_displace_complete_knowledge_or_bypass_lock(
     assert result["partial"]
     assert "Refusing scan-only" in result["repos"][0]["error"]
     assert read_current_pointer(tmp_path) == old
+
+
+def test_project_status_uses_bounded_concurrency_and_preserves_manifest_order(
+    tmp_path, monkeypatch
+):
+    names = [f"r{i}" for i in range(6)]
+    manifest = _manifest(tmp_path / "project.json", *((name, name) for name in names))
+    barrier = threading.Barrier(4, timeout=5)
+    release_held = threading.Event()
+    lock = threading.Lock()
+    started = 0
+    active = 0
+    peak = 0
+    held_key: str | None = None
+    finished: list[str] = []
+
+    def stub_status(key: str, path: Path) -> dict:
+        nonlocal started, active, peak, held_key
+        with lock:
+            started += 1
+            order = started
+            active += 1
+            peak = max(peak, active)
+            if order <= 4 and held_key is None and key != names[-1]:
+                held_key = key
+        try:
+            if order <= 4:
+                barrier.wait()
+            if key == held_key:
+                assert release_held.wait(timeout=5)
+            if key == "r2":
+                return {
+                    "id": key,
+                    "status": "failed",
+                    "state": "unavailable",
+                    "error": "missing checkout",
+                }
+            return {
+                "id": key,
+                "status": "success",
+                "head": f"head-{key}",
+                "dirty": False,
+                "state": "unindexed",
+                "knowledge_head": None,
+                "scan_only": None,
+            }
+        finally:
+            with lock:
+                active -= 1
+                finished.append(key)
+                if len(finished) == len(names) - 1:
+                    release_held.set()
+
+    monkeypatch.setattr(project_pipeline, "_status", stub_status)
+    report = project_status(tmp_path, project=str(manifest))
+
+    assert peak == 4
+    assert held_key is not None
+    assert finished[-1] == held_key
+    assert finished != names
+    assert report["partial"] is True
+    assert [row["id"] for row in report["repos"]] == names
+    assert [row["status"] for row in report["repos"]] == [
+        "success",
+        "success",
+        "failed",
+        "success",
+        "success",
+        "success",
+    ]
+    assert report["repos"][2]["state"] == "unavailable"
+
+
+def test_status_cli_returns_partial_json_and_exits_3_on_missing_repo(
+    tmp_path, commit_workspace, capsys
+):
+    a, b = tmp_path / "a", tmp_path / "b"
+    _repo(a, commit_workspace)
+    _repo(b, commit_workspace)
+    manifest = _manifest(
+        tmp_path / "project.json",
+        ("first", "a"),
+        ("missing", "absent"),
+        ("last", "b"),
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        _cli_entry.refresh_main(
+            ["--status", "--workspace", str(tmp_path), "--project", str(manifest)]
+        )
+
+    assert exc.value.code == 3
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["partial"] is True
+    assert [row["id"] for row in payload["repos"]] == ["first", "missing", "last"]
+    assert [row["status"] for row in payload["repos"]] == [
+        "success",
+        "failed",
+        "success",
+    ]
+    assert [row["state"] for row in payload["repos"]] == [
+        "unindexed",
+        "unavailable",
+        "unindexed",
+    ]

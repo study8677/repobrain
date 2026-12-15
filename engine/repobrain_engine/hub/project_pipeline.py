@@ -23,6 +23,7 @@ from repobrain_engine.hub.versions import is_ancestor, workspace_head
 
 
 _MEMBER_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
+_STATUS_MAX_WORKERS = 4
 
 
 def _current_config(path: Path, pointer: dict) -> dict:
@@ -102,7 +103,14 @@ def project_status(
 ) -> dict:
     """Read active versions and Git state without initializing or updating any repository."""
     members = resolve_scope(workspace, project, repos)
-    return _summary([_status(key, path) for key, path in members.items()])
+
+    def check(item: tuple[str, Path]) -> dict:
+        return _status(*item)
+
+    with ThreadPoolExecutor(
+        max_workers=min(len(members), _STATUS_MAX_WORKERS)
+    ) as pool:
+        return _summary(list(pool.map(check, members.items())))
 
 
 def _protect_full_knowledge(path: Path) -> None:
