@@ -250,22 +250,28 @@ def test_project_status_uses_bounded_concurrency_and_preserves_manifest_order(
     names = [f"r{i}" for i in range(6)]
     manifest = _manifest(tmp_path / "project.json", *((name, name) for name in names))
     barrier = threading.Barrier(4, timeout=5)
-    release_first = threading.Event()
+    release_held = threading.Event()
     lock = threading.Lock()
+    started = 0
     active = 0
     peak = 0
+    held_key: str | None = None
     finished: list[str] = []
 
     def stub_status(key: str, path: Path) -> dict:
-        nonlocal active, peak
+        nonlocal started, active, peak, held_key
         with lock:
+            started += 1
+            order = started
             active += 1
             peak = max(peak, active)
+            if order <= 4 and held_key is None and key != names[-1]:
+                held_key = key
         try:
-            if key in {"r0", "r1", "r2", "r3"}:
+            if order <= 4:
                 barrier.wait()
-            if key == "r0":
-                assert release_first.wait(timeout=5)
+            if key == held_key:
+                assert release_held.wait(timeout=5)
             if key == "r2":
                 return {
                     "id": key,
@@ -287,13 +293,15 @@ def test_project_status_uses_bounded_concurrency_and_preserves_manifest_order(
                 active -= 1
                 finished.append(key)
                 if len(finished) == len(names) - 1:
-                    release_first.set()
+                    release_held.set()
 
     monkeypatch.setattr(project_pipeline, "_status", stub_status)
     report = project_status(tmp_path, project=str(manifest))
 
     assert peak == 4
-    assert finished[-1] == "r0"
+    assert held_key is not None
+    assert finished[-1] == held_key
+    assert finished != names
     assert report["partial"] is True
     assert [row["id"] for row in report["repos"]] == names
     assert [row["status"] for row in report["repos"]] == [
