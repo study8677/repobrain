@@ -74,6 +74,30 @@ def test_query_is_read_only_and_expansion_validates_current_source(shop):
         query_context(shop, expand=refs)
 
 
+def test_expansion_skips_unused_git_diff_work(shop, monkeypatch):
+    """Expansion binds existing references and never reads the changed set."""
+    doc = query_context(shop, anchors=["submitRefund"], repos=["web", "api"])
+    ref = next(e["ref"] for e in doc["evidence"] if e["repo"] == "web")
+    atomic_write_text(shop / "api/new.py", "def extra(): pass\n")
+
+    plain = query_context(shop, expand=[ref], repos=["web", "api"])
+
+    calls, real = [], context_index._git
+
+    def spy(root, *args, **kwargs):
+        calls.append(args)
+        return real(root, *args, **kwargs)
+
+    monkeypatch.setattr(context_index, "_git", spy)
+    assert query_context(shop, expand=[ref], repos=["web", "api"]) == plain
+
+    listings = [c for c in calls if c[0] == "ls-files"]
+    assert listings and all(c[1:3] == ("-z", "--cached") for c in listings)
+    assert not [c for c in calls if c[0] == "diff"]
+    # Status is still reported for every member, dirty or not.
+    assert [r["dirty"] for r in plain["repos"]] == [True, False]
+
+
 def test_indexed_dirty_deleted_and_untracked_overlays(shop, monkeypatch):
     result = refresh_project(shop, scan_only=True)
     assert not result["partial"], result
