@@ -383,3 +383,41 @@ def test_nonblank_task_without_usable_terms_suggests_exact_anchor(tmp_path, comm
     doc = query_context(repo, anchors=["ID"])
     assert doc["matches"] > 0
     assert any(row["path"] == "main.py" for row in doc["evidence"])
+
+
+def test_expansion_skips_changed_file_queries(shop, monkeypatch):
+    atomic_write_text(shop / "api/untracked.py", "VALUE = 1\n")  # dirty api
+    scope = ["web", "api"]
+    searched = query_context(shop, anchors=["submitRefund"], repos=scope)
+    seen = {}
+    for e in searched["evidence"]:
+        seen.setdefault(e["repo"], e)
+    assert set(seen) == set(scope)
+    refs = [e["ref"] for e in seen.values()]
+
+    calls = []
+    original = context_index._git
+
+    def spy(root, *args, **kwargs):
+        calls.append(args)
+        return original(root, *args, **kwargs)
+
+    monkeypatch.setattr(context_index, "_git", spy)
+    expanded = query_context(shop, expand=refs, repos=scope)
+
+    assert not any(c[:3] == ("diff", "--no-renames", "--name-only") for c in calls)
+    assert not any(
+        c[:4] == ("ls-files", "-z", "--others", "--exclude-standard") for c in calls
+    )
+    assert any(c[:3] == ("ls-files", "-z", "--cached") for c in calls)
+
+    by_ref = {e["ref"]: e["text"] for e in seen.values()}
+    assert {e["ref"]: e["text"] for e in expanded["evidence"]} == by_ref
+    assert {e["ref"] for e in expanded["evidence"]} == set(refs)
+    assert {r["id"]: (r["state"], r["dirty"]) for r in expanded["repos"]} == {
+        r["id"]: (r["state"], r["dirty"]) for r in searched["repos"]
+    }
+    assert {r["id"]: r["dirty"] for r in expanded["repos"]} == {
+        "web": False,
+        "api": True,
+    }

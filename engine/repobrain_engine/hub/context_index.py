@@ -255,6 +255,13 @@ def load_checkout(
         ).split("\0")
     )
     files = {p for p in files if p and eligible(p)}
+    repo = Checkout(
+        name, root, head, files, worktree_is_dirty(root), snapshot, scan_only
+    )
+    if expanding:
+        return repo
+    # Status describes the index and worktree separately; the net diff below
+    # still determines which cached evidence differs from the working source.
     paths = ["--", ".", ":(exclude).repobrain/**"]
     changed = set(
         _git(root, "diff", "--no-renames", "--name-only", "-z", "HEAD", *paths).split(
@@ -267,13 +274,6 @@ def load_checkout(
         )
     )
     changed.discard("")
-    # Status describes the index and worktree separately; the net diff above
-    # still determines which cached evidence differs from the working source.
-    repo = Checkout(
-        name, root, head, files, worktree_is_dirty(root), snapshot, scan_only
-    )
-    if expanding:
-        return repo
 
     cache = snapshot.get("context_index", {})
     if not isinstance(cache, dict):
