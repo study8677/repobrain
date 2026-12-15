@@ -378,6 +378,20 @@ async def build_impact_plan(
             reason="Planner and verifier did not converge within the configured rounds.",
         )
 
+    # A cloned generation can only reuse a document at the same group and path.
+    # Splitting or merging a module also moves groups with no changed files.
+    previous = baseline.get("groups", {})
+    for group_id, group in target.get("groups", {}).items():
+        path = group.get("artifact_path")
+        if not path or previous.get(group_id, {}).get("artifact_path") == path:
+            continue
+        if group_id not in final or final[group_id].decision == "unaffected":
+            final[group_id] = ImpactDecision(
+                group_id=group_id,
+                decision="affected",
+                reason=f"Group requires a new document at {path}.",
+            )
+
     decisions = [final[group_id] for group_id in sorted(final)]
     affected = sorted(item.group_id for item in decisions if item.decision == "affected")
     unaffected = sorted(item.group_id for item in decisions if item.decision == "unaffected")

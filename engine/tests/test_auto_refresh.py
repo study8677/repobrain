@@ -135,6 +135,86 @@ async def test_grouping_upgrade_rebuilds_after_readme_change(project, full_worke
         assert (knowledge_root(project) / path).read_text(encoding="utf-8").strip()
 
 
+@pytest.fixture
+def no_semantic_impact(monkeypatch):
+    from types import SimpleNamespace
+    from agents import Runner
+    from repobrain_engine.hub import agents, impact
+    from repobrain_engine.hub.contracts import ImpactDecision, ImpactVerification
+
+    async def plan(changes, candidates, model, **kwargs):
+        return [ImpactDecision(group_id=c.group_id, decision="unaffected", reason="no semantic change")
+                for c in candidates]
+
+    async def verify(changes, candidates, decisions, model):
+        return ImpactVerification(decisions=decisions, approved=True)
+
+    async def analyze(*args, **kwargs):
+        return SimpleNamespace(final_output="# Updated knowledge")
+
+    monkeypatch.setattr(agents, "create_model", lambda _: "test-model")
+    monkeypatch.setattr(impact, "run_impact_planner", plan)
+    monkeypatch.setattr(impact, "run_impact_verifier", verify)
+    monkeypatch.setattr(Runner, "run", analyze)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("split", [True, False])
+async def test_refresh_rebuilds_relocated_group_documents(project, full_worker, no_semantic_impact, split):
+    src = project / "src"
+    (src / "service.py").unlink()
+    for i in range(50 if split else 51):
+        (src / f"part{i:02}.py").write_text("value = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "src"], cwd=project, check=True)
+    subprocess.run(["git", "commit", "-qm", "baseline"], cwd=project, check=True)
+    await refresh_pipeline(project)
+
+    if split:
+        (src / "part50.py").write_text("value = 1\n", encoding="utf-8")
+    else:
+        (src / "part50.py").unlink()
+    subprocess.run(["git", "add", "src"], cwd=project, check=True)
+    subprocess.run(["git", "commit", "-qm", "change group layout"], cwd=project, check=True)
+
+    assert (await refresh_pipeline(project)).overall_status == "success"
+    _, snapshot = load_baseline(project, generation_config())
+    paths = {g["artifact_path"] for g in snapshot["groups"].values()}
+    expected = {"agents/src/src.md", "agents/src/misc.md"} if split else {"agents/src.md"}
+    assert paths == expected
+    root = knowledge_root(project)
+    assert {p.relative_to(root).as_posix() for p in (root / "agents").rglob("*.md")} == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("missing", ["agents/src.md", "map.md"])
+async def test_incomplete_incremental_generation_is_never_promoted(
+    project, full_worker, no_semantic_impact, monkeypatch, resume, missing,
+):
+    from repobrain_engine.hub import incremental
+
+    await refresh_pipeline(project)
+    pointer = read_current_pointer(project)
+    (project / "README.md").write_text("# New title\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=project, check=True)
+    subprocess.run(["git", "commit", "-qm", "docs only"], cwd=project, check=True)
+
+    def incomplete(workspace, *args):
+        (knowledge_root(workspace) / missing).unlink()
+        if resume:
+            raise RuntimeError("interrupted")
+
+    monkeypatch.setattr(incremental, "update_related_artifacts", incomplete)
+    if resume:
+        with pytest.raises(RuntimeError, match="interrupted"):
+            await refresh_pipeline(project)
+        monkeypatch.setattr(incremental, "update_related_artifacts", lambda *args: None)
+    with pytest.raises(RuntimeError, match="Knowledge documents are missing"):
+        await refresh_pipeline(project)
+    assert read_current_pointer(project) == pointer
+    assert load_baseline(project, generation_config())[0] == pointer
+
+
 @pytest.mark.asyncio
 async def test_legacy_scan_only_is_not_complete_baseline(project, full_worker):
     root = project / ".repobrain"
