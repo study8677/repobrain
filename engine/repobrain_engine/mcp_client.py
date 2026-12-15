@@ -283,19 +283,29 @@ class MCPClientManager:
             return
 
         try:
+            # A server may split tools/list into pages. Follow `nextCursor` until the
+            # last page (a missing cursor ends the list) so no tool is dropped.
             tools_response = await connection.session.list_tools()
+            seen_cursors: set = set()
 
-            for tool in tools_response.tools:
-                mcp_tool = MCPTool(
-                    name=tool.name,
-                    description=tool.description or "No description provided",
-                    server_name=connection.config.name,
-                    input_schema=tool.inputSchema
-                    if hasattr(tool, "inputSchema")
-                    else {},
-                    original_name=tool.name,
-                )
-                connection.tools.append(mcp_tool)
+            while True:
+                for tool in tools_response.tools:
+                    mcp_tool = MCPTool(
+                        name=tool.name,
+                        description=tool.description or "No description provided",
+                        server_name=connection.config.name,
+                        input_schema=tool.inputSchema
+                        if hasattr(tool, "inputSchema")
+                        else {},
+                        original_name=tool.name,
+                    )
+                    connection.tools.append(mcp_tool)
+
+                cursor = getattr(tools_response, "nextCursor", None)
+                if not cursor or cursor in seen_cursors:
+                    break
+                seen_cursors.add(cursor)
+                tools_response = await connection.session.list_tools(cursor=cursor)
 
         except Exception as e:
             print(f"      ⚠️ Error discovering tools: {e}")
