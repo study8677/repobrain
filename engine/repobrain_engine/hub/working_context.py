@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
 from pathlib import Path
+import stat
 from typing import Iterator
 
 from repobrain_engine.hub._utils import redact_secrets, run_git
@@ -44,7 +45,7 @@ def _extract_dirty_excluded_paths(status_stdout: str) -> list[str]:
     """Return relative paths from ``git status --porcelain=v1`` that match excluded lockfiles."""
     paths: list[str] = []
     for line in status_stdout.splitlines():
-        if len(line) < 4:
+        if len(line) < 4 or line.startswith("?? "):
             continue
         raw_path = line[3:]
         if " -> " in raw_path:
@@ -55,23 +56,41 @@ def _extract_dirty_excluded_paths(status_stdout: str) -> list[str]:
     return sorted(set(paths))
 
 
-def _fingerprint_excluded_files(workspace: Path, rel_paths: list[str]) -> str:
-    """Hash working-tree and staged state of excluded lockfiles so edits are still detected."""
+def _fingerprint_extra_files(workspace: Path, status: str) -> str:
+    """Hash files omitted from git diff without including their contents in the prompt.
+
+    Stream regular files in full with bounded memory. Mark unreadable or
+    vanished files in the digest, and never open links or special files.
+    """
+    lockfiles = _extract_dirty_excluded_paths(status)
+    rel_paths = list(lockfiles)
+    if any(line.startswith("?? ") for line in status.splitlines()):
+        # Porcelain paths may be quoted or escaped. Ask Git for literal names.
+        others = run_git(
+            ["ls-files", "--others", "--exclude-standard", "-z", *_STATUS_PATHS],
+            cwd=workspace,
+            timeout=5,
+        )
+        if others.returncode != 0:
+            raise ValueError("Cannot inspect untracked files before answering.")
+        rel_paths.extend(filter(None, others.stdout.split("\x00")))
     if not rel_paths:
         return ""
     digest = hashlib.sha256()
-    staged = run_git(["ls-files", "-s", "--", *rel_paths], cwd=workspace, timeout=5)
-    if staged.returncode == 0:
-        digest.update(staged.stdout.encode("utf-8", errors="replace"))
+    if lockfiles:
+        staged = run_git(["ls-files", "-s", "--", *lockfiles], cwd=workspace, timeout=5)
+        if staged.returncode == 0:
+            digest.update(staged.stdout.encode("utf-8", errors="replace"))
+    root = workspace.resolve()
     for rel in rel_paths:
         digest.update(b"\x00path:")
         digest.update(rel.encode("utf-8", errors="replace"))
-        target = workspace / rel
-        if not target.is_file():
-            digest.update(b"\x00missing")
-            continue
-        digest.update(b"\x00content:")
+        target = root / rel
         try:
+            if not stat.S_ISREG(target.lstat().st_mode) or not target.resolve().is_relative_to(root):
+                digest.update(b"\x00skipped")
+                continue
+            digest.update(b"\x00content:")
             with target.open("rb") as fh:
                 while chunk := fh.read(65536):
                     digest.update(chunk)
@@ -140,13 +159,12 @@ def collect_working_context(workspace: Path, knowledge_head: str, head_sha: str)
         f"Working-tree status (including staged changes and untracked files):\n{_bounded(status.stdout, 3000)}\n\n"
         f"Current tracked-file diff against the knowledge commit:\n{_bounded(diff_text, 9000)}"
     )
-    excluded_paths = _extract_dirty_excluded_paths(status.stdout)
-    excluded_fp = _fingerprint_excluded_files(workspace, excluded_paths)
+    extra_fp = _fingerprint_extra_files(workspace, status.stdout)
     # Hash the full tracked diff, not just the bounded prompt: an edit past
     # the prompt window must still change the fingerprint. Only the digest
     # is kept; the patch itself is never persisted or logged.
     fp = hashlib.sha256(
-        f"{prompt}\x00{status.stdout}\x00{excluded_fp}\x00{diff_text}".encode(
+        f"{prompt}\x00{status.stdout}\x00{extra_fp}\x00{diff_text}".encode(
             "utf-8", errors="replace"
         )
     ).hexdigest()
