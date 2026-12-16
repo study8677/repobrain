@@ -73,6 +73,7 @@ _CONTRACT_HINT = re.compile(
     + r"|\w*Mapping|\w*Stub|New\w+Client|APIRouter)\s*\(",
     re.I,
 )
+_JS_EXTS = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts"}
 _WORD = r"[A-Za-z_]\w*"
 _RPC_PATH = re.compile(rf"/?((?:{_WORD}\.)*{_WORD})/({_WORD})")
 _QUOTED = r""""(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`[^`]*`"""
@@ -232,6 +233,79 @@ def _functions(
         for line in range(first, last + 1):
             owners[line] = name, definition
     return owners
+
+
+def _fetch_wrappers(
+    tokens: list[str], lines: list[int], pairs: dict[int, int]
+) -> set[str]:
+    """Name top-level `const NAME = (a, b) => fetch(a, b)` forwarders.
+
+    A name qualifies only when that definition is its sole binding in the file
+    and every other use is a plain call, so shadowing or reassignment leaves
+    calls unresolved.
+    """
+    found = {}
+    pos = 0
+    while pos < len(tokens):
+        # Jumping over each pair visits only top-level tokens.
+        i, pos = pos, pairs.get(pos, pos) + 1
+        if tokens[i] != "const" or i + 3 >= len(tokens):
+            continue
+        name = tokens[i + 1]
+        if not name.isidentifier() or tokens[i + 2 : i + 4] != ["=", "("]:
+            continue
+        close = pairs.get(i + 3)
+        if close is None or tokens[close + 1 : close + 4] != ["=>", "fetch", "("]:
+            continue
+        params = []
+        for param in _args(tokens, pairs, i + 3):
+            if not param or not param[0].isidentifier() or param[1:2] not in ([], [":"]):
+                break
+            params.append(param[0])
+        else:
+            end = pairs.get(close + 3)
+            if (
+                len(params) == 2
+                and len(set(params)) == 2
+                and end is not None
+                and _args(tokens, pairs, close + 3) == [[p] for p in params]
+                and (
+                    end + 1 == len(tokens)
+                    or tokens[end + 1] == ";"
+                    or lines[end + 1] > lines[end]
+                    and tokens[end + 1] not in (".", "?", "(", "[", "+", "-")
+                )
+            ):
+                found[name] = i + 1
+    rejected = set()
+    importing = False
+    for j, token in enumerate(tokens):
+        if token == "import" and tokens[j + 1 : j + 2] not in (["("], ["."]):
+            importing = True
+        elif importing and token[0] in "\"'`":
+            importing = False
+        before = tokens[j - 1 : j]
+        if (
+            token == "fetch"
+            and before != ["."]
+            and (
+                importing
+                or tokens[j + 1 : j + 2] != ["("]
+                or before in (["const"], ["let"], ["var"], ["function"], ["class"])
+            )
+        ):
+            # The file may rebind fetch, so a wrapper might not reach the real one.
+            return set()
+        if token not in found or j == found[token] or before in (["."], ["$"]):
+            continue
+        nxt = pairs.get(j + 1) if tokens[j + 1 : j + 2] == ["("] else None
+        if (
+            nxt is None
+            or before in (["function"], ["const"], ["let"], ["var"])
+            or tokens[nxt + 1 : nxt + 2] == ["{"]
+        ):
+            rejected.add(token)
+    return set(found) - rejected
 
 
 def _http(
@@ -446,6 +520,9 @@ def extract_relations(path: str, text: str) -> list[dict]:
     owners = None
     prefixes = {}
     class_prefix, class_end = "", -1
+    wrappers = set()
+    if ext in _JS_EXTS and "=>" in tokens:
+        wrappers = _fetch_wrappers(tokens, lines, pairs)
     for i, name in enumerate(tokens):
         if owners is not None and name == "=" and i and tokens[i - 1].isidentifier():
             stubs.pop((owners.get(lines[i]), tokens[i - 1]), None)
@@ -480,9 +557,15 @@ def extract_relations(path: str, text: str) -> list[dict]:
                     _literal(options) or _field(options, "path", "value") or None
                 )
                 continue
+        args = None
+        if name in wrappers and not receiver and tokens[i - 1 : i] != ["$"]:
+            args = _args(tokens, pairs, i + 1)
+            if len(args) == 2:
+                name = "fetch"
         if not rpc_stub and name.lower() not in _CALLS and not name.endswith("Mapping"):
             continue
-        args = _args(tokens, pairs, i + 1)
+        if args is None:
+            args = _args(tokens, pairs, i + 1)
         if not args and not rpc_stub:
             continue
         body = tokens[i + 2 : close]
@@ -536,7 +619,7 @@ def extract_relations(path: str, text: str) -> list[dict]:
             if (
                 kind == "http"
                 and role == "server"
-                and ext in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts"}
+                and ext in _JS_EXTS
                 and len(args) > 2
                 and _literal(args[0])
             ):
