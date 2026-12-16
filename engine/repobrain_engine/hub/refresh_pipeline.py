@@ -565,7 +565,11 @@ async def _refresh_pipeline_into_generation(
         # Stages 6 & 7 are independent and run concurrently.
         await _run_concurrently(_run_module_docs_stage(), _run_git_insights_stage())
 
-        if not completed("module_registry", ("map.md", "module_registry.json", "module_registry.md")):
+        if settings.RB_MODULE_DOC_TARGET_CHARS:
+            # Finalization renders the published map from each document's
+            # first line. Avoid generating a second map that it would discard.
+            finish("module_registry", "skipped")
+        elif not completed("module_registry", ("map.md", "module_registry.json", "module_registry.md")):
             t0 = time.monotonic()
             print("[8/8] Generating module map...", file=sys.stderr)
             try:

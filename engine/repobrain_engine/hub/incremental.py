@@ -740,6 +740,7 @@ def initialize_full_generation_metadata(
         atomic_write_json(generation_root / "module_registry.json", [entry.model_dump(mode="json") for entry in entries])
         from repobrain_engine.hub.storage import atomic_write_text
         atomic_write_text(generation_root / "module_registry.md", _render_module_registry_markdown(entries))
+        status.stages["module_registry"] = "success"
     status.target_head = head_sha
     atomic_write_json(generation_root / "status.json", status.model_dump(mode="json"))
     return snapshot

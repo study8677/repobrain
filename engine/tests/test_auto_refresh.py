@@ -426,3 +426,61 @@ async def test_full_refresh_rejects_colliding_module_docs_before_writing(project
     assert not any(name.startswith("RefreshModule_") for name in called_agents)
     assert not list((project / ".repobrain" / "generations").glob("*/agents/**/*.md"))
     assert read_current_pointer(project) is None
+
+
+@pytest.mark.asyncio
+async def test_compact_refresh_keeps_full_text_and_skips_map_call(project, monkeypatch):
+    from types import SimpleNamespace
+
+    from agents import Runner
+    from repobrain_engine.hub import agents
+
+    calls = []
+    summary = "Calculate a price with price()."
+    document = summary + "\n\n" + "Details. " * 500 + "End of document."
+
+    async def analyze(agent, *args, **kwargs):
+        calls.append(agent.name)
+        if agent.name.startswith("RefreshModule_"):
+            assert "800 characters" in agent.instructions
+            assert "def price()" in agent.instructions
+            return SimpleNamespace(final_output=document)
+        return SimpleNamespace(final_output="Repository conventions.")
+
+    monkeypatch.setenv("RB_MODULE_DOC_TARGET_CHARS", "800")
+    reset_settings()
+    monkeypatch.setattr(Runner, "run", analyze)
+    result = await refresh_pipeline(project)
+    assert result.overall_status == "success"
+    assert result.stages["module_registry"] == "success"
+    assert "MapAgent" not in calls
+    assert not result.warnings
+    root = knowledge_root(project)
+    assert (root / "agents/src.md").read_text(encoding="utf-8") == document
+    assert summary in (root / "map.md").read_text(encoding="utf-8")
+    assert json.loads((root / "module_registry.json").read_text())[0]["status"] == "success"
+    assert (await refresh_pipeline(project)).mode == "noop"
+
+    # An edit to the instructions also invalidates compact refresh reuse.
+    monkeypatch.setattr(agents, "_COMPACT_MODULE_TEMPLATE", agents._COMPACT_MODULE_TEMPLATE + "\n")
+    assert load_baseline(project, generation_config()) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_compact_target_is_scoped_and_controls_resume(project, full_worker):
+    from repobrain_engine.config import use_workspace_settings
+
+    default = generation_config()
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=project, text=True).strip()
+    other = project.parent / "other-settings"
+    other.mkdir()
+    (other / ".env").write_text("RB_MODULE_DOC_TARGET_CHARS=4000\n", encoding="utf-8")
+    with use_workspace_settings(other):
+        compact = generation_config()
+    assert compact != default
+    assert generation_config() == default
+    pending = create_generation(project, "compact", clone_active=False)
+    save_recovery(pending, mode="full", target_head=head, baseline_generation=None, config=compact)
+    result = await refresh_pipeline(project)
+    assert not result.resumed
+    assert full_worker[-1][0] != pending
