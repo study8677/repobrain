@@ -16,6 +16,7 @@ from repobrain_engine.hub.storage import (
     atomic_write_json,
     atomic_write_text,
     knowledge_root,
+    read_current_pointer,
 )
 
 
@@ -116,6 +117,73 @@ def test_indexed_dirty_deleted_and_untracked_overlays(shop, monkeypatch):
     doc = query_context(shop, anchors=["submitRefund"])
     assert ("api", "worker", "event") in _links(doc)
     assert next(r for r in doc["repos"] if r["id"] == "worker")["state"] == "ancestor"
+
+
+def test_indexed_and_source_only_links_agree_after_topic_rename(shop, monkeypatch):
+    refreshed = refresh_project(shop, scan_only=True)
+    assert not refreshed["partial"], refreshed
+    # The shop fixture also has legacy/main.py, which subscribes to a different topic.
+    members = ("web", "api", "worker", "legacy")
+
+    def pointers():
+        return {name: read_current_pointer(shop / name) for name in members}
+
+    baseline = pointers()
+    assert all(baseline.values())
+
+    def normalized_links(doc):
+        rows = doc["evidence"]
+        return sorted(
+            (
+                rows[edge["source"]]["repo"],
+                rows[edge["source"]]["path"],
+                rows[edge["target"]]["repo"],
+                rows[edge["target"]]["path"],
+                edge["kind"],
+                edge["key"],
+                edge["confidence"],
+            )
+            for edge in doc["links"]
+        )
+
+    def assert_links(expected, worker_state):
+        indexed = query_context(shop, anchors=["submitRefund"])
+        assert pointers() == baseline
+        with monkeypatch.context() as patch:
+            patch.setattr(context_index, "_background", lambda root, head: ({}, False))
+            fresh = query_context(shop, anchors=["submitRefund"])
+        assert pointers() == baseline
+        assert not indexed["partial"] and not fresh["partial"]
+        assert {row["id"]: row["state"] for row in indexed["repos"]} == {
+            name: worker_state if name == "worker" else "indexed" for name in members
+        }
+        assert {row["id"]: row["state"] for row in fresh["repos"]} == dict.fromkeys(
+            members, "source_only"
+        )
+        assert normalized_links(indexed) == normalized_links(fresh) == sorted(expected)
+
+    http = ("web", "entry.ts", "api", "main.py", "http", "POST /v2/refund", "candidate")
+
+    def subscriber(path):
+        return (
+            "api", "main.py", "worker", path, "event", "refund.approved.v2", "candidate"
+        )
+
+    assert_links([http, subscriber("main.py")], "indexed")
+
+    worker = shop / "worker"
+    source = worker / "main.py"
+    atomic_write_text(source, source.read_text(encoding="utf-8").replace("v2", "v3"))
+    run_git(
+        ["commit", "-qm", "rename refund topic", "--", "main.py"], cwd=worker
+    ).check_returncode()
+    assert_links([http], "ancestor")
+
+    atomic_write_text(
+        worker / "replacement.py",
+        "@bus.subscribe('refund.approved.v2')\ndef apply(): pass\n",
+    )
+    assert_links([http, subscriber("replacement.py")], "ancestor")
 
 
 def test_context_reports_staged_edits_without_using_staged_source(shop):
