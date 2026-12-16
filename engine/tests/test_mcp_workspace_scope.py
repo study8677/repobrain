@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -13,6 +14,7 @@ from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 import pytest
 
+from repobrain_engine._cli_entry import context_main
 from repobrain_engine.config import active_workspace_root, get_settings
 from repobrain_engine.hub import mcp_server, pipeline
 from repobrain_engine.hub._utils import run_git
@@ -166,6 +168,45 @@ async def test_manifest_mode_binds_get_context_to_server_manifest(tmp_path):
         assert not expanded.isError, expanded.content
         assert {h["repo"] for h in expanded.structuredContent["evidence"]} == {"api"}
     assert all(not (p / ".repobrain").exists() for p in (web, api))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("repos", "budget"),
+    [(["web", "api"], 6000), (["api"], 6000), (["web", "api"], 512)],
+    ids=["all-members", "one-member", "character-budget"],
+)
+async def test_manifest_cli_and_mcp_return_the_same_evidence(tmp_path, capsys, repos, budget):
+    projects = [_project(tmp_path, name) for name in ("web", "api")]
+    manifest = tmp_path / "shop.json"
+    atomic_write_json(manifest, {
+        "project": "shop",
+        "members": [{"id": p.name, "root": p.name} for p in projects],
+    })
+
+    argv = ["--project", str(manifest), "--anchor", "get_origin", "--budget", str(budget)]
+    for repo in repos:
+        argv.extend(("--repo", repo))
+    context_main(argv)
+    output = capsys.readouterr().out.rstrip("\n")
+    assert len(output) <= budget
+    cli = json.loads(output)
+
+    async with _session(tmp_path, "--project", str(manifest), roots=None) as client:
+        result = await client.call_tool("get_context", {
+            "anchors": ["get_origin"],
+            "repos": repos,
+            "budget": budget,
+        })
+    assert not result.isError, result.content
+    assert cli == result.structuredContent
+
+    if budget == 512:
+        assert cli["omitted"] > 0
+    else:
+        assert {hit["repo"] for hit in cli["evidence"]} == set(repos)
+        assert all(hit["path"] == "app.py" and hit["ref"] for hit in cli["evidence"])
+    assert not list(tmp_path.rglob(".repobrain"))
 
 
 @pytest.mark.asyncio
