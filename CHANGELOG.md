@@ -26,6 +26,10 @@
   returning a header such as `lines 500-499 of 1`.
 - MCP tool discovery follows `nextCursor`, so tools after the first
   `tools/list` page of a paginated server are no longer dropped.
+- Add an offline example, `docs/examples/pr_review_impact_summary.py`, that
+  turns `rb-context` JSON into a Markdown PR review impact summary. It reports
+  missing coverage metadata as unknown and reminds readers that empty impact
+  results need `--impact`.
 
 ## Engine / plugins 0.4.0 and CLI 2.1.0
 

@@ -421,3 +421,203 @@ def test_expansion_skips_changed_file_queries(shop, monkeypatch):
         "web": False,
         "api": True,
     }
+
+
+def _load_pr_review_example():
+    import importlib.util
+    from pathlib import Path
+
+    script = (
+        Path(__file__).resolve().parents[2]
+        / "docs/examples/pr_review_impact_summary.py"
+    )
+    spec = importlib.util.spec_from_file_location("pr_review_impact_summary", script)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return script, module
+
+
+def test_pr_review_impact_summary_complete_partial_omitted_and_malformed(shop):
+    import json
+    import subprocess
+    import sys
+
+    script, mod = _load_pr_review_example()
+
+    full_doc = query_context(shop, anchors=["issue_refund"], impact=True)
+    assert full_doc["impact"]
+    full_md = mod.render_impact_summary(full_doc)
+    assert "**Coverage: No omissions reported**" in full_md
+    assert str(shop) not in full_md
+    for row in full_doc["evidence"]:
+        assert row["ref"] not in full_md
+        if row.get("text"):
+            assert row["text"] not in full_md
+    for item in full_doc["impact"]:
+        target = full_doc["evidence"][item["index"]]
+        via = full_doc["evidence"][item["via"]]
+        assert (
+            f"`{target['repo']}:{target['path']}:L{target['lines'][0]}-L{target['lines'][1]}`"
+            in full_md
+        )
+        assert (
+            f"`{via['repo']}:{via['path']}:L{via['lines'][0]}-L{via['lines'][1]}`"
+            in full_md
+        )
+        assert item["confidence"] in full_md
+        assert item["reason"] in full_md
+
+    # CLI stdin/stdout smoke check on complete fixture
+    proc = subprocess.run(
+        [sys.executable, str(script)],
+        input=json.dumps(full_doc),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0
+    assert proc.stdout == full_md
+
+    # Escapes Markdown table delimiters and newlines
+    escaped_doc = {
+        **full_doc,
+        "impact": [{**full_doc["impact"][0], "reason": "a | b\nc"}],
+    }
+    assert "a \\| b c" in mod.render_impact_summary(escaped_doc)
+
+    # Omitted impact rows must visibly report limited coverage
+    omitted_doc = {**full_doc, "impact": [], "omitted_impact": 2}
+    omitted_md = mod.render_impact_summary(omitted_doc)
+    assert "**Coverage: Limited**" in omitted_md
+    assert "omitted_impact=2" in omitted_md
+    assert "does not guarantee a safe merge" in omitted_md
+
+    # Empty impact without omissions still never promises a safe merge
+    empty_md = mod.render_impact_summary({**full_doc, "impact": []})
+    assert "does not guarantee a safe merge" in empty_md
+    assert "safe to merge" not in empty_md.lower()
+
+    # Malformed index/via/schema/absolute path must be rejected
+    bad_docs = [
+        {**full_doc, "schema": "other.v1"},
+        {**full_doc, "impact": [{**full_doc["impact"][0], "index": 999}]},
+        {**full_doc, "impact": [{**full_doc["impact"][0], "via": -1}]},
+        {**full_doc, "impact": [{**full_doc["impact"][0], "index": True}]},
+        {
+            **full_doc,
+            "evidence": [
+                {**full_doc["evidence"][0], "path": "/etc/passwd"},
+                *full_doc["evidence"][1:],
+            ],
+        },
+    ]
+    for bad in bad_docs:
+        with pytest.raises(ValueError):
+            mod.render_impact_summary(bad)
+
+    bad_proc = subprocess.run(
+        [sys.executable, str(script)],
+        input=json.dumps(bad_docs[1]),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert bad_proc.returncode != 0
+
+    # Missing worker checkout reports limited coverage visibly
+    (shop / "worker").rename(shop / "missing")
+    partial_doc = query_context(shop, anchors=["issue_refund"], impact=True)
+    partial_md = mod.render_impact_summary(partial_doc)
+    assert "**Coverage: Limited**" in partial_md
+    assert "partial=true" in partial_md
+    assert "worker" in partial_md
+
+
+_COVERAGE_KEYS = (
+    "partial",
+    "repos",
+    "omitted",
+    "omitted_links",
+    "omitted_impact",
+    "link_limit_reached",
+)
+
+
+def test_pr_review_impact_summary_reports_only_what_input_establishes(shop):
+    _, mod = _load_pr_review_example()
+
+    # Reviewer case: no coverage metadata at all must not read as verified.
+    bare_md = mod.render_impact_summary(
+        {"schema": "context.v1", "evidence": [], "impact": []}
+    )
+    assert "**Coverage: Unknown**" in bare_md
+    assert "Complete" not in bare_md
+    assert "verified" not in bare_md.lower()
+    for key in _COVERAGE_KEYS:
+        assert f"`{key}`" in bare_md
+
+    full_doc = query_context(shop, anchors=["issue_refund"], impact=True)
+    full_md = mod.render_impact_summary(full_doc)
+    assert "**Coverage: No omissions reported**" in full_md
+    assert "Complete" not in full_md
+    assert "all scoped repositories verified" not in full_md
+    assert "checked: api, legacy, web, worker." in full_md
+
+    # Missing and null coverage fields are unknown, never assumed clean.
+    for key in _COVERAGE_KEYS:
+        missing = {k: v for k, v in full_doc.items() if k != key}
+        for doc in (missing, {**full_doc, key: None}):
+            md = mod.render_impact_summary(doc)
+            assert "**Coverage: Unknown**" in md, key
+            assert f"`{key}`" in md, key
+
+    # Valid falsy values are reports, not gaps in the metadata.
+    clean = {
+        **full_doc,
+        "partial": False,
+        "link_limit_reached": False,
+        "omitted": 0,
+        "omitted_links": 0,
+        "omitted_impact": 0,
+    }
+    assert "**Coverage: No omissions reported**" in mod.render_impact_summary(clean)
+
+    # Repository metadata that names nothing checkable is unknown.
+    for repos in ([], [{}], [{"id": "api"}], [{"id": "", "state": "indexed"}]):
+        md = mod.render_impact_summary({**full_doc, "repos": repos})
+        assert "**Coverage: Unknown**" in md, repos
+    assert "Coverage: Limited" in mod.render_impact_summary(
+        {**full_doc, "repos": [{"id": "api", "state": "unavailable"}]}
+    )
+
+    # Wrong types are rejected rather than coerced.
+    bad = [
+        *({"partial": v} for v in ("", 0, "false", [])),
+        *({"link_limit_reached": v} for v in ("", 0, "false")),
+        *({key: v} for key in ("omitted", "omitted_links", "omitted_impact")
+          for v in ("", False, True, -1, "0", 1.5)),
+        {"repos": "api"},
+        {"repos": {}},
+        {"repos": ["api"]},
+    ]
+    for override in bad:
+        with pytest.raises(ValueError):
+            mod.render_impact_summary({**full_doc, **override})
+
+
+def test_pr_review_impact_summary_empty_impact_reminds_to_enable_impact(shop):
+    _, mod = _load_pr_review_example()
+
+    without = query_context(shop, anchors=["issue_refund"])
+    assert without["impact"] == []
+    md = mod.render_impact_summary(without)
+    assert "| Target |" not in md
+    assert "--impact" in md
+    assert "does not guarantee a safe merge" in md
+
+    with_impact = query_context(shop, anchors=["issue_refund"], impact=True)
+    assert len(with_impact["impact"]) == 2
+    md = mod.render_impact_summary(with_impact)
+    assert sum(line.startswith("| `") for line in md.splitlines()) == 2
+    assert "--impact" not in md
