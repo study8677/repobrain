@@ -206,10 +206,16 @@ def find_recovery(workspace: Path, *, target_head: str,
 
 
 def ensure_publishable(workspace: Path, root: Path, target_head: str) -> None:
-    """Invalidate a candidate if source changed while the model was running."""
+    """Require a readable generation and unchanged sources before switching readers."""
     from repobrain_engine.hub.incremental import ensure_clean_worktree, get_head_sha
 
     try:
+        config = read_json_object(root / "refresh_config.json")
+        if config is None:
+            raise RuntimeError("Missing refresh configuration for candidate generation.")
+        pointer = {"generation": root.name, "head_sha": target_head}
+        if load_baseline(workspace, config, pointer=pointer)[0] is None:
+            raise RuntimeError("Candidate generation is incomplete or incompatible.")
         ensure_clean_worktree(workspace)
         if get_head_sha(workspace) != target_head:
             raise RuntimeError("HEAD changed during refresh; run `rb-refresh` again.")

@@ -526,21 +526,23 @@ def _merge_tiny_groups(
     if not tiny:
         return groups
 
-    # Merge tiny groups into a single "misc" group, or append to smallest large group
-    merged_files: list[SourceFile] = []
-    for g in tiny:
-        merged_files.extend(g.files)
-
+    merged_files = [f for group in tiny for f in group.files]
     if large:
-        # Find smallest large group that can absorb
         smallest = min(large, key=lambda g: g.total_effective_tokens)
-        if smallest.total_effective_tokens + sum(f.effective_tokens for f in merged_files) <= token_budget:
-            for f in merged_files:
-                smallest.add(f)
+        combined = _chunk_files(smallest.name, smallest.files + merged_files, token_budget)
+        if len(combined) == 1:
+            large[large.index(smallest)] = combined[0]
             return large
 
-    # Otherwise create a misc group
-    large.append(_make_group("misc", merged_files))
+    # A full group may already use "misc" as its artifact name.
+    used_names = {group.name for group in large}
+    suffix = 0
+    for group in _chunk_files("misc", merged_files, token_budget):
+        while group.name in used_names:
+            suffix += 1
+            group.name = f"misc_{suffix}"
+        used_names.add(group.name)
+        large.append(group)
     return large
 
 
