@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Render an offline Markdown PR review impact summary from context.v1 JSON."""
+"""Render an offline Markdown PR review impact summary from context.v1 JSON.
+
+Usage:
+    rb-context --anchor SYMBOL --impact | python docs/examples/pr_review_impact_summary.py
+
+The coverage line only repeats what the input reports. Missing coverage fields are
+shown as unknown, and empty impact results may mean --impact was not enabled.
+"""
 
 from __future__ import annotations
 
@@ -60,11 +67,99 @@ def _format_location(loc: dict[str, Any]) -> str:
     return _escape_cell(f"{loc['repo']}:{loc['path']}:L{loc['start']}-L{loc['end']}")
 
 
-def _non_negative_int(doc: dict[str, Any], key: str) -> int:
-    value = doc.get(key, 0)
+def _optional_bool(doc: dict[str, Any], key: str) -> bool | None:
+    """Return a coverage flag, or None when the input does not report it."""
+    value = doc.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, bool):
+        raise ValueError(f"Field {key!r} must be true or false.")
+    return value
+
+
+def _optional_count(doc: dict[str, Any], key: str) -> int | None:
+    """Return an omission count, or None when the input does not report it."""
+    value = doc.get(key)
+    if value is None:
+        return None
     if not _is_int(value) or value < 0:
         raise ValueError(f"Field {key!r} must be a non-negative integer.")
     return value
+
+
+_UNAVAILABLE_STATES = {"unavailable", "missing", "error"}
+_CHECKED_STATES = {"indexed", "ancestor", "source_only"}
+_COUNT_FIELDS = (
+    ("omitted", "evidence item(s)"),
+    ("omitted_links", "link(s)"),
+    ("omitted_impact", "impact row(s)"),
+)
+
+
+def _coverage(doc: dict[str, Any], evidence: list[Any]) -> tuple[list[str], list[str], list[str]]:
+    """Split the input's coverage metadata into limits, unknowns and checked repositories.
+
+    Only what the document states is reported. A missing or null field is unknown,
+    never assumed to be clean.
+    """
+    limits: list[str] = []
+    unknown: list[str] = []
+
+    partial = _optional_bool(doc, "partial")
+    if partial is None:
+        unknown.append("`partial` is not reported.")
+    elif partial:
+        limits.append("Partial workspace coverage (`partial=true`).")
+
+    repos = doc.get("repos")
+    checked: list[str] = []
+    unavailable: list[str] = []
+    unstated: list[str] = []
+    if repos is None:
+        unknown.append("Repository metadata (`repos`) is missing; checked repositories are unknown.")
+    elif not isinstance(repos, list):
+        raise ValueError("Field 'repos' must be a list.")
+    elif not repos:
+        unknown.append("`repos` lists no repositories; checked repositories are unknown.")
+    for entry in repos or []:
+        if not isinstance(entry, dict):
+            raise ValueError("Each 'repos' entry must be an object.")
+        repo_id = entry.get("id")
+        label = _escape_cell(repo_id) if isinstance(repo_id, str) and repo_id.strip() else "unknown"
+        state = entry.get("state")
+        if state in _UNAVAILABLE_STATES or "error" in entry:
+            unavailable.append(label)
+        elif label == "unknown" or state not in _CHECKED_STATES:
+            unstated.append(label)
+        else:
+            checked.append(label)
+    if unavailable:
+        limits.append(f"Unavailable repositories: {', '.join(unavailable)}.")
+    if unstated:
+        unknown.append(
+            "Repositories without a recognised `id` and `state`: "
+            f"{', '.join(unstated)}."
+        )
+
+    for key, noun in _COUNT_FIELDS:
+        count = _optional_count(doc, key)
+        if count is None:
+            unknown.append(f"`{key}` is not reported.")
+        elif count:
+            limits.append(f"{count} {noun} omitted due to budget (`{key}={count}`).")
+
+    link_limit = _optional_bool(doc, "link_limit_reached")
+    if link_limit is None:
+        unknown.append("`link_limit_reached` is not reported.")
+    elif link_limit:
+        limits.append("Graph traversal stopped early (`link_limit_reached=true`).")
+
+    gaps = sum(1 for item in evidence if isinstance(item, dict) and item.get("gap"))
+    if gaps:
+        limits.append(
+            f"{gaps} evidence item(s) report a `gap` (no counterpart verified in scope)."
+        )
+    return limits, unknown, checked
 
 
 def render_impact_summary(doc: dict[str, Any]) -> str:
@@ -77,24 +172,7 @@ def render_impact_summary(doc: dict[str, Any]) -> str:
     if not isinstance(evidence, list) or not isinstance(impact, list):
         raise ValueError("context.v1 document must contain 'evidence' and 'impact' lists.")
 
-    partial = bool(doc.get("partial", False))
-    omitted = _non_negative_int(doc, "omitted")
-    omitted_impact = _non_negative_int(doc, "omitted_impact")
-    link_limit_reached = bool(doc.get("link_limit_reached", False))
-
-    repos = doc.get("repos", [])
-    if not isinstance(repos, list):
-        raise ValueError("Field 'repos' must be a list.")
-    unavailable_repos: list[str] = []
-    for entry in repos:
-        if not isinstance(entry, dict):
-            raise ValueError("Each 'repos' entry must be an object.")
-        state = entry.get("state")
-        if state in {"unavailable", "missing", "error"} or "error" in entry:
-            repo_id = entry.get("id")
-            unavailable_repos.append(
-                _escape_cell(repo_id) if isinstance(repo_id, str) and repo_id else "unknown"
-            )
+    limits, unknown, checked = _coverage(doc, evidence)
 
     resolved_rows: list[tuple[dict[str, Any], dict[str, Any], str, str]] = []
     for row in impact:
@@ -110,31 +188,22 @@ def render_impact_summary(doc: dict[str, Any]) -> str:
             raise ValueError("Impact row is missing a valid 'reason'.")
         resolved_rows.append((target, via, confidence, reason))
 
-    limitations: list[str] = []
-    if partial:
-        limitations.append("Partial workspace coverage (`partial=true`).")
-    if unavailable_repos:
-        limitations.append(
-            f"Unavailable repositories: {', '.join(unavailable_repos)}."
-        )
-    if omitted_impact > 0:
-        limitations.append(
-            f"{omitted_impact} impact row(s) omitted due to budget (`omitted_impact={omitted_impact}`)."
-        )
-    if omitted > 0:
-        limitations.append(
-            f"{omitted} evidence item(s) omitted due to budget (`omitted={omitted}`)."
-        )
-    if link_limit_reached:
-        limitations.append("Graph traversal stopped early (`link_limit_reached=true`).")
-
     out: list[str] = ["## PR Review Impact Summary", ""]
-    if limitations:
+    if limits:
         out.append("**Coverage: Limited**")
-        for note in limitations:
-            out.append(f"- {note}")
+    elif unknown:
+        out.append("**Coverage: Unknown** (the input does not report full coverage metadata)")
     else:
-        out.append("**Coverage: Complete** (all scoped repositories verified; 0 omitted impact rows)")
+        out.append("**Coverage: No omissions reported**")
+    for note in limits + unknown:
+        out.append(f"- {note}")
+    if checked:
+        out.append(f"- Repositories reported as checked: {', '.join(checked)}.")
+    if not limits and not unknown:
+        out.append(
+            "- Based only on this input's `partial`, `repos`, `omitted*` and "
+            "`link_limit_reached` fields."
+        )
 
     out.append("")
     if resolved_rows:
@@ -148,6 +217,9 @@ def render_impact_summary(doc: dict[str, Any]) -> str:
     else:
         out.append(
             "No downstream impact candidates were reported. "
+            "Impact rows are only produced when the context query enables impact "
+            "tracing (`rb-context --impact`, or `impact: true` over MCP); check that "
+            "it was enabled. "
             "This does not guarantee a safe merge; review callers and unindexed consumers manually."
         )
     return "\n".join(out) + "\n"
