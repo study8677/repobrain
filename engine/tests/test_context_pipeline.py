@@ -1,6 +1,8 @@
 """Exercise real Git worktrees and the public context command without a provider."""
 
 import json
+import shutil
+import subprocess
 
 import pytest
 
@@ -705,3 +707,41 @@ def test_pr_review_impact_summary_empty_impact_reminds_to_enable_impact(shop):
     md = mod.render_impact_summary(with_impact)
     assert sum(line.startswith("| `") for line in md.splitlines()) == 2
     assert "--impact" not in md
+
+
+def test_ripgrep_literal_search_on_eligible_checkout_files(tmp_path, commit_workspace):
+    rg = shutil.which("rg")
+    if rg is None:
+        pytest.skip("ripgrep is not installed")
+    for name in ("web", "api"):
+        root = tmp_path / name
+        atomic_write_text(root / "tracked.py", "# Needle A+B\n")
+        atomic_write_text(root / "space name.py", "# needle a+b\n")
+        commit_workspace(root)
+        atomic_write_text(root / ".gitignore", "tracked.py\nignored.py\n")
+        atomic_write_text(root / "untracked.py", "# NEEDLE A+B\n")
+        atomic_write_text(root / "ignored.py", "# Needle A+B\n")
+        atomic_write_text(root / ".repobrain/local.py", "# Needle A+B\n")
+        for anchor in ("needle", "A+B"):
+            checkout = context_index.load_checkout(name, root, [anchor])
+            expected = {"tracked.py", "space name.py", "untracked.py"}
+            assert set(checkout.matches) == expected
+            # Default rg honors ignore rules even for previously tracked files.
+            raw = subprocess.run(
+                [rg, "--files-with-matches", "--null", "--fixed-strings",
+                 "--ignore-case", "--", anchor, "."],
+                cwd=root, capture_output=True, text=True, check=False,
+            )
+            assert raw.returncode in (0, 1), raw.stderr
+            raw_paths = {p.removeprefix("./") for p in raw.stdout.split("\0") if p}
+            assert raw_paths & checkout.files == expected - {"tracked.py"}
+            # Explicit eligible files bypass rg's traversal ignore rules.
+            paths = sorted(p for p in checkout.files if context_index.read_source(root, p) is not None)
+            result = subprocess.run(
+                [rg, "--files-with-matches", "--null", "--fixed-strings",
+                 "--ignore-case", "--", anchor, *paths],
+                cwd=root, capture_output=True, text=True, check=False,
+            )
+            assert result.returncode in (0, 1), result.stderr
+            actual = {p.removeprefix("./") for p in result.stdout.split("\0") if p}
+            assert actual == expected
