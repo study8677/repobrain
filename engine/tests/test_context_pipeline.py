@@ -75,6 +75,22 @@ def test_query_is_read_only_and_expansion_validates_current_source(shop):
         query_context(shop, expand=refs)
 
 
+def test_anchor_supplies_terms_for_a_question_in_another_language(shop):
+    task = "退款通过后谁负责入账？"
+    assert query_context(shop, task=task)["evidence"] == []
+
+    doc = query_context(shop, task=task, anchors=["submitRefund"])
+    assert _links(doc) == {("web", "api", "http"), ("api", "worker", "event")}
+    assert all(e["confidence"] == "candidate" for e in doc["links"])
+    assert "legacy" not in {row["repo"] for row in doc["evidence"]}
+    assert all(r["state"] == "source_only" for r in doc["repos"])
+    assert _links(query_context(shop, anchors=["/v2/refund"])) == _links(doc)
+
+    downstream = query_context(shop, anchors=["gateway.credit"])
+    assert {row["repo"] for row in downstream["evidence"]} == {"worker"}
+    assert downstream["links"] == []
+
+
 def test_indexed_dirty_deleted_and_untracked_overlays(shop, monkeypatch):
     result = refresh_project(shop, scan_only=True)
     assert not result["partial"], result
