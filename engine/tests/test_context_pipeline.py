@@ -7,7 +7,7 @@ import pytest
 from repobrain_engine import _cli_entry
 from repobrain_engine.hub import context_index
 from repobrain_engine.hub._utils import run_git
-from repobrain_engine.hub.context_pipeline import query_context
+from repobrain_engine.hub.context_pipeline import _pack, _size, query_context
 from repobrain_engine.hub.project_pipeline import (
     project_status,
     refresh_project,
@@ -705,3 +705,64 @@ def test_pr_review_impact_summary_empty_impact_reminds_to_enable_impact(shop):
     md = mod.render_impact_summary(with_impact)
     assert sum(line.startswith("| `") for line in md.splitlines()) == 2
     assert "--impact" not in md
+
+
+def _compact_status(rows):
+    """Opt-in test prototype: retain IDs, revisions and non-default states."""
+    defaults = dict(state="source_only", knowledge_head=None, dirty=False,
+                    scan_only=False, skipped=0)
+    return {
+        "selected": len(rows),
+        "defaults": defaults,
+        "members": [
+            {key: value for key, value in row.items()
+             if key not in defaults or value != defaults[key]}
+            for row in rows
+        ],
+    }
+
+
+def test_compact_status_preserves_exceptions_and_evidence_budget(tmp_path):
+    rows = [
+        context_index.Checkout(
+            f"service-{i:02d}", tmp_path / str(i), f"{i:040x}",
+            set(), False, {}, False,
+        ).metadata()
+        for i in range(39)
+    ]
+    rows[1]["dirty"] = True
+    rows[2].update(state="ancestor", knowledge_head="a" * 40)
+    rows[3]["skipped"] = 2
+    rows.append(dict(id="worker", state="unavailable", error="Missing checkout"))
+    out = dict(schema="context.v1", partial=True, repos=rows, matches=4,
+               link_limit_reached=False)
+    items = [
+        dict(repo=rows[i]["id"], path="entry.py", lines=[1, 1],
+             kind="source", ref=f"example-{i}", text="def run(): pass")
+        for i in range(4)
+    ]
+    links = [
+        dict(source=0, target=1, kind="http", key="GET /one", confidence="candidate"),
+        dict(source=2, target=3, kind="http", key="GET /two", confidence="candidate"),
+    ]
+    with pytest.raises(ValueError, match="Budget too small"):
+        _pack(dict(out), items, links, [], 6000)
+    full = _pack(dict(out), items, links, [], 16000)
+    assert _size(full) <= 16000
+    assert len(full["evidence"]) == 4 and len(full["links"]) == 2
+    compact = _compact_status(rows)
+    decoded = [
+        {**compact["defaults"], **row} for row in compact["members"]
+    ]
+    for original, restored in zip(rows, decoded):
+        assert all(restored[k] == v for k, v in original.items())
+    assert compact["selected"] == 40
+    assert compact["members"][-1]["state"] == "unavailable"
+    packed = _pack({**out, "repos": compact}, items, links, [], 6000)
+    assert packed["partial"]
+    assert len(packed["evidence"]) == 4 and len(packed["links"]) == 2
+    assert _size(packed) <= 6000 < _size(full)
+    # Oversized exception details must fail explicitly, not disappear.
+    oversized = _compact_status([dict(rows[-1], error="x" * 7000)])
+    with pytest.raises(ValueError, match="Budget too small"):
+        _pack({**out, "repos": oversized}, items, links, [], 6000)
