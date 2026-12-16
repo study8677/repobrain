@@ -8,6 +8,7 @@ from repobrain_engine import _cli_entry
 from repobrain_engine.hub import context_index
 from repobrain_engine.hub._utils import run_git
 from repobrain_engine.hub.context_pipeline import query_context
+from repobrain_engine.hub.project_scope import resolve_scope
 from repobrain_engine.hub.project_pipeline import (
     project_status,
     refresh_project,
@@ -705,3 +706,81 @@ def test_pr_review_impact_summary_empty_impact_reminds_to_enable_impact(shop):
     md = mod.render_impact_summary(with_impact)
     assert sum(line.startswith("| `") for line in md.splitlines()) == 2
     assert "--impact" not in md
+
+
+def _manifest_consumers(workspace, package, repos=None):
+    """Test-local prototype: exact root manifest declarations, not runtime imports."""
+    producers = []
+    consumers = []
+    for repo, root in resolve_scope(workspace, repos=repos).items():
+        text = context_index.read_source(root, "package.json")
+        if text is None:
+            continue
+        manifest = json.loads(text)
+        if manifest.get("name") == package:
+            producers.append((repo, "package.json"))
+        for section in ("dependencies", "devDependencies"):
+            if package in manifest.get(section, {}):
+                consumers.append((repo, "package.json", section))
+    return {
+        "producers": sorted(producers),
+        "consumers": sorted(consumers),
+        "ambiguous": len(producers) > 1,
+    }
+
+
+def test_npm_manifest_consumers_respect_exact_names_and_project_scope(
+    tmp_path, commit_workspace
+):
+    package = "@shop/refunds"
+    manifests = {
+        "payments-client": {"name": package},
+        "web": {"name": "web", "dependencies": {package: "^1.0.0"}},
+        "test-tools": {"name": "test-tools", "devDependencies": {package: "^1.0.0"}},
+        "refunds": {"name": "@shop/refunds-extra", "dependencies": {
+            "@shop/refunds-extra": "^1.0.0"
+        }},
+    }
+    for repo, manifest in manifests.items():
+        atomic_write_json(tmp_path / repo / "package.json", manifest)
+        if repo == "refunds":
+            atomic_write_text(tmp_path / repo / "README.md", package)
+            atomic_write_json(tmp_path / repo / "package-lock.json", {
+                "packages": {"node_modules/" + package: {"version": "1.0.0"}}
+            })
+        commit_workspace(tmp_path / repo)
+    atomic_write_json(
+        tmp_path / ".repobrain/project.json",
+        dict(project="shop", members=[dict(id=n, root=n) for n in manifests]),
+    )
+
+    result = _manifest_consumers(tmp_path, package)
+    assert result == {
+        "producers": [("payments-client", "package.json")],
+        "consumers": [
+            ("test-tools", "package.json", "devDependencies"),
+            ("web", "package.json", "dependencies"),
+        ],
+        "ambiguous": False,
+    }
+    assert _manifest_consumers(tmp_path, package, repos=["refunds"]) == {
+        "producers": [], "consumers": [], "ambiguous": False,
+    }
+    assert _manifest_consumers(
+        tmp_path, package, repos=["payments-client", "web"]
+    ) == {
+        "producers": [("payments-client", "package.json")],
+        "consumers": [("web", "package.json", "dependencies")],
+        "ambiguous": False,
+    }
+
+    atomic_write_json(tmp_path / "refunds/package.json", {"name": package})
+    result = _manifest_consumers(tmp_path, package)
+    assert result["ambiguous"]
+    assert result["producers"] == [
+        ("payments-client", "package.json"), ("refunds", "package.json"),
+    ]
+    assert result["consumers"] == [
+        ("test-tools", "package.json", "devDependencies"),
+        ("web", "package.json", "dependencies"),
+    ]
