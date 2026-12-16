@@ -664,3 +664,126 @@ def test_scoped_bounds_are_validated(seeds, hops, limit):
         scoped_links(
             _rows("a", "a.ts", "fetch('/a')"), seeds, max_hops=hops, limit=limit
         )
+
+
+# Synthetic gateway rules. Line numbers matter: they are the routing evidence.
+_GATEWAY_RULES = """\
+# synthetic gateway rules: METHOD public-path -> service METHOD internal-path
+POST /gateway/refund -> payments POST /internal/payment/refund
+POST /gateway/dispute -> payments POST /internal/payment/dispute
+POST /gateway/void -> payments POST /internal/payment/void
+POST /gateway/void -> ledger POST /internal/payment/void
+"""
+_CLIENT = "export const refund = () => fetch('/gateway/refund', {method: 'POST'});"
+_SERVER = '@app.post("/internal/payment/refund")\ndef refund(): pass\n'
+
+
+def _rule_matches(key):
+    """Return (line, service, internal key) for rules whose public side equals key."""
+    found = []
+    for number, line in enumerate(_GATEWAY_RULES.splitlines(), 1):
+        public, arrow, internal = line.partition(" -> ")
+        if arrow and public == key:
+            service, target = internal.split(" ", 1)
+            found.append((number, service, target))
+    return found
+
+
+def _routed_links(records):
+    """Rewrite clients whose own key equals a rule's public side, then link in-service.
+
+    Returns (links, rule_lines). Method and path come from each client's key, so a
+    GET, suffix-only or unmapped client is skipped, as is one with conflicting rules.
+    """
+    links, rule_lines = [], []
+    for i, row in enumerate(records):
+        matches = _rule_matches(row["key"]) if row["role"] == "client" else []
+        if len({(service, target) for _, service, target in matches}) != 1:
+            continue
+        number, service, target = matches[0]
+        # Linking works on a subset, so map indexes back to the original records.
+        kept = [i] + [
+            j
+            for j, other in enumerate(records)
+            if other["role"] != "client" and other["repo"] == service
+        ]
+        scoped = [dict(records[i], key=target)] + [records[j] for j in kept[1:]]
+        links += [
+            dict(link, source=kept[link["source"]], target=kept[link["target"]])
+            for link in link_relations(scoped)
+        ]
+        rule_lines.append(number)
+    return links, rule_lines
+
+
+@pytest.fixture
+def gateway_records():
+    return [
+        *_rows("web", "src/refund.ts", _CLIENT),
+        *_rows("payments", "src/api.py", _SERVER),
+        *_rows("ledger", "src/api.py", _SERVER),
+    ]
+
+
+def test_raw_gateway_and_internal_paths_do_not_link(gateway_records):
+    assert gateway_records[0]["key"] == "POST /gateway/refund"
+    assert gateway_records[1]["key"] == "POST /internal/payment/refund"
+    assert link_relations(gateway_records) == []
+
+
+def test_unscoped_internal_path_is_ambiguous_across_services(gateway_records):
+    rewritten = [dict(gateway_records[0], key="POST /internal/payment/refund")]
+    links = link_relations([*rewritten, *gateway_records[1:]])
+    assert {link["target"] for link in links} == {1, 2}
+    assert {link["confidence"] for link in links} == {"ambiguous"}
+
+
+def test_explicit_rule_selects_only_payments_and_keeps_both_locations(
+    gateway_records,
+):
+    links, rule_lines = _routed_links(gateway_records)
+    assert rule_lines == [2]  # POST /gateway/refund -> payments (line 2)
+    assert len(links) == 1
+    link = links[0]
+    assert (link["source"], link["key"]) == (0, "POST /internal/payment/refund")
+    # link_relations only sees the rewritten key; the routing proof is the rule line.
+    assert (link["confidence"], link["reason"]) == (
+        "candidate",
+        "Same method and path; service routing unverified",
+    )
+    client, server = gateway_records[link["source"]], gateway_records[link["target"]]
+    assert (client["repo"], client["path"], client["line"]) == (
+        "web",
+        "src/refund.ts",
+        1,
+    )
+    assert (server["repo"], server["path"], server["line"]) == (
+        "payments",
+        "src/api.py",
+        1,
+    )
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "fetch('/gateway/refund')",  # GET: rule exists only for POST
+        "fetch('/other/gateway/refund', {method: 'POST'})",  # suffix-only match
+        "fetch('/gateway/unmapped', {method: 'POST'})",  # no rule
+        "fetch('/gateway/void', {method: 'POST'})",  # conflicting rules
+    ],
+)
+def test_unmatched_or_conflicting_client_produces_no_verified_route(
+    gateway_records, snippet
+):
+    records = [*_rows("web", "src/c.ts", snippet), *gateway_records[1:]]
+    assert records[0]["role"] == "client"
+    assert _routed_links(records) == ([], [])
+
+
+def test_conflicting_rules_are_the_reason_void_stays_unresolved():
+    matches = _rule_matches("POST /gateway/void")
+    assert [(line, service) for line, service, _ in matches] == [
+        (4, "payments"),
+        (5, "ledger"),
+    ]
