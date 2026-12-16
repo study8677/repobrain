@@ -69,3 +69,70 @@ async def test_no_knowledge_skips_routing(tmp_path, settings, monkeypatch):
         pytest.fail('No model call is needed without knowledge documents')
     monkeypatch.setattr('repobrain_engine.hub.host_runner.run_host_text_generation', unexpected)
     assert await _build_host_runner_agent_context(tmp_path, '权限检查', settings) == ''
+
+
+@pytest.mark.asyncio
+async def test_large_map_routes_by_late_group_summary(tmp_path, settings, monkeypatch):
+    from repobrain_engine.hub.incremental_artifacts import render_incremental_map
+
+    root = tmp_path / ".repobrain"
+    docs = root / "agents" / "shop"
+    docs.mkdir(parents=True)
+    groups = {}
+    for i in range(205):
+        key = f"group_{i:03}"
+        label = f"shop/{key}.md"
+        summary = "退货入账" if i == 204 else f"Inventory {i}"
+        (docs / f"{key}.md").write_text(
+            summary + " details" * 45 + "\n" + f"Body {i}!", encoding="utf-8"
+        )
+        groups[key] = dict(module="shop", group_name=key, artifact_path=f"agents/{label}",
+                           files=[f"shop/{key}.py"])
+    render_incremental_map(root, {"groups": groups})
+    original = (root / "map.md").read_bytes()
+    assert "退货入账" not in original.decode("utf-8")[:20_000]
+
+    prompts = []
+
+    def route(**kwargs):
+        prompts.append(kwargs["prompt"])
+        return json.dumps({"answer": "Refunds", "sources": ["shop/group_204.md"], "limitations": []})
+
+    monkeypatch.setattr("repobrain_engine.hub.host_runner.run_host_text_generation", route)
+    context = await _build_host_runner_agent_context(tmp_path, "Who credits refunds?", settings)
+    assert len(prompts) == 1
+    view = prompts[0].split("## .repobrain/map.md\n\n", 1)[1]
+    assert len(view) <= 20_000
+    assert "Body " not in view
+    assert "`shop/group_204.md` 退货入账" in view
+    for key in groups:
+        assert view.count(f"`shop/{key}.md`") == 1
+    assert "Body 204!" in context and "Body 0!" not in context
+    assert (root / "map.md").read_bytes() == original
+
+
+@pytest.mark.parametrize("index", [None, "{", "[]", "[null]", '[{"artifact_path":"../bad.md"}]'])
+def test_large_unstructured_map_marks_partial_view(knowledge, index):
+    from repobrain_engine.hub.ask_context import _host_routing_map, _iter_agent_docs
+
+    root = knowledge / ".repobrain"
+    (root / "map.md").write_text("legacy " * 4000, encoding="utf-8")
+    if index is not None:
+        (root / "map_entries.json").write_text(index, encoding="utf-8")
+    view = _host_routing_map(root, dict(_iter_agent_docs(root / "agents")))
+    assert view.startswith("legacy ")
+    assert "partial map" in view
+    assert len(view) <= 20_000
+
+
+@pytest.mark.parametrize("bad_label", ["agents/aaa.md", "agents/../outside.md", "audit.md"])
+def test_duplicate_and_foreign_index_paths_are_not_used(knowledge, bad_label):
+    from repobrain_engine.hub.ask_context import _host_routing_map, _iter_agent_docs
+
+    root = knowledge / ".repobrain"
+    (root / "map.md").write_text("legacy " * 4000, encoding="utf-8")
+    entries = [{"artifact_path": name, "summary": "UNTRUSTED ROW"}
+               for name in ("agents/aaa.md", "agents/security/auth.md", bad_label)]
+    (root / "map_entries.json").write_text(json.dumps(entries), encoding="utf-8")
+    view = _host_routing_map(root, dict(_iter_agent_docs(root / "agents")))
+    assert "partial map" in view and "UNTRUSTED ROW" not in view

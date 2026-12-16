@@ -25,6 +25,61 @@ def _iter_agent_docs(agents_dir: Path) -> list[tuple[str, Path]]:
     return docs
 
 
+_HOST_MAP_LIMIT = 20_000
+
+
+def _host_routing_map(root: Path, documents: dict[str, Path]) -> str:
+    """Give each group summary space when the published map exceeds the host budget."""
+    path = root / "map.md"
+    if not path.is_file():
+        return ""
+    try:
+        with path.open(encoding="utf-8") as stream:
+            text = stream.read(_HOST_MAP_LIMIT + 1)
+    except (OSError, UnicodeError) as exc:
+        logger.warning("ask: could not read module map (%s)", type(exc).__name__)
+        return ""
+    if len(text) <= _HOST_MAP_LIMIT:
+        return text
+
+    # Published generations pair the full Markdown file list with structured
+    # entries. Only match against the existing inventory. Never open paths
+    # supplied by the index or extend the set of model-selectable labels.
+    index = root / "map_entries.json"
+    if not index.is_symlink() and index.is_file() and documents:
+        try:
+            entries = json.loads(index.read_text(encoding="utf-8"))
+            if not isinstance(entries, list) or len(entries) != len(documents):
+                raise ValueError("incomplete index")
+            summaries = {}
+            for entry in entries:
+                artifact = entry["artifact_path"]
+                summary = entry["summary"]
+                if not isinstance(artifact, str) or not isinstance(summary, str):
+                    raise ValueError("invalid index row")
+                label = artifact.removeprefix("agents/")
+                if not artifact.startswith("agents/") or label not in documents or label in summaries:
+                    raise ValueError("unexpected document label")
+                summaries[label] = " ".join(summary.split())
+            prefixes = [f"- `{label}` " for label in documents]
+            available = _HOST_MAP_LIMIT - sum(len(prefix) + 1 for prefix in prefixes)
+            share = available // len(documents)
+            if share >= 1:
+                rows = []
+                for label, prefix in zip(documents, prefixes):
+                    summary = summaries[label]
+                    if len(summary) > share:
+                        summary = summary[:share - 1] + "…"
+                    rows.append(prefix + summary)
+                return "\n".join(rows)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logger.warning("ask: could not use routing index (%s)", type(exc).__name__)
+
+    # Older installations and hand-authored maps may lack structured entries.
+    note = "\n[RepoBrain: partial map. Consult the document inventory for other groups.]"
+    return text[:_HOST_MAP_LIMIT - len(note)] + note
+
+
 def _structured_artifacts_available(workspace: Path) -> bool:
     """Return whether agent.md routing and knowledge artifacts exist."""
     rb_dir = knowledge_root(workspace)
