@@ -22,6 +22,7 @@ from repobrain_engine.hub.ask_context import (  # noqa: F401
     _count_commit_lag,
     _get_refresh_commit_lag,
     _is_structure_query,
+    _host_routing_map,
     _iter_agent_docs,
     _load_degraded_status_modules,
     _load_project_context,
@@ -374,18 +375,11 @@ async def _build_host_runner_agent_context(workspace: Path, question: str, setti
     agents_dir = rb_dir / "agents"
     parts: list[str] = []
 
-    map_path = rb_dir / "map.md"
-    if map_path.is_file():
-        try:
-            map_text = map_path.read_text(encoding="utf-8")[:20_000]
-            parts.append("## .repobrain/map.md\n\n" + map_text)
-        except OSError:
-            pass
+    documents = dict(_iter_agent_docs(agents_dir)) if agents_dir.is_dir() else {}
+    map_text = _host_routing_map(rb_dir, documents)
+    if map_text:
+        parts.append("## .repobrain/map.md\n\n" + map_text)
 
-    if not agents_dir.is_dir():
-        return "\n\n".join(parts)
-
-    documents = dict(_iter_agent_docs(agents_dir))
     if not documents:
         return "\n\n".join(parts)
 
