@@ -526,6 +526,107 @@ def test_conflicting_brokers_never_create_a_cross_domain_link():
     assert link_relations(records) == []
 
 
+@pytest.fixture
+def refund_fanout_records():
+    return [
+        *_rows(
+            "payments",
+            "publish.py",
+            "bus.publish('refund.approved', payload, broker='amqp://prod-broker/refunds')",
+        ),
+        *_rows(
+            "ledger",
+            "worker.py",
+            "@queue.subscribe('refund.approved', broker='amqp://prod-broker/refunds')\n"
+            "def record_refund(event): pass",
+        ),
+        *_rows(
+            "notifier",
+            "worker.py",
+            "@queue.subscribe('refund.approved', broker='amqp://prod-broker/refunds')\n"
+            "def notify_customer(event): pass",
+        ),
+        *_rows(
+            "demo",
+            "worker.py",
+            "@queue.subscribe('refund.approved', broker='amqp://demo-broker/refunds')\n"
+            "def preview_refund(event): pass",
+        ),
+        *_rows(
+            "analytics",
+            "worker.py",
+            "@queue.subscribe('refund.approved.v2', broker='amqp://prod-broker/refunds')\n"
+            "def track_v2_refund(event): pass",
+        ),
+    ]
+
+
+def test_event_fanout_matches_same_broker_consumers_and_excludes_decoys(
+    refund_fanout_records,
+):
+    edges, limited = scoped_links(refund_fanout_records, [0], max_hops=1)
+    assert not limited
+    assert [(e["source"], e["target"], e["kind"], e["confidence"]) for e in edges] == [
+        (0, 1, "event", "ambiguous"),
+        (0, 2, "event", "ambiguous"),
+    ]
+    assert all("2 possible targets" in e["reason"] for e in edges)
+    impacted = impact_relations(refund_fanout_records, edges, [0])
+    assert [refund_fanout_records[row["index"]]["repo"] for row in impacted] == [
+        "ledger",
+        "notifier",
+    ]
+    assert all(row["confidence"] == "ambiguous" for row in impacted)
+
+
+def test_event_fanout_query_from_single_subscriber_retains_multi_target_ambiguity(
+    refund_fanout_records,
+):
+    [edge], limited = scoped_links(refund_fanout_records, [1], max_hops=1)
+    assert not limited
+    assert (edge["source"], edge["target"], edge["confidence"]) == (0, 1, "ambiguous")
+    assert "2 possible targets" in edge["reason"]
+    assert impact_relations(refund_fanout_records, [edge], [1]) == []
+
+
+@pytest.mark.parametrize(
+    ("pub_code", "sub_code"),
+    [
+        (
+            "bus.publish('refund.approved', payload, broker='amqp://prod-broker/refunds')",
+            "@queue.subscribe('refund.approved')\ndef handle(event): pass",
+        ),
+        (
+            "bus.publish('refund.approved', payload)",
+            "@queue.subscribe('refund.approved')\ndef handle(event): pass",
+        ),
+    ],
+)
+def test_event_absent_broker_remains_candidate_and_rejects_credentials(
+    pub_code, sub_code
+):
+    records = [
+        *_rows("payments", "publish.py", pub_code),
+        *_rows("ledger", "worker.py", sub_code),
+    ]
+    [edge], limited = scoped_links(records, [0], max_hops=1)
+    assert not limited
+    assert (edge["source"], edge["target"], edge["confidence"]) == (0, 1, "candidate")
+    assert "broker" in edge["reason"]
+    assert "unverified" in edge["reason"]
+    assert "delivered" not in edge["reason"].lower()
+    [impact] = impact_relations(records, [edge], [0])
+    assert (impact["index"], impact["confidence"]) == (1, "candidate")
+
+    credentialed = _rows(
+        "payments",
+        "secret.py",
+        "bus.publish('refund.approved', payload, broker='amqp://user:secret-pass@prod-broker/refunds')",
+    )
+    assert credentialed == []
+    assert "secret-pass" not in json.dumps(records + credentialed)
+
+
 def test_request_object_options_and_explicit_stub_reassignment():
     [request] = extract_relations("a.js", "axios({ method: 'POST', url: '/v1/users' })")
     assert request["key"] == "POST /v1/users"
