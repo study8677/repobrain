@@ -179,9 +179,31 @@ The plugin also bundles the `agent-repo-init` skill (description-matched in eith
 
 ## Optional MCP tools
 
-Use `rb-mcp --project /absolute/path/shop.json` for a project-scoped
-`get_context` tool. A single-repository `rb-mcp --workspace /path/to/repo`
-server exposes the following tools.
+Copy the example [shop.json](docs/examples/shop.json) next to your two local
+Git checkouts. Its relative roots are resolved from the directory containing
+`shop.json`, not the shell's working directory:
+
+```text
+shop/
+├── shop.json
+├── web/   (Git checkout, repository ID: web)
+└── api/   (Git checkout, repository ID: api)
+```
+
+From `shop/`, query for an anchor or start the project's MCP server:
+
+```bash
+rb-context --project shop.json --anchor submitRefund
+rb-mcp --project shop.json
+```
+
+The manifest-scoped server exposes only `get_context`. Use an explicit manifest
+only if you trust its contents: it can point to other local checkouts. If the
+MCP host starts the server from another directory, pass the absolute path to
+`shop.json` instead.
+
+A single-repository `rb-mcp --workspace /path/to/repo` server exposes the
+following tools.
 
 - `get_context` — local, model-free evidence and impact candidates
 

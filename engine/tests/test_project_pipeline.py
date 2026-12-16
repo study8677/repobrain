@@ -72,6 +72,20 @@ def _repo(path: Path, commit_workspace) -> str:
     return commit_workspace(path)
 
 
+def test_documented_shop_manifest_resolves_relative_checkouts(tmp_path, commit_workspace):
+    example = Path(__file__).resolve().parents[2] / "docs" / "examples" / "shop.json"
+    root = tmp_path / "shop"
+    web, api = root / "web", root / "api"
+    _repo(web, commit_workspace)
+    _repo(api, commit_workspace)
+    manifest = root / "shop.json"
+    manifest.write_bytes(example.read_bytes())
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+
+    assert resolve_scope(unrelated, project=str(manifest)) == {"web": web, "api": api}
+
+
 def test_scope_discovery_and_filtering(tmp_path, commit_workspace):
     root = tmp_path / "web"
     _repo(root, commit_workspace)
