@@ -1,0 +1,7 @@
+{
+  "project": "shop",
+  "members": [
+    { "id": "web", "root": "web" },
+    { "id": "api", "root": "api" }
+  ]
+}
