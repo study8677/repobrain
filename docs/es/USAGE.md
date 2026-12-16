@@ -19,6 +19,8 @@ rb-refresh --full
 
 La actualización utiliza código confirmado en Git y exige un árbol de trabajo limpio. La primera construcción puede tardar varios minutos o más en repositorios grandes. Si falla, la base publicada anteriormente sigue disponible. `rb-ask` avisa cuando el conocimiento queda atrás del commit actual; preguntar nunca actualiza la base.
 
+Para detectar cambios durante una respuesta, `rb-ask` lee dos veces el contenido completo de cada archivo normal sin seguimiento, antes y después de generar la respuesta. Calcula un hash en bloques de 64 KiB sin incluir el contenido en el mensaje al modelo ni en los registros. Los archivos grandes pueden ralentizar ambas comprobaciones. Para excluir datos locales o archivos de compilación, añade sus rutas a `.git/info/exclude` o `.gitignore`. Las comprobaciones omiten los archivos sin seguimiento que Git ignora y el directorio `.repobrain/`.
+
 `--workspace` indica el directorio del proyecto y por defecto usa el directorio actual (`.`). Especifica una ruta si ejecutas desde otro lugar:
 
 ```bash
