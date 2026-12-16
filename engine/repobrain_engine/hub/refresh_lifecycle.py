@@ -46,6 +46,14 @@ def generation_config(settings: Settings | None = None) -> dict[str, object]:
             "RB_REASONING_EFFORT",
         )},
     }
+    # Preserve existing fingerprints when compact generation is disabled.
+    if not scan_only and settings.RB_MODULE_DOC_TARGET_CHARS:
+        from repobrain_engine.hub.agents import _COMPACT_MODULE_TEMPLATE
+
+        values["compact_module_doc"] = {
+            "target_chars": settings.RB_MODULE_DOC_TARGET_CHARS,
+            "prompt": _COMPACT_MODULE_TEMPLATE,
+        }
     fingerprint = hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
     # Only the fingerprint and generation kind are written: command templates
     # can themselves contain credentials, so do not persist the raw values.

@@ -95,6 +95,11 @@ class Settings(BaseSettings):
         default=60000,
         description="Maximum prompt size passed to the local host runner.",
     )
+    RB_MODULE_DOC_TARGET_CHARS: int = Field(
+        default=0,
+        ge=0,
+        description="Advisory character target for concise module documents. Zero keeps the original prompt.",
+    )
     RB_REFRESH_SCAN_ONLY: bool = Field(
         default=False,
         description="Run refresh without LLM analysis and write scan artifacts only.",

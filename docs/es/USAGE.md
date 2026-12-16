@@ -17,6 +17,8 @@ rb-ask "¿Cómo funciona la autenticación?"
 rb-refresh --full
 ```
 
+Para obtener documentos más breves, establece `RB_MODULE_DOC_TARGET_CHARS=8000` en el entorno o en el archivo `.env` del proyecto. Un valor positivo indica la extensión deseada en caracteres por grupo sin excluir archivos. Se conserva el texto completo aunque supere el objetivo. La actualización completa usa la primera línea de cada documento para crear el índice y omite la llamada adicional al modelo. Al cambiar el objetivo o las instrucciones de síntesis se necesita una generación compatible o una nueva compilación. Omite la opción o usa `0` para mantener el comportamiento original.
+
 La actualización utiliza código confirmado en Git y exige un árbol de trabajo limpio. La primera construcción puede tardar varios minutos o más en repositorios grandes. Si falla, la base publicada anteriormente sigue disponible. `rb-ask` avisa cuando el conocimiento queda atrás del commit actual; preguntar nunca actualiza la base.
 
 Para detectar cambios durante una respuesta, `rb-ask` lee dos veces el contenido completo de cada archivo normal sin seguimiento, antes y después de generar la respuesta. Calcula un hash en bloques de 64 KiB sin incluir el contenido en el mensaje al modelo ni en los registros. Los archivos grandes pueden ralentizar ambas comprobaciones. Para excluir datos locales o archivos de compilación, añade sus rutas a `.git/info/exclude` o `.gitignore`. Las comprobaciones omiten los archivos sin seguimiento que Git ignora y el directorio `.repobrain/`.

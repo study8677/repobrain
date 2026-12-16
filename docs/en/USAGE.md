@@ -19,6 +19,8 @@ rb-ask "How does authentication work?"
 rb-refresh --full
 ```
 
+For more concise knowledge, set `RB_MODULE_DOC_TARGET_CHARS=8000` in the environment or project `.env`. A positive value asks the model to fit each file group into that many characters while covering all files. The engine keeps the complete output even when it exceeds the target. Full refresh uses the first line of each document for routing and skips the separate model-generated map. Changing the target or compact prompt requires a matching generation or a fresh build. Omit this setting or use `0` for the original behavior.
+
 Refresh uses committed Git code and requires a clean working tree. Successful knowledge generations are retained locally by commit. After switching back to an indexed commit, `rb-ask` selects its complete, configuration-compatible generation and `rb-refresh` reuses it without model calls. Branches at the same commit can share knowledge.
 
 Ask supports staged, unstaged and untracked edits without regenerating knowledge. It prefers exact-commit knowledge, otherwise the nearest compatible ancestor on the current history, and labels the knowledge commit when source has changed. Answer agents receive working-tree status and a bounded tracked-file diff against that commit. Current source takes precedence; new files and truncated patches require direct inspection, and unverifiable affected claims must be labeled as such.
