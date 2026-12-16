@@ -531,14 +531,24 @@ def extract_relations(path: str, text: str) -> list[dict]:
             record["_decorator"] = True
         if scope:
             record["scope"] = scope
-        if (
-            role in ("server", "subscriber")
-            and not decorated
-            and len(args) > 1
-            and len(args[1]) == 1
-            and args[1][0].isidentifier()
-        ):
-            record["symbol"] = args[1][0]
+        if role in ("server", "subscriber") and not decorated and len(args) > 1:
+            handler = args[1]
+            if (
+                kind == "http"
+                and role == "server"
+                and ext in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts"}
+                and len(args) > 2
+                and _literal(args[0])
+            ):
+                # The final identifier is the handler in a simple middleware
+                # chain. For dynamic registrations, do not name a middleware.
+                handler = (
+                    args[-1]
+                    if all(len(arg) == 1 and arg[0].isidentifier() for arg in args[1:])
+                    else []
+                )
+            if len(handler) == 1 and handler[0].isidentifier():
+                record["symbol"] = handler[0]
         records.append(record)
     if records:
         if owners is None:

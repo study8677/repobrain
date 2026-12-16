@@ -568,3 +568,62 @@ def test_working_context_is_bounded_and_redacts_credentials(project):
     assert "<redacted>" in context.prompt
     assert "truncated" in context.prompt
     assert len(context.prompt) < 14000
+
+
+@pytest.mark.asyncio
+async def test_ask_detects_same_size_edits_to_untracked_source(project, full_worker, monkeypatch):
+    from repobrain_engine.hub.working_context import collect_working_context
+
+    await refresh_mod.refresh_pipeline(project)
+    head = git(project, "rev-parse", "HEAD")
+    source = project / "src" / "new file.py"
+    source.write_text("draft_value = 1\n", encoding="utf-8")
+    (project / ".git" / "info" / "exclude").write_text("ignored.py\n", encoding="utf-8")
+    before = collect_working_context(project, head, head)
+    (project / "ignored.py").write_text("ignored\n", encoding="utf-8")
+    (project / ".repobrain" / "scratch").write_text("internal\n", encoding="utf-8")
+    assert collect_working_context(project, head, head) == before
+
+    async def answer(workspace, question):
+        source.write_text("draft_value = 2\n", encoding="utf-8")
+        return "Answer"
+
+    monkeypatch.setattr(ask_mod, "_ask_selected_generation", answer)
+    result = await ask_mod.ask_pipeline(project, "What changed?")
+    after = collect_working_context(project, head, head)
+    assert "draft_value" not in before.prompt
+    assert before.prompt == after.prompt
+    assert before.fingerprint != after.fingerprint
+    assert result.endswith(ask_mod.WORKSPACE_CHANGE_SUFFIX)
+
+
+def test_working_context_detects_untracked_edit_beyond_first_64_kib(project):
+    from repobrain_engine.hub.working_context import collect_working_context
+
+    head = git(project, "rev-parse", "HEAD")
+    source = project / "src" / "large.py"
+    prefix = b"# private header" + b" " * (64 * 1024) + b"\n"
+    source.write_bytes(prefix + b"private_tail = 1\n")
+    before = collect_working_context(project, head, head)
+    source.write_bytes(prefix + b"private_tail = 2\n")
+    after = collect_working_context(project, head, head)
+
+    assert before.fingerprint != after.fingerprint
+    assert before.prompt == after.prompt
+    assert "private header" not in before.prompt
+    assert "private_tail" not in before.prompt
+
+
+def test_working_context_skips_untracked_symlink(project, tmp_path_factory):
+    from repobrain_engine.hub.working_context import collect_working_context
+
+    head = git(project, "rev-parse", "HEAD")
+    outside = tmp_path_factory.mktemp("outside") / "data"
+    outside.write_bytes(b"first")
+    try:
+        (project / "package-lock.json").symlink_to(outside)
+    except OSError as exc:
+        pytest.skip(f"Cannot create symlinks here: {exc}")
+    before = collect_working_context(project, head, head)
+    outside.write_bytes(b"second")
+    assert collect_working_context(project, head, head) == before

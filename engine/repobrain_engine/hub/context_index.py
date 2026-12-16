@@ -9,12 +9,12 @@ from pathlib import Path, PurePosixPath
 from typing import Mapping
 
 from ._constants import SOURCE_CODE_EXTS, SKIP_DIRS
-from ._utils import redact_secrets, run_git
+from ._utils import redact_secrets, run_git, worktree_is_dirty
 from .context_relations import extract_relations
 from .storage import control_root, use_knowledge_root
 from .versions import workspace_head
 
-_INDEX_VERSION = 1
+_INDEX_VERSION = 2
 _MAX_BYTES = 2 * 1024 * 1024
 _EXTENSIONS = SOURCE_CODE_EXTS | {
     ".proto",
@@ -175,7 +175,7 @@ class Checkout:
     root: Path
     head: str
     files: set[str]
-    dirty: set[str]
+    dirty: bool
     snapshot: dict
     scan_only: bool
     records: list[dict] = field(default_factory=list)
@@ -195,7 +195,7 @@ class Checkout:
             else "indexed"
             if base == self.head
             else "ancestor",
-            dirty=bool(self.dirty),
+            dirty=self.dirty,
             scan_only=self.scan_only,
             skipped=self.skipped,
         )
@@ -255,6 +255,13 @@ def load_checkout(
         ).split("\0")
     )
     files = {p for p in files if p and eligible(p)}
+    repo = Checkout(
+        name, root, head, files, worktree_is_dirty(root), snapshot, scan_only
+    )
+    if expanding:
+        return repo
+    # Status describes the index and worktree separately; the net diff below
+    # still determines which cached evidence differs from the working source.
     paths = ["--", ".", ":(exclude).repobrain/**"]
     changed = set(
         _git(root, "diff", "--no-renames", "--name-only", "-z", "HEAD", *paths).split(
@@ -267,9 +274,6 @@ def load_checkout(
         )
     )
     changed.discard("")
-    repo = Checkout(name, root, head, files, changed, snapshot, scan_only)
-    if expanding:
-        return repo
 
     cache = snapshot.get("context_index", {})
     if not isinstance(cache, dict):

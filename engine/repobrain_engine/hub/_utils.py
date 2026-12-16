@@ -74,6 +74,7 @@ def run_git(
     return subprocess.run(
         ["git", *args],
         cwd=str(cwd),
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -81,6 +82,28 @@ def run_git(
         check=False,
         timeout=timeout,
     )
+
+
+def worktree_is_dirty(root: Path) -> bool:
+    """Report staged, unstaged, and untracked changes outside tool metadata."""
+    status = run_git(
+        [
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--",
+            ".",
+            ":(exclude).repobrain",
+            ":(exclude).repobrain/**",
+        ],
+        cwd=root,
+    )
+    if status.returncode:
+        raise RuntimeError(
+            redact_secrets(status.stderr.strip() or "Could not inspect worktree.")
+        )
+    return bool(status.stdout.strip())
 
 
 # ---------------------------------------------------------------------------

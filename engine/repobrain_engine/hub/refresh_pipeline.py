@@ -15,6 +15,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from repobrain_engine.hub._utils import redact_secrets
 from repobrain_engine.hub.contracts import RefreshStatus
 from repobrain_engine.hub.refresh_artifacts import (  # noqa: F401
     _build_fallback_conventions,
@@ -211,6 +212,23 @@ async def _run_concurrently(*coros) -> None:
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         raise
+
+
+def _check_module_doc_paths(agents_dir: Path, groups_by_module: dict[str, list[str]]) -> None:
+    """Reject duplicate document paths across the full set of module groups."""
+    owners: dict[Path, tuple[str, str]] = {}
+    for module, groups in groups_by_module.items():
+        for group_name in groups:
+            path = _agent_md_path(agents_dir, module, group_name, len(groups))
+            if path in owners:
+                other_module, other_group = owners[path]
+                relative_path = path.relative_to(agents_dir.parent).as_posix()
+                raise ValueError(
+                    f"Module document path collision at {relative_path}: "
+                    f"module {other_module!r} (group {other_group!r}) and "
+                    f"module {module!r} (group {group_name!r})."
+                )
+            owners[path] = (module, group_name)
 
 
 async def _refresh_pipeline_into_generation(
@@ -422,15 +440,21 @@ async def _refresh_pipeline_into_generation(
             t0 = time.monotonic()
             print("[6/8] Module agents learning codebase...", file=sys.stderr)
             entries = build_refresh_module_swarm_v2(model, workspace)
-            all_group_counts = {module: len(groups) for module, groups in entries}
             expected_groups = {module: [name for name, _, _ in groups] for module, groups in entries}
+            agents_dir = rb_dir / "agents"
             async with status_lock:
+                try:
+                    _check_module_doc_paths(agents_dir, expected_groups)
+                except ValueError as exc:
+                    _mark_stage_failure(status, "module_docs", redact_secrets(exc), partial=False)
+                    finish("module_docs", "failed", elapsed=time.monotonic() - t0)
+                    return
                 module_entries = _filter_completed_groups_for_head(
                     module_entries=entries,
                     previous_status=previous_status,
                     current_sha=current_sha,
                     refresh_status=status,
-                    agents_dir=rb_dir / "agents",
+                    agents_dir=agents_dir,
                 )
                 _write_refresh_status(rb_dir, status)
             module_sem = asyncio.Semaphore(max(1, int(os.environ.get("RB_REFRESH_CONCURRENCY", "8"))))
@@ -463,7 +487,7 @@ async def _refresh_pipeline_into_generation(
                             if run_result is not None:
                                 _record_stage_usage(status, "module_docs", run_result)
                             if content:
-                                path = _agent_md_path(rb_dir / "agents", module, group_name, all_group_counts[module])
+                                path = _agent_md_path(agents_dir, module, group_name, len(expected_groups[module]))
                                 try:
                                     atomic_write_text(path, content)
                                 except OSError as exc:
@@ -584,7 +608,10 @@ async def _refresh_pipeline_into_generation(
         f", tokens={status.token_usage.total_tokens:,}"
         if status.token_usage.total_tokens > 0 else ""
     )
-    print(f"Refresh status: {status.overall_status} (exit code {status.exit_code}, {status.duration_seconds:.1f}s{usage_note})")
+    print(
+        f"Refresh status: {status.overall_status} (exit code {status.exit_code}, {status.duration_seconds:.1f}s{usage_note})",
+        file=sys.stderr,
+    )
     return status
 
 

@@ -18,14 +18,18 @@ if ROOT not in sys.path:
 
 @pytest.fixture(autouse=True)
 def isolated_home(tmp_path, monkeypatch):
-    """Point HOME at an empty per-test directory.
+    """Point every notion of the user's home at an empty per-test directory.
 
     Settings now read the optional user defaults file
     (~/.config/repobrain/.env); tests must not inherit the developer's.
+    ``Path.home()`` resolves ``HOME`` on POSIX but ``USERPROFILE`` on
+    Windows, so both are set and ``Path.home`` itself is pinned.
     """
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     return home
 
 

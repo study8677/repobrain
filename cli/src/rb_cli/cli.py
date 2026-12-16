@@ -163,9 +163,14 @@ def _read_user_env_defaults(home: Path | None = None) -> dict[str, str]:
 def _load_workspace_env(workspace: Path) -> tuple[bool, dict[str, str], set[str]]:
     """Load simple KEY=VALUE entries from the workspace .env plus process env.
 
-    Runner settings left empty fall back to the optional user defaults file
-    (~/.config/repobrain/.env), unless the project has an explicitly configured
-    API backend. The third return value lists the keys taken from that file.
+    Resolution mirrors the engine's pydantic-settings exactly, so the doctor
+    and the engine can never disagree: keys are matched case-insensitively on
+    both sides, and a key the process or the project .env set — even to an
+    empty value — counts as set, so it does not fall back to the user
+    defaults. Runner settings still unset fall back to the optional user
+    defaults file (~/.config/repobrain/.env), unless the project has an
+    explicitly configured API backend. The third return value lists the keys
+    taken from that file.
     """
     env_path = workspace / ".env"
     values: dict[str, str] = {}
@@ -175,10 +180,11 @@ def _load_workspace_env(workspace: Path) -> tuple[bool, dict[str, str], set[str]
             if not line or line.startswith("#") or "=" not in line:
                 continue
             key, value = line.split("=", 1)
-            key = key.strip()
+            key = key.strip().upper()
             value = value.strip().strip("\"'")
             if key:
                 values[key] = value
+    process_env = {name.upper(): value for name, value in os.environ.items()}
     for key in (
         "OPENAI_BASE_URL",
         "OPENAI_API_KEY",
@@ -186,8 +192,8 @@ def _load_workspace_env(workspace: Path) -> tuple[bool, dict[str, str], set[str]
         "RB_HOST_RUNNER",
         "RB_HOST_COMMAND",
     ):
-        if os.environ.get(key):
-            values[key] = os.environ[key]
+        if key in process_env:
+            values[key] = process_env[key]
     user_applied: set[str] = set()
     if not (values.get("OPENAI_BASE_URL") or values.get("OPENAI_API_KEY")):
         user_values = _read_user_env_defaults()
@@ -391,9 +397,39 @@ def _status_health(workspace: Path) -> str:
     )
 
 
+def _current_scan_only_health(workspace: Path) -> tuple[str, str] | None:
+    """Use the engine's read-only validation for a published scan-only index."""
+    if not (workspace / ".repobrain" / "current.json").is_file():
+        return None
+    try:
+        from repobrain_engine.hub.project_pipeline import describe_checkout
+
+        status = describe_checkout(workspace)
+        if status["state"] != "indexed" or status["scan_only"] is not True:
+            return None
+        from repobrain_engine.hub.context_index import load_checkout
+
+        status = load_checkout("doctor", workspace, []).metadata()
+    except (ImportError, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        # Keep normal knowledge warnings for unavailable engines and invalid indexes.
+        return None
+    if status["state"] != "indexed" or status["scan_only"] is not True:
+        return None
+    detail = (
+        "scan-only index matches current commit; rb-context can use it; "
+        "no model-generated documents"
+    )
+    if status["dirty"]:
+        return "⚠", f"{detail}; working tree has uncommitted changes"
+    return "✓", detail
+
+
 def _knowledge_health(workspace: Path) -> tuple[str, str]:
     """Check .repobrain artifact existence and health summaries."""
     control_dir = workspace / ".repobrain"
+    scan_only_health = _current_scan_only_health(workspace)
+    if scan_only_health is not None:
+        return scan_only_health
     rb_dir = _active_knowledge_root(workspace)
     map_path = rb_dir / "map.md"
     agents_dir = rb_dir / "agents"
@@ -571,7 +607,7 @@ def context_cmd(
     """Get local code evidence from one or more Git checkouts without a model."""
     args = ["context", *_scope_args(project, repo), "--budget", str(budget)]
     if task:
-        args.extend(["--task", task])
+        args.append(f"--task={task}")
     for flag, values in (("--anchor", anchor), ("--file", file), ("--expand", expand)):
         for value in values or []:
             args.append(f"{flag}={value}")

@@ -11,7 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from repobrain_engine.hub._utils import redact_secrets, run_git
+from repobrain_engine.hub._utils import redact_secrets, worktree_is_dirty
 from repobrain_engine.hub.project_scope import resolve_scope, validate_checkout
 from repobrain_engine.hub.refresh_lifecycle import load_baseline, read_json_object
 from repobrain_engine.hub.storage import (
@@ -23,6 +23,7 @@ from repobrain_engine.hub.versions import is_ancestor, workspace_head
 
 
 _MEMBER_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
+_STATUS_MAX_WORKERS = 4
 
 
 def _current_config(path: Path, pointer: dict) -> dict:
@@ -36,30 +37,16 @@ def _current_config(path: Path, pointer: dict) -> dict:
     return config
 
 
-def _describe(path: Path) -> dict:
+def describe_checkout(path: Path) -> dict:
     """Report the published pointer independently of model settings and pending runs."""
     validate_checkout(path)
     head = workspace_head(path)
     if head is None:
         raise ValueError("Cannot determine HEAD. A committed Git checkout is required.")
-    status = run_git(
-        [
-            "status",
-            "--porcelain=v1",
-            "--untracked-files=all",
-            "--",
-            ".",
-            ":(exclude).repobrain",
-            ":(exclude).repobrain/**",
-        ],
-        cwd=path,
-    )
-    if status.returncode:
-        raise RuntimeError(status.stderr.strip() or "Could not inspect worktree.")
     result = {
         "status": "success",
         "head": head,
-        "dirty": bool(status.stdout.strip()),
+        "dirty": worktree_is_dirty(path),
         "state": "unindexed",
         "knowledge_head": None,
         "scan_only": None,
@@ -94,7 +81,7 @@ def _describe(path: Path) -> dict:
 
 def _status(key: str, path: Path) -> dict:
     try:
-        return {"id": key, **_describe(path)}
+        return {"id": key, **describe_checkout(path)}
     except _MEMBER_ERRORS as exc:
         return {
             "id": key,
@@ -116,7 +103,14 @@ def project_status(
 ) -> dict:
     """Read active versions and Git state without initializing or updating any repository."""
     members = resolve_scope(workspace, project, repos)
-    return _summary([_status(key, path) for key, path in members.items()])
+
+    def check(item: tuple[str, Path]) -> dict:
+        return _status(*item)
+
+    with ThreadPoolExecutor(
+        max_workers=min(len(members), _STATUS_MAX_WORKERS)
+    ) as pool:
+        return _summary(list(pool.map(check, members.items())))
 
 
 def _protect_full_knowledge(path: Path) -> None:

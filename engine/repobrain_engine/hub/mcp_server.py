@@ -231,9 +231,19 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
     ) -> dict[str, Any]:
         """Retrieve source evidence locally without calling a model or refreshing.
 
-        Pass task details, exact code anchors and file hints together. Use repos
-        to narrow the configured scope, impact to trace dependents, or expand
-        to fetch cited ranges. Inspect partial results before drawing conclusions.
+        Use task for a natural-language search, or provide exact anchors to
+        search those strings instead of task keywords. Qualify file hints as
+        repo:path when searching multiple repositories. Use repos to narrow
+        the configured scope and impact to trace dependents. The result budget
+        accepts 512 to 100000 JSON characters (default 6000).
+
+        Search: {"anchors": ["get_origin"], "files": ["api:app.py"]}
+        Expand: {"expand": ["<returned ref>"], "repos": ["api"]}
+
+        Replace <returned ref> with a reference from the search result. Expand
+        in a separate request. Do not include task, anchors, files or impact
+        with expand; repos can still narrow its scope. Inspect partial results
+        before drawing conclusions.
         """
         from repobrain_engine.hub.context_pipeline import query_context
 

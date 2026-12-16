@@ -51,7 +51,7 @@ from repobrain_engine.hub.storage import (
 
 
 SNAPSHOT_SCHEMA_VERSION = 1
-GROUPING_VERSION = "functional-groups-v1"
+GROUPING_VERSION = "functional-groups-v2"
 IMPACT_SCHEMA_VERSION = 1
 _ALLOWED_ARTIFACTS = {
     "agent_docs",
@@ -77,13 +77,17 @@ class MissingBaselineError(IncrementalRefreshError):
 
 
 def _run_git(workspace: Path, args: list[str], *, text: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(workspace),
-        capture_output=True,
-        text=text,
-        check=False,
-    )
+    kwargs: dict[str, object] = {
+        "cwd": str(workspace),
+        "stdin": subprocess.DEVNULL,
+        "capture_output": True,
+        "text": text,
+        "check": False,
+    }
+    if text:
+        kwargs["encoding"] = "utf-8"
+        kwargs["errors"] = "replace"
+    return subprocess.run(["git", *args], **kwargs)
 
 
 def get_head_sha(workspace: Path) -> str:
@@ -592,11 +596,11 @@ async def incremental_refresh(
         _load_snapshot_from_root(workspace / ".repobrain" / "generations" / str(pointer["generation"]))
         if pointer is not None else None
     )
-    if pointer is None or baseline is None:
+    if pointer is None or baseline is None or baseline.get("grouping_version") != GROUPING_VERSION:
         status = _status_for_unresolved(
             run_id=run_id,
             head_sha=target_head,
-            reason="No generation baseline exists. Run `rb-refresh` to build it.",
+            reason="No compatible generation baseline exists. Run `rb-refresh` to build it.",
         )
         status.impact_plan_path = str(
             write_run_record(workspace, run_id, status.model_dump(mode="json"))

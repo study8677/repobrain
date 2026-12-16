@@ -90,6 +90,49 @@ async def credit(order):
     assert json.loads(json.dumps(records)) == records
 
 
+def test_js_named_route_uses_final_handler_for_impact():
+    records = [
+        *_rows("web", "orders.ts", "fetch('/orders', {method: 'POST'});"),
+        *_rows(
+            "api",
+            "routes.ts",
+            """
+app.post('/orders', auth, handle);
+function auth() { bus.publish('auth.check', req); }
+function handle() { bus.publish('order.new', item); }
+app.get('/single', handle);
+""",
+        ),
+        *_rows(
+            "jobs",
+            "worker.ts",
+            "queue.subscribe('auth.check', check); queue.subscribe('order.new', save);",
+        ),
+    ]
+    route = next(
+        i for i, r in enumerate(records)
+        if r["key"] == "POST /orders" and r["role"] == "server"
+    )
+    assert records[route]["symbol"] == "handle"
+    assert next(r for r in records if r["key"] == "GET /single")["symbol"] == "handle"
+    impacted = impact_relations(records, link_relations(records), [route])
+    assert {
+        records[row["index"]]["key"]
+        for row in impacted
+        if records[row["index"]]["role"] == "subscriber"
+    } == {"order.new"}
+
+
+def test_js_route_does_not_guess_handler_from_dynamic_registration():
+    records = _rows(
+        "api",
+        "routes.ts",
+        "app.post('/orders', auth, wrap(handle));\nfunction auth() {}",
+    )
+    route = next(row for row in records if row["key"] == "POST /orders")
+    assert "symbol" not in route
+
+
 @pytest.mark.parametrize(
     ("path", "text", "role", "key"),
     [
@@ -225,6 +268,58 @@ service Pay { rpc Refund (Request) returns (Response); }""",
     ]
     assert all("declaration" in link["reason"] for link in links)
     assert sorted(r["index"] for r in impact_relations(records, links, [3])) == [0, 1]
+
+
+@pytest.fixture
+def refund_services():
+    return [
+        row
+        for version in ("v1", "v2")
+        for row in _rows(
+            version,
+            "pay.proto",
+            f"package billing.{version};\n"
+            "service Pay { rpc Refund (Request) returns (Response); }",
+        )
+    ]
+
+
+def test_scoped_rpc_impact_isolates_qualified_callers_by_package(refund_services):
+    records = [
+        *refund_services,
+        *_rows("old", "use.py", "channel.unary_unary('/billing.v1.Pay/Refund')"),
+        *_rows("new", "use.py", "channel.unary_unary('/billing.v2.Pay/Refund')"),
+    ]
+    assert [row["key"] for row in records] == [
+        "billing.v1.Pay/Refund",
+        "billing.v2.Pay/Refund",
+        "billing.v1.Pay/Refund",
+        "billing.v2.Pay/Refund",
+    ]
+    # Start at the v2 declaration, not at either caller.
+    [edge], limited = scoped_links(records, [1])
+    assert not limited
+    assert (edge["source"], edge["target"], edge["confidence"]) == (3, 1, "matched")
+    [impact] = impact_relations(records, [edge], [1])
+    assert impact["index"] == 3
+    assert "declaration only" in impact["reason"]
+    assert "runtime" not in impact["reason"]
+
+
+def test_scoped_rpc_impact_preserves_unqualified_ambiguity(refund_services):
+    records = [
+        *refund_services,
+        *_rows("client", "use.py", "channel.unary_unary('/Pay/Refund')"),
+    ]
+    edges, limited = scoped_links(records, [1])
+    assert not limited
+    assert {(e["source"], e["target"], e["confidence"]) for e in edges} == {
+        (2, 0, "ambiguous"),
+        (2, 1, "ambiguous"),
+    }
+    assert all("declaration only" in edge["reason"] for edge in edges)
+    [impact] = impact_relations(records, edges, [1])
+    assert (impact["index"], impact["confidence"]) == (2, "ambiguous")
 
 
 def test_http_and_event_scopes_and_no_secret_or_query_in_cached_keys(monkeypatch):
@@ -431,6 +526,107 @@ def test_conflicting_brokers_never_create_a_cross_domain_link():
     assert link_relations(records) == []
 
 
+@pytest.fixture
+def refund_fanout_records():
+    return [
+        *_rows(
+            "payments",
+            "publish.py",
+            "bus.publish('refund.approved', payload, broker='amqp://prod-broker/refunds')",
+        ),
+        *_rows(
+            "ledger",
+            "worker.py",
+            "@queue.subscribe('refund.approved', broker='amqp://prod-broker/refunds')\n"
+            "def record_refund(event): pass",
+        ),
+        *_rows(
+            "notifier",
+            "worker.py",
+            "@queue.subscribe('refund.approved', broker='amqp://prod-broker/refunds')\n"
+            "def notify_customer(event): pass",
+        ),
+        *_rows(
+            "demo",
+            "worker.py",
+            "@queue.subscribe('refund.approved', broker='amqp://demo-broker/refunds')\n"
+            "def preview_refund(event): pass",
+        ),
+        *_rows(
+            "analytics",
+            "worker.py",
+            "@queue.subscribe('refund.approved.v2', broker='amqp://prod-broker/refunds')\n"
+            "def track_v2_refund(event): pass",
+        ),
+    ]
+
+
+def test_event_fanout_matches_same_broker_consumers_and_excludes_decoys(
+    refund_fanout_records,
+):
+    edges, limited = scoped_links(refund_fanout_records, [0], max_hops=1)
+    assert not limited
+    assert [(e["source"], e["target"], e["kind"], e["confidence"]) for e in edges] == [
+        (0, 1, "event", "ambiguous"),
+        (0, 2, "event", "ambiguous"),
+    ]
+    assert all("2 possible targets" in e["reason"] for e in edges)
+    impacted = impact_relations(refund_fanout_records, edges, [0])
+    assert [refund_fanout_records[row["index"]]["repo"] for row in impacted] == [
+        "ledger",
+        "notifier",
+    ]
+    assert all(row["confidence"] == "ambiguous" for row in impacted)
+
+
+def test_event_fanout_query_from_single_subscriber_retains_multi_target_ambiguity(
+    refund_fanout_records,
+):
+    [edge], limited = scoped_links(refund_fanout_records, [1], max_hops=1)
+    assert not limited
+    assert (edge["source"], edge["target"], edge["confidence"]) == (0, 1, "ambiguous")
+    assert "2 possible targets" in edge["reason"]
+    assert impact_relations(refund_fanout_records, [edge], [1]) == []
+
+
+@pytest.mark.parametrize(
+    ("pub_code", "sub_code"),
+    [
+        (
+            "bus.publish('refund.approved', payload, broker='amqp://prod-broker/refunds')",
+            "@queue.subscribe('refund.approved')\ndef handle(event): pass",
+        ),
+        (
+            "bus.publish('refund.approved', payload)",
+            "@queue.subscribe('refund.approved')\ndef handle(event): pass",
+        ),
+    ],
+)
+def test_event_absent_broker_remains_candidate_and_rejects_credentials(
+    pub_code, sub_code
+):
+    records = [
+        *_rows("payments", "publish.py", pub_code),
+        *_rows("ledger", "worker.py", sub_code),
+    ]
+    [edge], limited = scoped_links(records, [0], max_hops=1)
+    assert not limited
+    assert (edge["source"], edge["target"], edge["confidence"]) == (0, 1, "candidate")
+    assert "broker" in edge["reason"]
+    assert "unverified" in edge["reason"]
+    assert "delivered" not in edge["reason"].lower()
+    [impact] = impact_relations(records, [edge], [0])
+    assert (impact["index"], impact["confidence"]) == (1, "candidate")
+
+    credentialed = _rows(
+        "payments",
+        "secret.py",
+        "bus.publish('refund.approved', payload, broker='amqp://user:secret-pass@prod-broker/refunds')",
+    )
+    assert credentialed == []
+    assert "secret-pass" not in json.dumps(records + credentialed)
+
+
 def test_request_object_options_and_explicit_stub_reassignment():
     [request] = extract_relations("a.js", "axios({ method: 'POST', url: '/v1/users' })")
     assert request["key"] == "POST /v1/users"
@@ -569,3 +765,126 @@ def test_scoped_bounds_are_validated(seeds, hops, limit):
         scoped_links(
             _rows("a", "a.ts", "fetch('/a')"), seeds, max_hops=hops, limit=limit
         )
+
+
+# Synthetic gateway rules. Line numbers matter: they are the routing evidence.
+_GATEWAY_RULES = """\
+# synthetic gateway rules: METHOD public-path -> service METHOD internal-path
+POST /gateway/refund -> payments POST /internal/payment/refund
+POST /gateway/dispute -> payments POST /internal/payment/dispute
+POST /gateway/void -> payments POST /internal/payment/void
+POST /gateway/void -> ledger POST /internal/payment/void
+"""
+_CLIENT = "export const refund = () => fetch('/gateway/refund', {method: 'POST'});"
+_SERVER = '@app.post("/internal/payment/refund")\ndef refund(): pass\n'
+
+
+def _rule_matches(key):
+    """Return (line, service, internal key) for rules whose public side equals key."""
+    found = []
+    for number, line in enumerate(_GATEWAY_RULES.splitlines(), 1):
+        public, arrow, internal = line.partition(" -> ")
+        if arrow and public == key:
+            service, target = internal.split(" ", 1)
+            found.append((number, service, target))
+    return found
+
+
+def _routed_links(records):
+    """Rewrite clients whose own key equals a rule's public side, then link in-service.
+
+    Returns (links, rule_lines). Method and path come from each client's key, so a
+    GET, suffix-only or unmapped client is skipped, as is one with conflicting rules.
+    """
+    links, rule_lines = [], []
+    for i, row in enumerate(records):
+        matches = _rule_matches(row["key"]) if row["role"] == "client" else []
+        if len({(service, target) for _, service, target in matches}) != 1:
+            continue
+        number, service, target = matches[0]
+        # Linking works on a subset, so map indexes back to the original records.
+        kept = [i] + [
+            j
+            for j, other in enumerate(records)
+            if other["role"] != "client" and other["repo"] == service
+        ]
+        scoped = [dict(records[i], key=target)] + [records[j] for j in kept[1:]]
+        links += [
+            dict(link, source=kept[link["source"]], target=kept[link["target"]])
+            for link in link_relations(scoped)
+        ]
+        rule_lines.append(number)
+    return links, rule_lines
+
+
+@pytest.fixture
+def gateway_records():
+    return [
+        *_rows("web", "src/refund.ts", _CLIENT),
+        *_rows("payments", "src/api.py", _SERVER),
+        *_rows("ledger", "src/api.py", _SERVER),
+    ]
+
+
+def test_raw_gateway_and_internal_paths_do_not_link(gateway_records):
+    assert gateway_records[0]["key"] == "POST /gateway/refund"
+    assert gateway_records[1]["key"] == "POST /internal/payment/refund"
+    assert link_relations(gateway_records) == []
+
+
+def test_unscoped_internal_path_is_ambiguous_across_services(gateway_records):
+    rewritten = [dict(gateway_records[0], key="POST /internal/payment/refund")]
+    links = link_relations([*rewritten, *gateway_records[1:]])
+    assert {link["target"] for link in links} == {1, 2}
+    assert {link["confidence"] for link in links} == {"ambiguous"}
+
+
+def test_explicit_rule_selects_only_payments_and_keeps_both_locations(
+    gateway_records,
+):
+    links, rule_lines = _routed_links(gateway_records)
+    assert rule_lines == [2]  # POST /gateway/refund -> payments (line 2)
+    assert len(links) == 1
+    link = links[0]
+    assert (link["source"], link["key"]) == (0, "POST /internal/payment/refund")
+    # link_relations only sees the rewritten key; the routing proof is the rule line.
+    assert (link["confidence"], link["reason"]) == (
+        "candidate",
+        "Same method and path; service routing unverified",
+    )
+    client, server = gateway_records[link["source"]], gateway_records[link["target"]]
+    assert (client["repo"], client["path"], client["line"]) == (
+        "web",
+        "src/refund.ts",
+        1,
+    )
+    assert (server["repo"], server["path"], server["line"]) == (
+        "payments",
+        "src/api.py",
+        1,
+    )
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "fetch('/gateway/refund')",  # GET: rule exists only for POST
+        "fetch('/other/gateway/refund', {method: 'POST'})",  # suffix-only match
+        "fetch('/gateway/unmapped', {method: 'POST'})",  # no rule
+        "fetch('/gateway/void', {method: 'POST'})",  # conflicting rules
+    ],
+)
+def test_unmatched_or_conflicting_client_produces_no_verified_route(
+    gateway_records, snippet
+):
+    records = [*_rows("web", "src/c.ts", snippet), *gateway_records[1:]]
+    assert records[0]["role"] == "client"
+    assert _routed_links(records) == ([], [])
+
+
+def test_conflicting_rules_are_the_reason_void_stays_unresolved():
+    matches = _rule_matches("POST /gateway/void")
+    assert [(line, service) for line, service, _ in matches] == [
+        (4, "payments"),
+        (5, "ledger"),
+    ]

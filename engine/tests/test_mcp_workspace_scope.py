@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 import pytest
 
+from repobrain_engine._cli_entry import context_main
 from repobrain_engine.config import active_workspace_root, get_settings
 from repobrain_engine.hub import mcp_server, pipeline
 from repobrain_engine.hub._utils import run_git
@@ -142,6 +145,13 @@ async def test_manifest_mode_binds_get_context_to_server_manifest(tmp_path):
     async with _session(tmp_path, "--project", str(manifest), roots=None) as client:
         tools = (await client.list_tools()).tools
         assert [t.name for t in tools] == ["get_context"]
+        description = tools[0].description or ""
+        assert "instead of task keywords" in description
+        assert "repo:path" in description
+        assert "512 to 100000 JSON characters" in description
+        assert 'Search: {"anchors": ["get_origin"], "files": ["api:app.py"]}' in description
+        assert 'Expand: {"expand": ["<returned ref>"], "repos": ["api"]}' in description
+        assert "Do not include task, anchors, files or impact" in description
         schema = tools[0].inputSchema
         assert not {"project", "workspace"} & schema["properties"].keys()
         assert schema["additionalProperties"] is False
@@ -158,6 +168,45 @@ async def test_manifest_mode_binds_get_context_to_server_manifest(tmp_path):
         assert not expanded.isError, expanded.content
         assert {h["repo"] for h in expanded.structuredContent["evidence"]} == {"api"}
     assert all(not (p / ".repobrain").exists() for p in (web, api))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("repos", "budget"),
+    [(["web", "api"], 6000), (["api"], 6000), (["web", "api"], 512)],
+    ids=["all-members", "one-member", "character-budget"],
+)
+async def test_manifest_cli_and_mcp_return_the_same_evidence(tmp_path, capsys, repos, budget):
+    projects = [_project(tmp_path, name) for name in ("web", "api")]
+    manifest = tmp_path / "shop.json"
+    atomic_write_json(manifest, {
+        "project": "shop",
+        "members": [{"id": p.name, "root": p.name} for p in projects],
+    })
+
+    argv = ["--project", str(manifest), "--anchor", "get_origin", "--budget", str(budget)]
+    for repo in repos:
+        argv.extend(("--repo", repo))
+    context_main(argv)
+    output = capsys.readouterr().out.rstrip("\n")
+    assert len(output) <= budget
+    cli = json.loads(output)
+
+    async with _session(tmp_path, "--project", str(manifest), roots=None) as client:
+        result = await client.call_tool("get_context", {
+            "anchors": ["get_origin"],
+            "repos": repos,
+            "budget": budget,
+        })
+    assert not result.isError, result.content
+    assert cli == result.structuredContent
+
+    if budget == 512:
+        assert cli["omitted"] > 0
+    else:
+        assert {hit["repo"] for hit in cli["evidence"]} == set(repos)
+        assert all(hit["path"] == "app.py" and hit["ref"] for hit in cli["evidence"])
+    assert not list(tmp_path.rglob(".repobrain"))
 
 
 @pytest.mark.asyncio
@@ -178,3 +227,34 @@ async def test_get_context_does_not_discover_manifests_or_widen_pinned_subdirect
         result = await client.call_tool("get_context", {"anchors": ["get_origin"]})
         assert result.isError
         assert "checkout root" in result.content[0].text
+
+
+def test_git_helpers_detach_stdin_from_mcp_stdio(tmp_path, monkeypatch):
+    """Git subprocesses spawned under rb-mcp must never inherit stdin."""
+    from repobrain_engine.hub import _utils, incremental
+
+    recorded_stdin: list[object] = []
+
+    def fake_run(cmd, **kwargs):
+        recorded_stdin.append(kwargs.get("stdin"))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    _utils.run_git(["status"], cwd=tmp_path)
+    incremental._run_git(tmp_path, ["status"])
+    assert recorded_stdin == [subprocess.DEVNULL, subprocess.DEVNULL]
+
+
+@pytest.mark.asyncio
+async def test_scan_only_refresh_does_not_write_to_stdout(tmp_path, monkeypatch, capsys):
+    """refresh_pipeline must keep stdout clean for MCP JSON-RPC framing."""
+    api = _project(tmp_path, "api")
+    monkeypatch.setenv("RB_REFRESH_SCAN_ONLY", "1")
+    monkeypatch.setenv("RB_HOST_RUNNER", "generic")
+    monkeypatch.setenv("RB_HOST_COMMAND", "")
+
+    status = await pipeline.refresh_pipeline(api, full=True)
+    captured = capsys.readouterr()
+    assert status.overall_status == "success"
+    assert captured.out == ""
+    assert "Refresh status: success" in captured.err

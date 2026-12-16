@@ -81,6 +81,46 @@ def test_read_file_line_range(tmp_path: Path) -> None:
     assert "    1  line 1" not in result
 
 
+def test_read_file_range_ending_past_eof_returns_available_lines(tmp_path: Path) -> None:
+    (tmp_path / "demo.py").write_text("one\ntwo\nthree\n")
+    tools = _make_tools(tmp_path)
+    result = tools["read_file"]("demo.py", start_line=2, end_line=600)
+    assert result == (
+        "--- demo.py (lines 2-3 of 3) ---\n"
+        "    2  two\n"
+        "    3  three"
+    )
+
+
+def test_read_file_start_past_eof_reports_line_count(tmp_path: Path) -> None:
+    (tmp_path / "main.py").write_text("print('hi')\n")
+    tools = _make_tools(tmp_path)
+    result = tools["read_file"]("main.py", 500, 600)
+    assert result == (
+        "Error: start_line 500 is past the end of 'main.py', which has 1 line(s)."
+    )
+
+
+def test_read_file_reversed_range(tmp_path: Path) -> None:
+    (tmp_path / "demo.py").write_text("one\ntwo\nthree\n")
+    tools = _make_tools(tmp_path)
+    result = tools["read_file"]("demo.py", start_line=3, end_line=2)
+    assert result == (
+        "Error: invalid line range for 'demo.py': end_line (2) is before "
+        "start_line (3)."
+    )
+
+
+def test_read_file_empty_file(tmp_path: Path) -> None:
+    (tmp_path / "empty.py").write_text("")
+    tools = _make_tools(tmp_path)
+    assert tools["read_file"]("empty.py") == "File 'empty.py' is empty (0 lines)."
+    assert (
+        tools["read_file"]("empty.py", 500, 600)
+        == "File 'empty.py' is empty (0 lines)."
+    )
+
+
 def test_read_file_rejects_traversal(tmp_path: Path) -> None:
     tools = _make_tools(tmp_path)
     result = tools["read_file"]("../../etc/passwd")

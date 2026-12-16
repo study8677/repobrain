@@ -57,6 +57,8 @@ def _file_keys(files: list[str], scope: dict[str, Path]) -> set[tuple[str, str]]
             raise ValueError("Qualify --file with repo:path for a project.")
         if repo not in scope:
             raise ValueError(f"Unknown repository for --file: {repo}")
+        while path.startswith("./"):
+            path = path[2:]
         selected.add((repo, path))
     return selected
 
@@ -70,8 +72,8 @@ def _literal_hits(
     for name, repo in checkouts.items():
         for alias, path in files:
             if alias == name:
-                repo.lines(path)
-                if not terms:
+                lines = repo.lines(path)
+                if lines and not terms:
                     hits.append((100, (name, path, 1)))
         if needle is None:
             continue
@@ -302,6 +304,11 @@ def query_context(
         raise ValueError("Use --expand separately from query terms and --impact.")
     terms = _terms(task, anchors or [])
     if not terms and not expand and not files:
+        if task.strip():
+            raise ValueError(
+                "Task text produced no searchable terms. Retry with --anchor SYMBOL "
+                "(or MCP anchors) for an exact identifier, or supply a file."
+            )
         raise ValueError(
             "Supply a code anchor, file, searchable task or evidence reference."
         )

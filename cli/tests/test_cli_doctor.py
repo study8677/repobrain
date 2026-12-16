@@ -280,6 +280,91 @@ def test_versioned_doctor_follows_checked_out_commit(tmp_path: Path, monkeypatch
         reset_settings()
 
 
+@pytest.mark.parametrize("condition", ["current", "damaged", "null-records", "invalid-row", "old-cache", "stale", "dirty"])
+def test_doctor_scan_only_generation(tmp_path: Path, monkeypatch, condition: str) -> None:
+    pytest.importorskip("repobrain_engine")
+    from repobrain_engine.hub.project_pipeline import refresh_project
+    from repobrain_engine.hub.storage import active_generation_root
+
+    def git(*args: str) -> None:
+        subprocess.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True,
+        )
+
+    git("init", "-q")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test")
+    git("config", "commit.gpgsign", "false")
+    git("config", "core.hooksPath", str(tmp_path / ".git" / "no-hooks"))
+    (tmp_path / "app.py").write_text("def value(): return 7\n", encoding="utf-8")
+    git("add", "app.py")
+    git("commit", "-qm", "Add example")
+    monkeypatch.delenv("RB_REFRESH_SCAN_ONLY", raising=False)
+
+    refreshed = refresh_project(tmp_path, scan_only=True)
+    assert not refreshed["partial"], refreshed
+    assert refreshed["repos"][0]["scan_only"] is True
+
+    if condition == "damaged":
+        root = active_generation_root(tmp_path)
+        assert root is not None
+        (root / "snapshot.json").write_text("{}", encoding="utf-8")
+    elif condition in {"null-records", "invalid-row", "old-cache"}:
+        import json
+
+        root = active_generation_root(tmp_path)
+        assert root is not None
+        snapshot_path = root / "snapshot.json"
+        snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+        cache = snapshot["context_index"]
+        if condition == "invalid-row":
+            cache["records"]["app.py"] = [{"kind": "not-a-contract"}]
+        else:
+            cache["records"] = None
+        if condition == "old-cache":
+            cache["version"] = -1
+        snapshot_path.write_text(json.dumps(snapshot), encoding="utf-8")
+    elif condition == "stale":
+        git("commit", "--allow-empty", "-qm", "Advance HEAD")
+    elif condition == "dirty":
+        (tmp_path / "app.py").write_text("def value(): return 8\n", encoding="utf-8")
+
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.example.test/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "unit-test-placeholder")
+    monkeypatch.setenv("OPENAI_MODEL", "test")
+    with _mock_provider_ok():
+        result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0, result.exception
+    if condition in {"current", "old-cache"}:
+        assert "✓ Knowledge base health: scan-only index matches current commit" in result.output
+        assert "rb-context" in result.output
+        assert "no model-generated documents" in result.output
+    elif condition == "dirty":
+        assert "⚠ Knowledge base health: scan-only index matches current commit" in result.output
+        assert "working tree has uncommitted changes" in result.output
+    else:
+        assert "⚠ Knowledge base health:" in result.output
+        assert "scan-only index matches current commit" not in result.output
+
+
+def test_knowledge_health_without_installed_engine(tmp_path: Path) -> None:
+    from rb_cli.cli import _knowledge_health
+
+    control = tmp_path / ".repobrain"
+    control.mkdir()
+    (control / "current.json").write_text("{}", encoding="utf-8")
+
+    def import_without_engine(name, *args, **kwargs):
+        if name.startswith("repobrain_engine"):
+            raise ImportError("No module named repobrain_engine")
+        return _ORIGINAL_IMPORT(name, *args, **kwargs)
+
+    with patch("builtins.__import__", side_effect=import_without_engine):
+        prefix, message = _knowledge_health(tmp_path)
+
+    assert prefix == "⚠"
+    assert "scan-only index matches current commit" not in message
 # ── User-level runner defaults (~/.config/repobrain/.env) ──────────
 
 
@@ -420,3 +505,99 @@ def test_doctor_user_file_scope_is_runner_keys_only(
     assert result.exit_code == 1
     assert "✗ .env config: .env missing; run rb-setup" in result.output
     assert "sk-hush" not in result.output
+
+
+# ── The doctor and the engine must resolve the same runner (#142) ──────────
+
+
+def _engine_resolution(workspace: Path) -> tuple[str, str]:
+    """Resolve the runner exactly the way the engine does, for comparison."""
+    pytest.importorskip("repobrain_engine")
+    from repobrain_engine.config import get_settings, use_workspace_settings
+
+    with use_workspace_settings(workspace):
+        settings = get_settings()
+        return settings.RB_HOST_RUNNER, settings.RB_HOST_COMMAND
+
+
+def _doctor_resolution(workspace: Path) -> tuple[str, str]:
+    """Resolve the runner exactly the way `rb doctor` does."""
+    from rb_cli.cli import _load_workspace_env
+
+    _, values, _applied = _load_workspace_env(workspace)
+    return values.get("RB_HOST_RUNNER", ""), values.get("RB_HOST_COMMAND", "")
+
+
+@pytest.mark.parametrize(
+    ("case", "process_env", "project_env", "user_env"),
+    [
+        pytest.param(
+            "explicitly empty RB_HOST_RUNNER in the process env",
+            {"RB_HOST_RUNNER": ""},
+            None,
+            "RB_HOST_RUNNER=codex\n",
+            id="empty-process-runner",
+        ),
+        pytest.param(
+            "lowercase rb_host_runner in the project .env",
+            None,
+            "rb_host_runner=generic\n",
+            "RB_HOST_RUNNER=codex\n",
+            id="lowercase-project-runner",
+        ),
+        pytest.param(
+            "explicitly empty RB_HOST_COMMAND in the process env",
+            {"RB_HOST_COMMAND": ""},
+            "RB_HOST_RUNNER=generic\nRB_HOST_COMMAND=cli {prompt_file}\n",
+            "RB_HOST_COMMAND=other --prompt {prompt_file}\n",
+            id="empty-process-command",
+        ),
+    ],
+)
+def test_doctor_resolves_the_runner_exactly_like_the_engine(
+    tmp_path: Path,
+    monkeypatch,
+    isolated_home: Path,
+    case: str,
+    process_env: dict[str, str] | None,
+    project_env: str | None,
+    user_env: str,
+) -> None:
+    """The three cases where doctor and engine used to disagree (#142).
+
+    An explicitly empty value from the process env or the project .env must
+    stay empty — not fall back to the user default — a lowercase project key
+    must resolve like pydantic's case-insensitive match, and an empty
+    RB_HOST_COMMAND from the process env must clear the project's command.
+    """
+    _clear_config_env(monkeypatch)
+    _write_user_defaults(isolated_home, user_env)
+    if project_env is not None:
+        (tmp_path / ".env").write_text(project_env, encoding="utf-8")
+    for key, value in (process_env or {}).items():
+        monkeypatch.setenv(key, value)
+
+    assert _doctor_resolution(tmp_path) == _engine_resolution(tmp_path), case
+
+
+def test_an_explicitly_empty_runner_does_not_report_the_user_default(
+    tmp_path: Path, monkeypatch, isolated_home: Path
+) -> None:
+    """`RB_HOST_RUNNER=` in the process env keeps the runner unset end to end.
+
+    Doctor used to fall back to the user default and report codex as ready;
+    it must agree with the engine that the runner is empty and no host
+    runner is configured.
+    """
+    _write_user_defaults(isolated_home, "RB_HOST_RUNNER=codex\n")
+    _write_knowledge(tmp_path)
+    _clear_config_env(monkeypatch)
+    monkeypatch.setenv("RB_HOST_RUNNER", "")
+
+    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
+        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
+            result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert "✓ user config: RB_HOST_RUNNER=codex" not in result.output
+    assert "codex host runner" not in result.output

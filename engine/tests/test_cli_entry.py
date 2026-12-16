@@ -311,3 +311,29 @@ def test_refresh_main_propagates_non_success(state, code, monkeypatch, capsys):
         _cli_entry.refresh_main([])
     assert error.value.code == code
     assert 'Knowledge base updated' not in capsys.readouterr().out
+
+
+def test_ask_json_keeps_sources_after_workspace_edit(monkeypatch, capsys):
+    import json
+
+    from repobrain_engine import _cli_entry
+    from repobrain_engine._answer_format import WORKSPACE_CHANGE_SUFFIX
+    from repobrain_engine.hub.host_runner import HostRunnerAnswer
+
+    answer = HostRunnerAnswer("See the parser.", ["parser.py:5"], ["Local files only"])
+    rendered = answer.to_markdown() + WORKSPACE_CHANGE_SUFFIX
+    monkeypatch.setattr(_cli_entry, "_run_ask_pipeline", lambda workspace, question: rendered)
+    _cli_entry.ask_main(["Where?", "--workspace", ".", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["answer"] == answer.answer + WORKSPACE_CHANGE_SUFFIX
+    assert payload["sources"] == answer.sources
+    assert payload["limitations"] == answer.limitations
+
+
+def test_sources_in_plain_prose_are_not_a_section():
+    from repobrain_engine import _cli_entry
+
+    text = "Sources of errors include empty files."
+    assert _cli_entry._split_answer_sections(text) == {
+        "answer": text, "sources": [], "limitations": [],
+    }
