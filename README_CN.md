@@ -152,7 +152,7 @@ AI 知识生成和静态代码图索引是不同的工作负载。
         <img src="https://github.com/Lling0000.png" width="80" /><br/>
         <b>⭐ Lling0000</b>
       </a><br/>
-      <sub><b>主要贡献者</b> · 创意建议 · 项目管理员 · 项目构想与反馈</sub>
+      <sub><b>主要贡献者</b> · 创意建议 · 项目管理员 · 项目构想与反馈 · 扫描修复 · 智能体分组增量刷新 (#96, #97, #98, #114)</sub>
     </td>
     <td align="center" width="20%">
       <a href="https://github.com/h13181278389">
@@ -176,8 +176,8 @@ AI 知识生成和静态代码图索引是不同的工作负载。
       <sub>沙盒 MVP · OpenSpec 工作流 · 技术分析文档 · PHILOSOPHY</sub>
     </td>
     <td align="center" width="20%">
-      <a href="https://github.com/chenyi">
-        <img src="https://github.com/chenyi.png" width="80" /><br/>
+      <a href="https://github.com/jacobcy">
+        <img src="https://github.com/jacobcy.png" width="80" /><br/>
         <b>Chen Yi</b>
       </a><br/>
       <sub>首个 CLI 原型 · 753 行重构 · DummyClient 提取 · 快速开始文档</sub>
@@ -235,14 +235,197 @@ AI 知识生成和静态代码图索引是不同的工作负载。
       </a><br/>
       <sub>统一指令层围绕 <code>AGENTS.md</code> (#41)</sub>
     </td>
-  </tr>
-  <tr>
     <td align="center" width="20%">
       <a href="https://github.com/xiaolai">
         <img src="https://github.com/xiaolai.png" width="80" /><br/>
         <b>xiaolai</b>
       </a><br/>
       <sub><a href="https://github.com/xiaolai/nlpm-for-claude">NLPM</a> 审计反馈 · Skill frontmatter 修复 · 依赖版本卫生审查 (#51, #52, #53)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/juzi5201314">
+        <img src="https://github.com/juzi5201314.png" width="80" /><br/>
+        <b>juzi5201314</b>
+      </a><br/>
+      <sub>刷新重试 · 推理强度设置 · 流式输出 (#55)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/TomFinn429">
+        <img src="https://github.com/TomFinn429.png" width="80" /><br/>
+        <b>TomFinn429</b>
+      </a><br/>
+      <sub>TypeScript 和 JavaScript 语义适配器 (#79)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="20%">
+      <a href="https://github.com/leisen6688">
+        <img src="https://github.com/leisen6688.png" width="80" /><br/>
+        <b>leisen6688</b>
+      </a><br/>
+      <sub>提交快速扫描改进，覆盖工作区变更和非 ASCII 路径 (#99)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/lsen66134">
+        <img src="https://github.com/lsen66134.png" width="80" /><br/>
+        <b>lsen66134</b>
+      </a><br/>
+      <sub>实现快速扫描对本地变更和特殊文件名的支持 (#99)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/chuanqichuanqi">
+        <img src="https://github.com/chuanqichuanqi.png" width="80" /><br/>
+        <b>chuanqichuanqi</b>
+      </a><br/>
+      <sub>安装验证说明 (#107)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/Li-Guangsen">
+        <img src="https://github.com/Li-Guangsen.png" width="80" /><br/>
+        <b>Li-Guangsen</b>
+      </a><br/>
+      <sub>智能体失败时保留多模块分析结果 (#122)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/YankongLi">
+        <img src="https://github.com/YankongLi.png" width="80" /><br/>
+        <b>YankongLi</b>
+      </a><br/>
+      <sub>Windows 下的 Git 输出解码修复 (#125)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="20%">
+      <a href="https://github.com/ThanhNguyxn07">
+        <img src="https://github.com/ThanhNguyxn07.png" width="80" /><br/>
+        <b>ThanhNguyxn07</b>
+      </a><br/>
+      <sub><code>rb-setup</code> 的 Git 本地排除规则 (#134)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/Beehtrix">
+        <img src="https://github.com/Beehtrix.png" width="80" /><br/>
+        <b>Beehtrix</b>
+      </a><br/>
+      <sub>宿主调用与模块处理共用超时预算 (#139)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/addielaruee">
+        <img src="https://github.com/addielaruee.png" width="80" /><br/>
+        <b>addielaruee</b>
+      </a><br/>
+      <sub>过滤空文件 · 合并分组时遵守文件数和 token 上限 (#166, #168)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/rohan4naik">
+        <img src="https://github.com/rohan4naik.png" width="80" /><br/>
+        <b>rohan4naik</b>
+      </a><br/>
+      <sub><code>read_file</code> 无效行范围报错 (#169)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/sworddemon85-create">
+        <img src="https://github.com/sworddemon85-create.png" width="80" /><br/>
+        <b>sworddemon85-create</b>
+      </a><br/>
+      <sub>CLI 任务参数传递 · 相对路径提示处理 (#170, #171)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="20%">
+      <a href="https://github.com/RiyanshJaiswal">
+        <img src="https://github.com/RiyanshJaiswal.png" width="80" /><br/>
+        <b>RiyanshJaiswal</b>
+      </a><br/>
+      <sub>暂存变更检测 · 清单诊断 · 产物过滤 · JS 路由解析 · MCP 文档 · 索引检查 (#172, #175, #176, #177, #178, #179)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/VENKATESH7569">
+        <img src="https://github.com/VENKATESH7569.png" width="80" /><br/>
+        <b>VENKATESH7569</b>
+      </a><br/>
+      <sub>显示工作区变更警告时保留结构化引用 (#173)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/suryatejabatchu08">
+        <img src="https://github.com/suryatejabatchu08.png" width="80" /><br/>
+        <b>suryatejabatchu08</b>
+      </a><br/>
+      <sub>模块文档路径冲突检测 (#174)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/suirindo">
+        <img src="https://github.com/suirindo.png" width="80" /><br/>
+        <b>suirindo</b>
+      </a><br/>
+      <sub>CLI 与 MCP 证据一致性测试 · Compose 服务映射指南 (#180, #210)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/Dani-Google">
+        <img src="https://github.com/Dani-Google.png" width="80" /><br/>
+        <b>Dani-Google</b>
+      </a><br/>
+      <sub>通过完整的已跟踪文件差异哈希检测变更 (#181)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="20%">
+      <a href="https://github.com/HeyImBG">
+        <img src="https://github.com/HeyImBG.png" width="80" /><br/>
+        <b>HeyImBG</b>
+      </a><br/>
+      <sub>MCP 分页 · 离线 PR 审查指南 · 主题重命名和路由删除测试 · 多仓库基准测试 (#182, #207, #212, #213, #214)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/KumarPriyam123">
+        <img src="https://github.com/KumarPriyam123.png" width="80" /><br/>
+        <b>KumarPriyam123</b>
+      </a><br/>
+      <sub>回答期间检测未跟踪文件变更并告警 (#184)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/ittanInCN">
+        <img src="https://github.com/ittanInCN.png" width="80" /><br/>
+        <b>ittanInCN</b>
+      </a><br/>
+      <sub>仓库状态检查的并发控制 (#186)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/baoxiaohanly-cmd">
+        <img src="https://github.com/baoxiaohanly-cmd.png" width="80" /><br/>
+        <b>baoxiaohanly-cmd</b>
+      </a><br/>
+      <sub>任务缺少可检索词时提示使用 <code>--anchor</code> (#187)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/A3GlS">
+        <img src="https://github.com/A3GlS.png" width="80" /><br/>
+        <b>A3GlS</b>
+      </a><br/>
+      <sub>区分 RPC 调用版本的反向影响分析测试 (#204)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="20%">
+      <a href="https://github.com/JuanMCanchala">
+        <img src="https://github.com/JuanMCanchala.png" width="80" /><br/>
+        <b>JuanMCanchala</b>
+      </a><br/>
+      <sub>加速引用展开 · 网关路由测试 (#205, #209)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/kapilrc">
+        <img src="https://github.com/kapilrc.png" width="80" /><br/>
+        <b>kapilrc</b>
+      </a><br/>
+      <sub>事件扇出与按消息代理匹配主题的测试 (#208)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/hskl18">
+        <img src="https://github.com/hskl18.png" width="80" /><br/>
+        <b>hskl18</b>
+      </a><br/>
+      <sub>跨语言代码检索指南 (#215)</sub>
     </td>
   </tr>
 </table>
