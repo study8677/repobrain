@@ -72,6 +72,20 @@ def _repo(path: Path, commit_workspace) -> str:
     return commit_workspace(path)
 
 
+def test_documented_shop_manifest_resolves_relative_checkouts(tmp_path, commit_workspace):
+    example = Path(__file__).resolve().parents[2] / "docs" / "examples" / "shop.json"
+    root = tmp_path / "shop"
+    web, api = root / "web", root / "api"
+    _repo(web, commit_workspace)
+    _repo(api, commit_workspace)
+    manifest = root / "shop.json"
+    manifest.write_bytes(example.read_bytes())
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+
+    assert resolve_scope(unrelated, project=str(manifest)) == {"web": web, "api": api}
+
+
 def test_scope_discovery_and_filtering(tmp_path, commit_workspace):
     root = tmp_path / "web"
     _repo(root, commit_workspace)
@@ -347,3 +361,32 @@ def test_status_cli_returns_partial_json_and_exits_3_on_missing_repo(
         "unavailable",
         "unindexed",
     ]
+
+
+def test_partial_status_then_scoped_read_only_retry(tmp_path, commit_workspace, capsys):
+    _repo(tmp_path / "web", commit_workspace)
+    manifest = _manifest(
+        tmp_path / "shop.json", ("web", "web"), ("worker", "worker")
+    )
+    before = manifest.read_bytes()
+    with pytest.raises(SystemExit) as exc:
+        _cli_entry.refresh_main(["--status", "--project", str(manifest)])
+    assert exc.value.code == 3
+    original = json.loads(capsys.readouterr().out)
+    assert original["partial"]
+    assert [row["id"] for row in original["repos"]
+            if row["state"] == "unavailable"] == ["worker"]
+    _repo(tmp_path / "worker", commit_workspace)
+    try:
+        _cli_entry.refresh_main(
+            ["--status", "--project", str(manifest), "--repo", "worker"]
+        )
+    except SystemExit as exc:
+        assert exc.code == 0
+    retry = json.loads(capsys.readouterr().out)
+    assert not retry["partial"]
+    assert [row["id"] for row in retry["repos"]] == ["worker"]
+    assert original["partial"]
+    assert manifest.read_bytes() == before
+    assert not any((tmp_path / name / ".repobrain").exists()
+                   for name in ("web", "worker"))

@@ -383,7 +383,7 @@ def group_files(
         groups = [_make_group("main", non_test_files)] if non_test_files else []
         if test_files:
             groups.extend(_chunk_files("tests", test_files, token_budget))
-        return groups
+        return _dedupe_group_names(groups)
 
     # Signal 1: Import graph connected components
     dep_graph = build_file_dependency_graph(non_test_files, workspace)
@@ -410,7 +410,44 @@ def group_files(
         test_groups = _chunk_files("tests", test_files, token_budget)
         final_groups.extend(test_groups)
 
-    return final_groups
+    return _dedupe_group_names(final_groups)
+
+
+def _dedupe_group_names(groups: list[FileGroup]) -> list[FileGroup]:
+    """Give every group in a module a distinct name.
+
+    Group names become document paths (``agents/<module>/<group>.md``), so
+    two groups sharing a name — e.g. ``shop/north/views`` and
+    ``shop/south/views`` both chunking to ``views`` — collide on disk and
+    trip the refresh preflight check. Qualify later duplicates with their
+    parent directory names first (``south_views``), then fall back to a
+    numeric suffix. The first group keeps its original name, and no rename
+    may steal a name another group already owns.
+    """
+    reserved = {group.name for group in groups}
+    used: set[str] = set()
+    for group in groups:
+        if group.name not in used:
+            used.add(group.name)
+            continue
+        candidates: list[str] = []
+        if group.files:
+            parts = Path(group.files[0].rel_path).parent.parts
+            # Qualify with progressively more of the parent path:
+            # south_views, then shop_south_views, ...
+            for depth in range(2, len(parts) + 1):
+                candidates.append("_".join(parts[-depth:]))
+        suffix = 2
+        while True:
+            candidates.append(f"{group.name}_{suffix}")
+            suffix += 1
+            candidate = candidates.pop(0)
+            if candidate not in used and candidate not in reserved:
+                group.name = candidate
+                break
+        used.add(group.name)
+        reserved.add(group.name)
+    return groups
 
 
 def _make_group(name: str, files: list[SourceFile]) -> FileGroup:

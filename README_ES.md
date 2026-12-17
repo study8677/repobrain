@@ -163,7 +163,21 @@ indexar un grafo estático son cargas de trabajo diferentes.
         <img src="https://github.com/Lling0000.png" width="80" /><br/>
         <b>⭐ Lling0000</b>
       </a><br/>
-      <sub><b>Contribuidor Principal</b> · Sugerencias creativas · Administrador del proyecto · Ideación y feedback</sub>
+      <sub><b>Contribuidor Principal</b> · Sugerencias creativas · Administrador del proyecto · Ideación y feedback · Correcciones del escaneo · Actualización incremental por grupo de agentes (#96, #97, #98, #114)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/h13181278389">
+        <img src="https://github.com/h13181278389.png" width="80" /><br/>
+        <b>h13181278389</b>
+      </a><br/>
+      <sub><b>Colaborador principal</b> · Gracias por tu apoyo, comentarios y aportes a RepoBrain</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/flyw1015">
+        <img src="https://github.com/flyw1015.png" width="80" /><br/>
+        <b>flyw1015</b>
+      </a><br/>
+      <sub><b>Colaborador principal</b> · Gracias por tu apoyo, comentarios y aportes a RepoBrain</sub>
     </td>
     <td align="center" width="20%">
       <a href="https://github.com/devalexanderdaza">
@@ -173,12 +187,14 @@ indexar un grafo estático son cargas de trabajo diferentes.
       <sub>Sandbox MVP · Workflows OpenSpec · Docs de análisis técnico · PHILOSOPHY</sub>
     </td>
     <td align="center" width="20%">
-      <a href="https://github.com/chenyi">
-        <img src="https://github.com/chenyi.png" width="80" /><br/>
+      <a href="https://github.com/jacobcy">
+        <img src="https://github.com/jacobcy.png" width="80" /><br/>
         <b>Chen Yi</b>
       </a><br/>
       <sub>Primer prototipo CLI · Refactor de 753 líneas · Extracción DummyClient · Docs quick-start</sub>
     </td>
+  </tr>
+  <tr>
     <td align="center" width="20%">
       <a href="https://github.com/Subham-KRLX">
         <img src="https://github.com/Subham-KRLX.png" width="80" /><br/>
@@ -193,8 +209,6 @@ indexar un grafo estático son cargas de trabajo diferentes.
       </a><br/>
       <sub>Fix ventana de contexto de memoria · Manejo graceful de cierre MCP (#28)</sub>
     </td>
-  </tr>
-  <tr>
     <td align="center" width="20%">
       <a href="https://github.com/goodmorning10">
         <img src="https://github.com/goodmorning10.png" width="80" /><br/>
@@ -203,12 +217,21 @@ indexar un grafo estático son cargas de trabajo diferentes.
       <sub>Mejora de carga de contexto en <code>rb ask</code> — añadió CONTEXT.md, AGENTS.md y memory/*.md como fuentes de contexto (#29)</sub>
     </td>
     <td align="center" width="20%">
+      <a href="https://github.com/abhigyanpatwari">
+        <img src="https://github.com/abhigyanpatwari.png" width="80" /><br/>
+        <b>Abhigyan Patwari</b>
+      </a><br/>
+      <sub>Grafo de conocimiento para <code>rb ask</code> · Búsqueda de símbolos, grafos de llamadas y análisis de impacto</sub>
+    </td>
+    <td align="center" width="20%">
       <a href="https://github.com/BBear0115">
         <img src="https://github.com/BBear0115.png" width="80" /><br/>
         <b>BBear0115</b>
       </a><br/>
       <sub>Empaquetado de skills y mejoras de recuperación KG · Sincronización README multilingüe (#30)</sub>
     </td>
+  </tr>
+  <tr>
     <td align="center" width="20%">
       <a href="https://github.com/SunkenCost">
         <img src="https://github.com/SunkenCost.png" width="80" /><br/>
@@ -223,14 +246,197 @@ indexar un grafo estático son cargas de trabajo diferentes.
       </a><br/>
       <sub>Superficie de instrucciones unificada en torno a <code>AGENTS.md</code> (#41)</sub>
     </td>
-  </tr>
-  <tr>
     <td align="center" width="20%">
       <a href="https://github.com/xiaolai">
         <img src="https://github.com/xiaolai.png" width="80" /><br/>
         <b>xiaolai</b>
       </a><br/>
       <sub>Feedback de auditoría <a href="https://github.com/xiaolai/nlpm-for-claude">NLPM</a> · Fixes de frontmatter de skills · Revisión de higiene de dependencias (#51, #52, #53)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/juzi5201314">
+        <img src="https://github.com/juzi5201314.png" width="80" /><br/>
+        <b>juzi5201314</b>
+      </a><br/>
+      <sub>Reintentos de actualización · Ajustes de razonamiento · Respuestas en streaming (#55)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/TomFinn429">
+        <img src="https://github.com/TomFinn429.png" width="80" /><br/>
+        <b>TomFinn429</b>
+      </a><br/>
+      <sub>Adaptador semántico para TypeScript y JavaScript (#79)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="20%">
+      <a href="https://github.com/leisen6688">
+        <img src="https://github.com/leisen6688.png" width="80" /><br/>
+        <b>leisen6688</b>
+      </a><br/>
+      <sub>PR de escaneo rápido para cambios locales y rutas no ASCII (#99)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/lsen66134">
+        <img src="https://github.com/lsen66134.png" width="80" /><br/>
+        <b>lsen66134</b>
+      </a><br/>
+      <sub>Implementación del escaneo rápido de cambios locales y nombres especiales (#99)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/chuanqichuanqi">
+        <img src="https://github.com/chuanqichuanqi.png" width="80" /><br/>
+        <b>chuanqichuanqi</b>
+      </a><br/>
+      <sub>Guía de verificación de la instalación (#107)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/Li-Guangsen">
+        <img src="https://github.com/Li-Guangsen.png" width="80" /><br/>
+        <b>Li-Guangsen</b>
+      </a><br/>
+      <sub>Conservación de resultados de varios módulos si falla un agente (#122)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/YankongLi">
+        <img src="https://github.com/YankongLi.png" width="80" /><br/>
+        <b>YankongLi</b>
+      </a><br/>
+      <sub>Decodificación de la salida de Git en Windows (#125)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="20%">
+      <a href="https://github.com/ThanhNguyxn07">
+        <img src="https://github.com/ThanhNguyxn07.png" width="80" /><br/>
+        <b>ThanhNguyxn07</b>
+      </a><br/>
+      <sub>Exclusiones locales de Git en <code>rb-setup</code> (#134)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/Beehtrix">
+        <img src="https://github.com/Beehtrix.png" width="80" /><br/>
+        <b>Beehtrix</b>
+      </a><br/>
+      <sub>Límite de tiempo compartido entre el módulo y la llamada al anfitrión (#139)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/addielaruee">
+        <img src="https://github.com/addielaruee.png" width="80" /><br/>
+        <b>addielaruee</b>
+      </a><br/>
+      <sub>Filtrado de archivos vacíos · Límites de archivos y tokens al fusionar grupos (#166, #168)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/rohan4naik">
+        <img src="https://github.com/rohan4naik.png" width="80" /><br/>
+        <b>rohan4naik</b>
+      </a><br/>
+      <sub>Errores de rango de líneas en <code>read_file</code> (#169)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/sworddemon85-create">
+        <img src="https://github.com/sworddemon85-create.png" width="80" /><br/>
+        <b>sworddemon85-create</b>
+      </a><br/>
+      <sub>Argumentos de tareas en la CLI · Rutas relativas como pistas (#170, #171)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="20%">
+      <a href="https://github.com/RiyanshJaiswal">
+        <img src="https://github.com/RiyanshJaiswal.png" width="80" /><br/>
+        <b>RiyanshJaiswal</b>
+      </a><br/>
+      <sub>Cambios preparados · Diagnóstico de manifiestos · Filtrado de artefactos · Rutas JS · Documentación MCP · Validación de índices (#172, #175, #176, #177, #178, #179)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/VENKATESH7569">
+        <img src="https://github.com/VENKATESH7569.png" width="80" /><br/>
+        <b>VENKATESH7569</b>
+      </a><br/>
+      <sub>Conservación de citas estructuradas junto a avisos de cambios (#173)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/suryatejabatchu08">
+        <img src="https://github.com/suryatejabatchu08.png" width="80" /><br/>
+        <b>suryatejabatchu08</b>
+      </a><br/>
+      <sub>Detección de conflictos de rutas entre documentos de módulos (#174)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/suirindo">
+        <img src="https://github.com/suirindo.png" width="80" /><br/>
+        <b>suirindo</b>
+      </a><br/>
+      <sub>Pruebas de equivalencia entre CLI y MCP · Guía de mapeo de servicios de Compose (#180, #210)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/Dani-Google">
+        <img src="https://github.com/Dani-Google.png" width="80" /><br/>
+        <b>Dani-Google</b>
+      </a><br/>
+      <sub>Detección de cambios mediante el hash completo de las diferencias en archivos rastreados (#181)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="20%">
+      <a href="https://github.com/HeyImBG">
+        <img src="https://github.com/HeyImBG.png" width="80" /><br/>
+        <b>HeyImBG</b>
+      </a><br/>
+      <sub>Paginación MCP · Guía de revisión de PR sin conexión · Pruebas de cambios de tema y rutas eliminadas · Rendimiento multirrepositorio (#182, #207, #212, #213, #214)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/KumarPriyam123">
+        <img src="https://github.com/KumarPriyam123.png" width="80" /><br/>
+        <b>KumarPriyam123</b>
+      </a><br/>
+      <sub>Avisos de cambios en archivos sin seguimiento durante la respuesta (#184)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/ittanInCN">
+        <img src="https://github.com/ittanInCN.png" width="80" /><br/>
+        <b>ittanInCN</b>
+      </a><br/>
+      <sub>Concurrencia limitada al comprobar el estado de repositorios (#186)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/baoxiaohanly-cmd">
+        <img src="https://github.com/baoxiaohanly-cmd.png" width="80" /><br/>
+        <b>baoxiaohanly-cmd</b>
+      </a><br/>
+      <sub>Sugerencia de <code>--anchor</code> para tareas sin términos de búsqueda (#187)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/A3GlS">
+        <img src="https://github.com/A3GlS.png" width="80" /><br/>
+        <b>A3GlS</b>
+      </a><br/>
+      <sub>Pruebas de impacto inverso para llamadas RPC con distintas versiones (#204)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="20%">
+      <a href="https://github.com/JuanMCanchala">
+        <img src="https://github.com/JuanMCanchala.png" width="80" /><br/>
+        <b>JuanMCanchala</b>
+      </a><br/>
+      <sub>Expansión de referencias más rápida · Pruebas de enrutamiento de pasarela (#205, #209)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/kapilrc">
+        <img src="https://github.com/kapilrc.png" width="80" /><br/>
+        <b>kapilrc</b>
+      </a><br/>
+      <sub>Pruebas de distribución de eventos y coincidencia de temas por intermediario (#208)</sub>
+    </td>
+    <td align="center" width="20%">
+      <a href="https://github.com/hskl18">
+        <img src="https://github.com/hskl18.png" width="80" /><br/>
+        <b>hskl18</b>
+      </a><br/>
+      <sub>Guía de búsqueda de código entre idiomas (#215)</sub>
     </td>
   </tr>
 </table>

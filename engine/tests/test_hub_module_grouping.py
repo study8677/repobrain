@@ -205,6 +205,32 @@ def test_group_files_chunks_all_test_modules(tmp_path: Path) -> None:
     assert all(len(format_group_context(group)) < 1_048_576 for group in groups)
 
 
+def test_group_files_disambiguates_identical_directory_names(tmp_path: Path) -> None:
+    """Same-named directories in one module must not share a group name.
+
+    Regression test for #217: ``shop/north/views`` and ``shop/south/views``
+    both chunked to a group named ``views``, so their document paths
+    collided and the refresh preflight check stopped the whole refresh.
+    """
+    from repobrain_engine.hub.refresh_pipeline import _check_module_doc_paths
+
+    for side in ("north", "south"):
+        _write_text(
+            tmp_path / "shop" / side / "views" / "page.py",
+            "def page(): return 1\n" + ("# padding\n" * 7000),
+        )
+
+    files = load_module_files(tmp_path / "shop", tmp_path)
+    groups = group_files(files, tmp_path)
+
+    names = [group.name for group in groups]
+    assert len(names) == len(set(names)) == 2
+    assert "views" in names
+    assert any(name.endswith("_views") for name in names)
+    # The preflight guard stays in place and now passes.
+    _check_module_doc_paths(tmp_path / "agents", {"shop": names})
+
+
 def test_resolve_module_path_handles_underscore_parent_names(tmp_path: Path) -> None:
     """Auto-split module ids should resolve when the parent has underscores."""
     target = tmp_path / "docs_src" / "additional_responses"

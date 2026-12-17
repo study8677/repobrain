@@ -905,3 +905,88 @@ def test_fetch_wrapper_is_traced_when_fetch_is_not_overwritten():
 )
 def test_fetch_wrapper_is_skipped_when_fetch_is_overwritten(prelude):
     assert extract_relations("a.ts", prelude + _WRAPPER + _SAVE) == []
+
+
+def _edge_pairs(edges):
+    return {(edge["source"], edge["target"]) for edge in edges}
+
+
+def _handler(row):
+    return row["repo"], row["path"], row.get("owner") or row.get("symbol")
+
+
+def _continuations(records, seeds, *, limit=512):
+    """Return reached handlers with new third-hop edges, or None if capped."""
+    prefix, prefix_limited = scoped_links(records, seeds, max_hops=2, limit=limit)
+    extended, extended_limited = scoped_links(records, seeds, max_hops=3, limit=limit)
+    if prefix_limited or extended_limited:
+        return None
+    prefix_pairs = _edge_pairs(prefix)
+    reached = {_handler(records[i]) for pair in prefix_pairs for i in pair}
+    return {
+        _handler(records[i])
+        for pair in _edge_pairs(extended) - prefix_pairs
+        for i in pair
+        if _handler(records[i]) in reached and _handler(records[i])[2]
+    }
+
+
+def _refund_chain(*, notification=True, cycle=False):
+    def row(repo, owner, kind, role, key):
+        return dict(repo=repo, path="main.py", owner=owner, kind=kind, role=role, key=key)
+
+    # The normalized relations model the existing web -> API -> worker fixture.
+    records = [
+        row("web", "submitRefund", "http", "client", "POST /refund"),
+        row("api", "refund", "http", "server", "POST /refund"),
+        row("api", "refund", "event", "publisher", "refund.approved"),
+        row("worker", "credit", "event", "subscriber", "refund.approved"),
+        row("worker", "credit", "event", "publisher", "credit.done"),
+        row("worker", "unrelated", "event", "publisher", "other"),
+        row("decoy", "other", "event", "subscriber", "other"),
+    ]
+    if cycle:
+        # A second contract joins the already reached web and API handlers.
+        records += [
+            row("api", "refund", "event", "publisher", "refund.ack"),
+            row("web", "submitRefund", "event", "subscriber", "refund.ack"),
+        ]
+    if notification:
+        records.append(row("notifications", "notify", "event", "subscriber", "credit.done"))
+    return records
+
+
+@pytest.mark.parametrize("notification", [True, False])
+def test_third_hop_boundary_vs_true_endpoint(notification):
+    records = _refund_chain(notification=notification)
+    first, first_limited = scoped_links(records, [0], max_hops=1)
+    prefix, prefix_limited = scoped_links(records, [0], max_hops=2)
+    extended, extended_limited = scoped_links(records, [0], max_hops=3)
+    assert not (first_limited or prefix_limited or extended_limited)
+    assert _edge_pairs(first) == {(0, 1)}
+    assert _edge_pairs(prefix) == {(0, 1), (2, 3)}
+    expected = {(0, 1), (2, 3), (4, 7)} if notification else {(0, 1), (2, 3)}
+    assert _edge_pairs(extended) == expected
+    assert _continuations(records, [0]) == (
+        {("worker", "main.py", "credit")} if notification else set()
+    )
+
+
+def test_visited_cycle_and_unrelated_handler_are_not_continuations():
+    records = _refund_chain(notification=False, cycle=True)
+    prefix, limited = scoped_links(records, [0], max_hops=2)
+    assert not limited
+    assert _edge_pairs(prefix) == {(0, 1), (2, 3), (7, 8)}
+    assert scoped_links(records, [0], max_hops=3) == (prefix, False)
+    assert _continuations(records, [0]) == set()
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_edge_cap_leaves_continuation_unknown(limit):
+    records = _refund_chain()
+    prefix, prefix_limited = scoped_links(records, [0], max_hops=2, limit=limit)
+    extended, extended_limited = scoped_links(records, [0], max_hops=3, limit=limit)
+    assert len(prefix) == len(extended) == limit
+    assert prefix_limited == (limit == 1)
+    assert extended_limited
+    assert _continuations(records, [0], limit=limit) is None
