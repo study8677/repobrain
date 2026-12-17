@@ -10,6 +10,7 @@ from repobrain_engine import _cli_entry
 from repobrain_engine.hub import context_index
 from repobrain_engine.hub._utils import run_git
 from repobrain_engine.hub.context_pipeline import query_context
+from repobrain_engine.hub.project_scope import resolve_scope
 from repobrain_engine.hub.project_pipeline import (
     project_status,
     refresh_project,
@@ -709,6 +710,109 @@ def test_pr_review_impact_summary_empty_impact_reminds_to_enable_impact(shop):
     assert "--impact" not in md
 
 
+def test_evidence_handoff_requires_a_fresh_local_reference(tmp_path, commit_workspace):
+    original = tmp_path / "original"
+    recipient = tmp_path / "recipient"
+    atomic_write_text(original / "entry.py", "def submitRefund(): return 1\n")
+    commit_workspace(original)
+    run_git(["clone", "--quiet", str(original), str(recipient)], cwd=tmp_path).check_returncode()
+    for name, checkout in (("sender", original), ("receiver", recipient)):
+        atomic_write_json(
+            tmp_path / (name + ".json"),
+            dict(project="shop", members=[dict(id="web", root=checkout.name)]),
+        )
+    sender = str(tmp_path / "sender.json")
+    receiver = str(tmp_path / "receiver.json")
+    first = query_context(tmp_path, project=sender, anchors=["submitRefund"])
+    second = query_context(tmp_path, project=receiver, anchors=["submitRefund"])
+    assert first["repos"][0]["head"] == second["repos"][0]["head"]
+    a, b = first["evidence"][0], second["evidence"][0]
+    assert (a["repo"], a["path"], a["lines"]) == (b["repo"], b["path"], b["lines"])
+    assert a["ref"] != b["ref"]
+    with pytest.raises(ValueError, match="Stale evidence reference"):
+        query_context(tmp_path, project=receiver, expand=[a["ref"]])
+    expanded = query_context(tmp_path, project=receiver, expand=[b["ref"]])
+    assert expanded["evidence"][0]["text"] == a["text"]
+
+
+def _manifest_consumers(workspace, package, repos=None):
+    """Test-local prototype: exact root manifest declarations, not runtime imports."""
+    producers = []
+    consumers = []
+    for repo, root in resolve_scope(workspace, repos=repos).items():
+        text = context_index.read_source(root, "package.json")
+        if text is None:
+            continue
+        manifest = json.loads(text)
+        if manifest.get("name") == package:
+            producers.append((repo, "package.json"))
+        for section in ("dependencies", "devDependencies"):
+            if package in manifest.get(section, {}):
+                consumers.append((repo, "package.json", section))
+    return {
+        "producers": sorted(producers),
+        "consumers": sorted(consumers),
+        "ambiguous": len(producers) > 1,
+    }
+
+
+def test_npm_manifest_consumers_respect_exact_names_and_project_scope(
+    tmp_path, commit_workspace
+):
+    package = "@shop/refunds"
+    manifests = {
+        "payments-client": {"name": package},
+        "web": {"name": "web", "dependencies": {package: "^1.0.0"}},
+        "test-tools": {"name": "test-tools", "devDependencies": {package: "^1.0.0"}},
+        "refunds": {"name": "@shop/refunds-extra", "dependencies": {
+            "@shop/refunds-extra": "^1.0.0"
+        }},
+    }
+    for repo, manifest in manifests.items():
+        atomic_write_json(tmp_path / repo / "package.json", manifest)
+        if repo == "refunds":
+            atomic_write_text(tmp_path / repo / "README.md", package)
+            atomic_write_json(tmp_path / repo / "package-lock.json", {
+                "packages": {"node_modules/" + package: {"version": "1.0.0"}}
+            })
+        commit_workspace(tmp_path / repo)
+    atomic_write_json(
+        tmp_path / ".repobrain/project.json",
+        dict(project="shop", members=[dict(id=n, root=n) for n in manifests]),
+    )
+
+    result = _manifest_consumers(tmp_path, package)
+    assert result == {
+        "producers": [("payments-client", "package.json")],
+        "consumers": [
+            ("test-tools", "package.json", "devDependencies"),
+            ("web", "package.json", "dependencies"),
+        ],
+        "ambiguous": False,
+    }
+    assert _manifest_consumers(tmp_path, package, repos=["refunds"]) == {
+        "producers": [], "consumers": [], "ambiguous": False,
+    }
+    assert _manifest_consumers(
+        tmp_path, package, repos=["payments-client", "web"]
+    ) == {
+        "producers": [("payments-client", "package.json")],
+        "consumers": [("web", "package.json", "dependencies")],
+        "ambiguous": False,
+    }
+
+    atomic_write_json(tmp_path / "refunds/package.json", {"name": package})
+    result = _manifest_consumers(tmp_path, package)
+    assert result["ambiguous"]
+    assert result["producers"] == [
+        ("payments-client", "package.json"), ("refunds", "package.json"),
+    ]
+    assert result["consumers"] == [
+        ("test-tools", "package.json", "devDependencies"),
+        ("web", "package.json", "dependencies"),
+    ]
+
+
 def test_ripgrep_literal_search_on_eligible_checkout_files(tmp_path, commit_workspace):
     rg = shutil.which("rg")
     if rg is None:
@@ -724,8 +828,13 @@ def test_ripgrep_literal_search_on_eligible_checkout_files(tmp_path, commit_work
         atomic_write_text(root / ".repobrain/local.py", "# Needle A+B\n")
         for anchor in ("needle", "A+B"):
             checkout = context_index.load_checkout(name, root, [anchor])
-            expected = {"tracked.py", "space name.py", "untracked.py"}
-            assert set(checkout.matches) == expected
+            eligible_paths = {"tracked.py", "space name.py", "untracked.py"}
+            git_hits = {"space name.py", "untracked.py"}
+            # ls-files retains tracked entries, but git grep --untracked
+            # --exclude-standard omits a tracked file that is now ignored.
+            assert checkout.files == eligible_paths
+            assert set(checkout.matches) == git_hits
+            assert checkout.files - set(checkout.matches) == {"tracked.py"}
             # Default rg honors ignore rules even for previously tracked files.
             raw = subprocess.run(
                 [rg, "--files-with-matches", "--null", "--fixed-strings",
@@ -734,7 +843,7 @@ def test_ripgrep_literal_search_on_eligible_checkout_files(tmp_path, commit_work
             )
             assert raw.returncode in (0, 1), raw.stderr
             raw_paths = {p.removeprefix("./") for p in raw.stdout.split("\0") if p}
-            assert raw_paths & checkout.files == expected - {"tracked.py"}
+            assert raw_paths == git_hits
             # Explicit eligible files bypass rg's traversal ignore rules.
             paths = sorted(p for p in checkout.files if context_index.read_source(root, p) is not None)
             result = subprocess.run(
@@ -744,4 +853,5 @@ def test_ripgrep_literal_search_on_eligible_checkout_files(tmp_path, commit_work
             )
             assert result.returncode in (0, 1), result.stderr
             actual = {p.removeprefix("./") for p in result.stdout.split("\0") if p}
-            assert actual == expected
+            assert actual == eligible_paths
+            assert actual - set(checkout.matches) == {"tracked.py"}

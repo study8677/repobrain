@@ -215,6 +215,9 @@ Example configs:
 - generic MCP host: [docs/examples/repobrain.mcp.json](docs/examples/repobrain.mcp.json)
 - DeepSeek Harness overlay: [docs/examples/repobrain.dsh.cordis.yml](docs/examples/repobrain.dsh.cordis.yml)
 
+For CI callers, see [handling partial project status](docs/examples/partial-project-status.md)
+for a read-only status check and a scoped retry.
+
 ## Uninstall
 
 ```

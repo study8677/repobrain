@@ -361,3 +361,32 @@ def test_status_cli_returns_partial_json_and_exits_3_on_missing_repo(
         "unavailable",
         "unindexed",
     ]
+
+
+def test_partial_status_then_scoped_read_only_retry(tmp_path, commit_workspace, capsys):
+    _repo(tmp_path / "web", commit_workspace)
+    manifest = _manifest(
+        tmp_path / "shop.json", ("web", "web"), ("worker", "worker")
+    )
+    before = manifest.read_bytes()
+    with pytest.raises(SystemExit) as exc:
+        _cli_entry.refresh_main(["--status", "--project", str(manifest)])
+    assert exc.value.code == 3
+    original = json.loads(capsys.readouterr().out)
+    assert original["partial"]
+    assert [row["id"] for row in original["repos"]
+            if row["state"] == "unavailable"] == ["worker"]
+    _repo(tmp_path / "worker", commit_workspace)
+    try:
+        _cli_entry.refresh_main(
+            ["--status", "--project", str(manifest), "--repo", "worker"]
+        )
+    except SystemExit as exc:
+        assert exc.code == 0
+    retry = json.loads(capsys.readouterr().out)
+    assert not retry["partial"]
+    assert [row["id"] for row in retry["repos"]] == ["worker"]
+    assert original["partial"]
+    assert manifest.read_bytes() == before
+    assert not any((tmp_path / name / ".repobrain").exists()
+                   for name in ("web", "worker"))
