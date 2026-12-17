@@ -888,3 +888,20 @@ def test_conflicting_rules_are_the_reason_void_stays_unresolved():
         (4, "payments"),
         (5, "ledger"),
     ]
+
+
+_WRAPPER = "const send = (url, init) => fetch(url, init);\n"
+_SAVE = 'function save() { return send("/books", {method: "POST"}); }\n'
+
+
+def test_fetch_wrapper_is_traced_when_fetch_is_not_overwritten():
+    rows = extract_relations("a.ts", _WRAPPER + _SAVE)
+    assert [r["key"] for r in rows if r["role"] == "client"] == ["POST /books"]
+
+
+@pytest.mark.parametrize(
+    "prelude",
+    ["globalThis.fetch = mock;\n", "function* fetch(a, b) { yield a; }\n"],
+)
+def test_fetch_wrapper_is_skipped_when_fetch_is_overwritten(prelude):
+    assert extract_relations("a.ts", prelude + _WRAPPER + _SAVE) == []

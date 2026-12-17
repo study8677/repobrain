@@ -235,6 +235,9 @@ def _functions(
     return owners
 
 
+_GLOBAL_OBJECTS = {"globalThis", "window", "self", "global"}
+
+
 def _fetch_wrappers(
     tokens: list[str], lines: list[int], pairs: dict[int, int]
 ) -> set[str]:
@@ -285,6 +288,7 @@ def _fetch_wrappers(
         elif importing and token[0] in "\"'`":
             importing = False
         before = tokens[j - 1 : j]
+        after = tokens[j + 1 : j + 4]
         if (
             token == "fetch"
             and before != ["."]
@@ -292,6 +296,21 @@ def _fetch_wrappers(
                 importing
                 or tokens[j + 1 : j + 2] != ["("]
                 or before in (["const"], ["let"], ["var"], ["function"], ["class"])
+                or before == ["*"]
+                and tokens[j - 2 : j - 1] == ["function"]
+            )
+        ) or (
+            # `globalThis.fetch = mock` or `globalThis["fetch"] = mock`
+            tokens[j - 2 : j - 1] and tokens[j - 2] in _GLOBAL_OBJECTS
+            and (
+                token == "fetch"
+                and before == ["."]
+                and after[:1] == ["="]
+                and after[1:2] != ["="]
+                or token in ('"fetch"', "'fetch'")
+                and before == ["["]
+                and after[:2] == ["]", "="]
+                and after[2:3] != ["="]
             )
         ):
             # The file may rebind fetch, so a wrapper might not reach the real one.

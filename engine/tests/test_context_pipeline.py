@@ -758,6 +758,14 @@ def test_same_file_fetch_wrapper_matches_a_direct_call(tmp_path, commit_workspac
         "const { fetch } = require('./mock')\n" + _SEND_JSON,
         "const mock = (u, i) => globalThis.fetch('/v2' + u, i), fetch = mock\n" + _SEND_JSON,
         "fetch = (u, i) => globalThis.fetch('/v2' + u, i)\n" + _SEND_JSON,
+        "globalThis.fetch = mock;\n" + _SEND_JSON,
+        "window.fetch = mock\n" + _SEND_JSON,
+        "self.fetch = mock\n" + _SEND_JSON,
+        "global.fetch = mock\n" + _SEND_JSON,
+        "globalThis['fetch'] = mock\n" + _SEND_JSON,
+        "function* fetch(a, b) { yield a; }\n" + _SEND_JSON,
+        "function *fetch(a, b) { yield a; }\n" + _SEND_JSON,
+        "async function fetch(a, b) { return a; }\n" + _SEND_JSON,
     ],
 )
 def test_fetch_wrapper_lookalikes_stay_unresolved(tmp_path, commit_workspace, source):
