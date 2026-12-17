@@ -1,6 +1,8 @@
 """Exercise real Git worktrees and the public context command without a provider."""
 
 import json
+import shutil
+import subprocess
 
 import pytest
 
@@ -874,3 +876,47 @@ def test_compact_status_preserves_exceptions_and_evidence_budget(tmp_path):
     oversized = _compact_status([dict(rows[-1], error="x" * 7000)])
     with pytest.raises(ValueError, match="Budget too small"):
         _pack({**out, "repos": oversized}, items, links, [], 6000)
+
+
+def test_ripgrep_literal_search_on_eligible_checkout_files(tmp_path, commit_workspace):
+    rg = shutil.which("rg")
+    if rg is None:
+        pytest.skip("ripgrep is not installed")
+    for name in ("web", "api"):
+        root = tmp_path / name
+        atomic_write_text(root / "tracked.py", "# Needle A+B\n")
+        atomic_write_text(root / "space name.py", "# needle a+b\n")
+        commit_workspace(root)
+        atomic_write_text(root / ".gitignore", "tracked.py\nignored.py\n")
+        atomic_write_text(root / "untracked.py", "# NEEDLE A+B\n")
+        atomic_write_text(root / "ignored.py", "# Needle A+B\n")
+        atomic_write_text(root / ".repobrain/local.py", "# Needle A+B\n")
+        for anchor in ("needle", "A+B"):
+            checkout = context_index.load_checkout(name, root, [anchor])
+            eligible_paths = {"tracked.py", "space name.py", "untracked.py"}
+            git_hits = {"space name.py", "untracked.py"}
+            # ls-files retains tracked entries, but git grep --untracked
+            # --exclude-standard omits a tracked file that is now ignored.
+            assert checkout.files == eligible_paths
+            assert set(checkout.matches) == git_hits
+            assert checkout.files - set(checkout.matches) == {"tracked.py"}
+            # Default rg honors ignore rules even for previously tracked files.
+            raw = subprocess.run(
+                [rg, "--files-with-matches", "--null", "--fixed-strings",
+                 "--ignore-case", "--", anchor, "."],
+                cwd=root, capture_output=True, text=True, check=False,
+            )
+            assert raw.returncode in (0, 1), raw.stderr
+            raw_paths = {p.removeprefix("./") for p in raw.stdout.split("\0") if p}
+            assert raw_paths == git_hits
+            # Explicit eligible files bypass rg's traversal ignore rules.
+            paths = sorted(p for p in checkout.files if context_index.read_source(root, p) is not None)
+            result = subprocess.run(
+                [rg, "--files-with-matches", "--null", "--fixed-strings",
+                 "--ignore-case", "--", anchor, *paths],
+                cwd=root, capture_output=True, text=True, check=False,
+            )
+            assert result.returncode in (0, 1), result.stderr
+            actual = {p.removeprefix("./") for p in result.stdout.split("\0") if p}
+            assert actual == eligible_paths
+            assert actual - set(checkout.matches) == {"tracked.py"}
