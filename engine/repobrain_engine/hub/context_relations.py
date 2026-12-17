@@ -238,6 +238,13 @@ def _functions(
 _GLOBAL_OBJECTS = {"globalThis", "window", "self", "global"}
 
 
+def _assigns(tokens: list[str], i: int) -> bool:
+    """Whether tokens at `i` start `=`, `&&=`, `||=` or `??=`, not a comparison."""
+    if tokens[i : i + 2] in (["&", "&"], ["|", "|"], ["?", "?"]):
+        i += 2
+    return tokens[i : i + 1] == ["="] and tokens[i + 1 : i + 2] != ["="]
+
+
 def _fetch_wrappers(
     tokens: list[str], lines: list[int], pairs: dict[int, int]
 ) -> set[str]:
@@ -300,17 +307,17 @@ def _fetch_wrappers(
                 and tokens[j - 2 : j - 1] == ["function"]
             )
         ) or (
-            # `globalThis.fetch = mock` or `globalThis["fetch"] = mock`
-            tokens[j - 2 : j - 1] and tokens[j - 2] in _GLOBAL_OBJECTS
+            # `globalThis.fetch = mock`, `globalThis["fetch"] ??= mock`, etc.
+            tokens[j - 2 : j - 1]
+            and tokens[j - 2] in _GLOBAL_OBJECTS
             and (
                 token == "fetch"
                 and before == ["."]
-                and after[:1] == ["="]
-                and after[1:2] != ["="]
-                or token in ('"fetch"', "'fetch'")
+                and _assigns(tokens, j + 1)
+                or token in ('"fetch"', "'fetch'", "`fetch`")
                 and before == ["["]
-                and after[:2] == ["]", "="]
-                and after[2:3] != ["="]
+                and tokens[j + 1 : j + 2] == ["]"]
+                and _assigns(tokens, j + 2)
             )
         ):
             # The file may rebind fetch, so a wrapper might not reach the real one.

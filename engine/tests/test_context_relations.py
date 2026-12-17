@@ -901,10 +901,33 @@ def test_fetch_wrapper_is_traced_when_fetch_is_not_overwritten():
 
 @pytest.mark.parametrize(
     "prelude",
-    ["globalThis.fetch = mock;\n", "function* fetch(a, b) { yield a; }\n"],
+    [
+        "globalThis.fetch = mock;\n",
+        "function* fetch(a, b) { yield a; }\n",
+        "globalThis.fetch &&= mock;\n",
+        "globalThis.fetch ||= mock;\n",
+        "window.fetch ??= mock;\n",
+        "globalThis[`fetch`] = mock;\n",
+        "globalThis [ \"fetch\" ] ??= mock;\n",
+        "self['fetch'] ||= mock;\n",
+    ],
 )
 def test_fetch_wrapper_is_skipped_when_fetch_is_overwritten(prelude):
     assert extract_relations("a.ts", prelude + _WRAPPER + _SAVE) == []
+
+
+@pytest.mark.parametrize(
+    "prelude",
+    [
+        "if (globalThis.fetch === mock) {}\n",
+        "const same = globalThis.fetch == mock;\n",
+        "const same = globalThis[`fetch`] === mock;\n",
+        "const ok = globalThis.fetch && mock;\n",
+    ],
+)
+def test_fetch_comparisons_do_not_skip_the_wrapper(prelude):
+    rows = extract_relations("a.ts", prelude + _WRAPPER + _SAVE)
+    assert [r["key"] for r in rows if r["role"] == "client"] == ["POST /books"]
 
 
 def _edge_pairs(edges):
