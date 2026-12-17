@@ -552,6 +552,20 @@ def _doctor_resolution(workspace: Path) -> tuple[str, str]:
             "RB_HOST_COMMAND=other --prompt {prompt_file}\n",
             id="empty-process-command",
         ),
+        pytest.param(
+            "export RB_HOST_RUNNER=generic in the project .env",
+            None,
+            "export RB_HOST_RUNNER=generic\nRB_HOST_COMMAND=demo\n",
+            "RB_HOST_RUNNER=codex\nRB_HOST_COMMAND=other\n",
+            id="export-prefix-project-runner",
+        ),
+        pytest.param(
+            "inline # comment on RB_HOST_RUNNER in the project .env",
+            None,
+            "RB_HOST_RUNNER=generic # local\nRB_HOST_COMMAND=demo\n",
+            "RB_HOST_RUNNER=codex\nRB_HOST_COMMAND=other\n",
+            id="inline-comment-project-runner",
+        ),
     ],
 )
 def test_doctor_resolves_the_runner_exactly_like_the_engine(
@@ -563,12 +577,16 @@ def test_doctor_resolves_the_runner_exactly_like_the_engine(
     project_env: str | None,
     user_env: str,
 ) -> None:
-    """The three cases where doctor and engine used to disagree (#142).
+    """The cases where doctor and engine used to disagree (#142).
 
     An explicitly empty value from the process env or the project .env must
     stay empty — not fall back to the user default — a lowercase project key
-    must resolve like pydantic's case-insensitive match, and an empty
-    RB_HOST_COMMAND from the process env must clear the project's command.
+    must resolve like pydantic's case-insensitive match, an empty
+    RB_HOST_COMMAND from the process env must clear the project's command,
+    and the project .env must be parsed with python-dotenv semantics, so an
+    ``export`` prefix or an inline ``#`` comment on the runner resolves the
+    same generic runner in doctor as in the engine instead of falling back
+    to the user default or keeping the comment in the value.
     """
     _clear_config_env(monkeypatch)
     _write_user_defaults(isolated_home, user_env)

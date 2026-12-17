@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Final
 
 import typer
+from dotenv import dotenv_values
 from rich.console import Console
 
 from rb_cli.reader import append_to_memory, append_decision
@@ -161,29 +162,28 @@ def _read_user_env_defaults(home: Path | None = None) -> dict[str, str]:
 
 
 def _load_workspace_env(workspace: Path) -> tuple[bool, dict[str, str], set[str]]:
-    """Load simple KEY=VALUE entries from the workspace .env plus process env.
+    """Load the workspace .env with python-dotenv plus the process env.
 
     Resolution mirrors the engine's pydantic-settings exactly, so the doctor
-    and the engine can never disagree: keys are matched case-insensitively on
-    both sides, and a key the process or the project .env set — even to an
-    empty value — counts as set, so it does not fall back to the user
-    defaults. Runner settings still unset fall back to the optional user
-    defaults file (~/.config/repobrain/.env), unless the project has an
-    explicitly configured API backend. The third return value lists the keys
-    taken from that file.
+    and the engine can never disagree: the project .env is parsed with the
+    same python-dotenv rules the engine's env_file uses (``export`` prefixes,
+    inline ``#`` comments stripped from unquoted values, quoted values kept
+    verbatim), keys are matched case-insensitively on both sides, and a key
+    the process or the project .env set — even to an empty value — counts as
+    set, so it does not fall back to the user defaults. A bare key without a
+    value stays unset, matching pydantic-settings. Runner settings still
+    unset fall back to the optional user defaults file
+    (~/.config/repobrain/.env), unless the project has an explicitly
+    configured API backend. The third return value lists the keys taken from
+    that file.
     """
     env_path = workspace / ".env"
     values: dict[str, str] = {}
     if env_path.is_file():
-        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
+        for key, value in dotenv_values(str(env_path)).items():
+            if value is None or not key.strip():
                 continue
-            key, value = line.split("=", 1)
-            key = key.strip().upper()
-            value = value.strip().strip("\"'")
-            if key:
-                values[key] = value
+            values[key.strip().upper()] = value
     process_env = {name.upper(): value for name, value in os.environ.items()}
     for key in (
         "OPENAI_BASE_URL",
