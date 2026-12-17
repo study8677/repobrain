@@ -705,3 +705,28 @@ def test_pr_review_impact_summary_empty_impact_reminds_to_enable_impact(shop):
     md = mod.render_impact_summary(with_impact)
     assert sum(line.startswith("| `") for line in md.splitlines()) == 2
     assert "--impact" not in md
+
+
+def test_evidence_handoff_requires_a_fresh_local_reference(tmp_path, commit_workspace):
+    original = tmp_path / "original"
+    recipient = tmp_path / "recipient"
+    atomic_write_text(original / "entry.py", "def submitRefund(): return 1\n")
+    commit_workspace(original)
+    run_git(["clone", "--quiet", str(original), str(recipient)], cwd=tmp_path).check_returncode()
+    for name, checkout in (("sender", original), ("receiver", recipient)):
+        atomic_write_json(
+            tmp_path / (name + ".json"),
+            dict(project="shop", members=[dict(id="web", root=checkout.name)]),
+        )
+    sender = str(tmp_path / "sender.json")
+    receiver = str(tmp_path / "receiver.json")
+    first = query_context(tmp_path, project=sender, anchors=["submitRefund"])
+    second = query_context(tmp_path, project=receiver, anchors=["submitRefund"])
+    assert first["repos"][0]["head"] == second["repos"][0]["head"]
+    a, b = first["evidence"][0], second["evidence"][0]
+    assert (a["repo"], a["path"], a["lines"]) == (b["repo"], b["path"], b["lines"])
+    assert a["ref"] != b["ref"]
+    with pytest.raises(ValueError, match="Stale evidence reference"):
+        query_context(tmp_path, project=receiver, expand=[a["ref"]])
+    expanded = query_context(tmp_path, project=receiver, expand=[b["ref"]])
+    assert expanded["evidence"][0]["text"] == a["text"]
