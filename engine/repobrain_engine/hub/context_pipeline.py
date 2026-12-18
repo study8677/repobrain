@@ -68,7 +68,10 @@ def _literal_hits(
 ) -> list[tuple[int, _LOCATION]]:
     hits = []
     frequencies = Counter()
-    needle = re.compile("|".join(map(re.escape, terms)), re.I) if terms else None
+    # Regex alternatives match left to right. A shorter prefix would make
+    # an exact identifier look like a partial match and lower its score.
+    longest_first = sorted(terms, key=len, reverse=True)
+    needle = re.compile("|".join(map(re.escape, longest_first)), re.I) if terms else None
     for name, repo in checkouts.items():
         for alias, path in files:
             if alias == name:
