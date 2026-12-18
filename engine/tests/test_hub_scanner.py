@@ -422,6 +422,31 @@ def test_full_scan_ignores_non_string_package_json_main(tmp_path: Path) -> None:
     assert "main.py" in report.entry_points
 
 
+def test_full_scan_skips_entry_point_on_symlink_loop_runtime_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Cyclic symlinks raising RuntimeError from Path.resolve() must not abort full_scan()."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "main.py").write_text("print('loop')\n", encoding="utf-8")
+    (repo / "app.py").write_text("print('ok')\n", encoding="utf-8")
+
+    orig_resolve = Path.resolve
+
+    def fake_resolve(self: Path, *args, **kwargs) -> Path:
+        if self.name == "main.py":
+            raise RuntimeError("Symlink loop")
+        return orig_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+
+    report = full_scan(repo)
+
+    assert isinstance(report, ScanReport)
+    assert "main.py" not in report.entry_points
+    assert "app.py" in report.entry_points
+
+
 def test_full_scan_git_summary_no_git(tmp_path: Path) -> None:
     """git_summary is empty when the directory is not a git repo."""
     report = full_scan(tmp_path)

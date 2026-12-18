@@ -425,7 +425,7 @@ def _read_entry_points(root: Path, config_contents: dict[str, str]) -> dict[str,
             continue
         try:
             path = (root / rel).resolve()
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             continue
         if not is_safe_path(root, path):
             continue
