@@ -6,7 +6,11 @@ from pathlib import Path
 import pytest
 
 from repobrain_engine.hub import ask_tools
-from repobrain_engine.hub.ask_tools import _search_with_git_grep, create_ask_tools
+from repobrain_engine.hub.ask_tools import (
+    _search_with_git_grep,
+    create_ask_tools,
+    create_git_tools,
+)
 from repobrain_engine.hub.retrieval_graph import record_retrieval_graph
 
 
@@ -343,3 +347,98 @@ def test_retrieval_graph_redacts_secret_input_fields(tmp_path: Path, monkeypatch
     assert '"api_key": "<redacted>"' in combined
     assert '"password": "<redacted>"' in combined
     assert '"query": "safe"' in combined
+
+
+# ---------------------------------------------------------------------------
+# git_diff
+# ---------------------------------------------------------------------------
+
+
+def _init_git_repo_with_commits(repo: Path) -> tuple[str, str]:
+    """Create a git repo with a root commit and a child commit, returning both SHAs."""
+    subprocess.run(["git", "init"], cwd=str(repo), capture_output=True, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@test.com"],
+        cwd=str(repo),
+        capture_output=True,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Test"],
+        cwd=str(repo),
+        capture_output=True,
+        check=True,
+    )
+
+    (repo / "app.py").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(repo), capture_output=True, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "initial version"],
+        cwd=str(repo),
+        capture_output=True,
+        check=True,
+    )
+    root_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+    (repo / "app.py").write_text("v2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(repo), capture_output=True, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "second version"],
+        cwd=str(repo),
+        capture_output=True,
+        check=True,
+    )
+    child_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+    return root_sha, child_sha
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
+def test_git_diff_root_commit(tmp_path: Path) -> None:
+    root_sha, _ = _init_git_repo_with_commits(tmp_path)
+    tools = create_git_tools(tmp_path)
+
+    result = tools["git_diff"](root_sha[:7])
+    assert f"Diff for {root_sha[:7]}:" in result
+    assert "app.py" in result
+    assert "+v1" in result
+    assert "Error:" not in result
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
+def test_git_diff_child_commit(tmp_path: Path) -> None:
+    _, child_sha = _init_git_repo_with_commits(tmp_path)
+    tools = create_git_tools(tmp_path)
+
+    result = tools["git_diff"](child_sha)
+    assert f"Diff for {child_sha}:" in result
+    assert "app.py" in result
+    assert "-v1" in result
+    assert "+v2" in result
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
+def test_git_diff_rejects_option_injection(tmp_path: Path) -> None:
+    _init_git_repo_with_commits(tmp_path)
+    tools = create_git_tools(tmp_path)
+    injected_file = tmp_path / "pwned.txt"
+
+    result = tools["git_diff"](f"--output={injected_file}")
+    assert "Error:" in result
+    assert not injected_file.exists()
+
+    for bad_ref in ("", "   ", "-p", "--stat", "HEAD --stat"):
+        bad_result = tools["git_diff"](bad_ref)
+        assert "Error:" in bad_result
