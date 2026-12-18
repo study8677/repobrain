@@ -566,6 +566,20 @@ def _doctor_resolution(workspace: Path) -> tuple[str, str]:
             "RB_HOST_RUNNER=codex\nRB_HOST_COMMAND=other\n",
             id="inline-comment-project-runner",
         ),
+        pytest.param(
+            "whitespace-only OPENAI_API_KEY in the project .env",
+            None,
+            'OPENAI_API_KEY="   "\n',
+            "RB_HOST_RUNNER=codex\nRB_HOST_COMMAND=other\n",
+            id="whitespace-project-api-key",
+        ),
+        pytest.param(
+            "whitespace-only OPENAI_BASE_URL in the project .env",
+            None,
+            'OPENAI_BASE_URL="   "\n',
+            "RB_HOST_RUNNER=codex\nRB_HOST_COMMAND=other\n",
+            id="whitespace-project-base-url",
+        ),
     ],
 )
 def test_doctor_resolves_the_runner_exactly_like_the_engine(
@@ -583,10 +597,13 @@ def test_doctor_resolves_the_runner_exactly_like_the_engine(
     stay empty — not fall back to the user default — a lowercase project key
     must resolve like pydantic's case-insensitive match, an empty
     RB_HOST_COMMAND from the process env must clear the project's command,
-    and the project .env must be parsed with python-dotenv semantics, so an
+    the project .env must be parsed with python-dotenv semantics, so an
     ``export`` prefix or an inline ``#`` comment on the runner resolves the
     same generic runner in doctor as in the engine instead of falling back
-    to the user default or keeping the comment in the value.
+    to the user default or keeping the comment in the value, and a
+    whitespace-only OPENAI_API_KEY or OPENAI_BASE_URL is no configured
+    backend — the engine strips both values before testing them, so the
+    doctor must apply the user default on its side too.
     """
     _clear_config_env(monkeypatch)
     _write_user_defaults(isolated_home, user_env)

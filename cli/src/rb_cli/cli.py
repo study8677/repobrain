@@ -174,8 +174,10 @@ def _load_workspace_env(workspace: Path) -> tuple[bool, dict[str, str], set[str]
     value stays unset, matching pydantic-settings. Runner settings still
     unset fall back to the optional user defaults file
     (~/.config/repobrain/.env), unless the project has an explicitly
-    configured API backend. The third return value lists the keys taken from
-    that file.
+    configured API backend. A whitespace-only OPENAI_BASE_URL or
+    OPENAI_API_KEY counts as unset here, exactly as the engine's own
+    check strips both values before testing them. The third return value
+    lists the keys taken from that file.
     """
     env_path = workspace / ".env"
     values: dict[str, str] = {}
@@ -195,7 +197,13 @@ def _load_workspace_env(workspace: Path) -> tuple[bool, dict[str, str], set[str]
         if key in process_env:
             values[key] = process_env[key]
     user_applied: set[str] = set()
-    if not (values.get("OPENAI_BASE_URL") or values.get("OPENAI_API_KEY")):
+    # The engine strips both values before testing them (config.py), so a
+    # whitespace-only key or base URL is no backend at all; the check must
+    # agree or the doctor would skip a user default the engine applies.
+    if not (
+        values.get("OPENAI_BASE_URL", "").strip()
+        or values.get("OPENAI_API_KEY", "").strip()
+    ):
         user_values = _read_user_env_defaults()
         for key in ("RB_HOST_RUNNER", "RB_HOST_COMMAND"):
             if key in values:
