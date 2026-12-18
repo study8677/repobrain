@@ -1,4 +1,5 @@
 """Tests for hub.scanner — pure Python, no LLM needed."""
+import json
 import subprocess
 from pathlib import Path
 
@@ -357,6 +358,67 @@ def test_full_scan_detects_common_entry_files(tmp_path: Path) -> None:
     """Common entry-point filenames are detected as fallback."""
     (tmp_path / "main.py").write_text("if __name__ == '__main__': pass\n", encoding="utf-8")
     report = full_scan(tmp_path)
+    assert "main.py" in report.entry_points
+
+
+def test_full_scan_detects_valid_package_json_main(tmp_path: Path) -> None:
+    """Valid in-repo package.json main entry point is read."""
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "package.json").write_text(
+        json.dumps({"name": "demo", "main": "src/index.js"}), encoding="utf-8"
+    )
+    (repo / "src" / "index.js").write_text("export const ok = true;\n", encoding="utf-8")
+
+    report = full_scan(repo)
+
+    assert "src/index.js" in report.entry_points
+    assert "export const ok = true;" in report.entry_points["src/index.js"]
+
+
+def test_full_scan_blocks_relative_traversal_in_package_json_main(tmp_path: Path) -> None:
+    """Relative path traversal in package.json main must not read outside root."""
+    (tmp_path / "outside_secret.txt").write_text("TOP_SECRET_RELATIVE\n", encoding="utf-8")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "package.json").write_text(
+        json.dumps({"name": "demo", "main": "../outside_secret.txt"}), encoding="utf-8"
+    )
+
+    report = full_scan(repo)
+
+    assert "../outside_secret.txt" not in report.entry_points
+    assert all("TOP_SECRET_RELATIVE" not in text for text in report.entry_points.values())
+
+
+def test_full_scan_blocks_absolute_path_in_package_json_main(tmp_path: Path) -> None:
+    """Absolute path in package.json main must not read outside root."""
+    outside = tmp_path / "outside_abs_secret.txt"
+    outside.write_text("TOP_SECRET_ABS\n", encoding="utf-8")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "package.json").write_text(
+        json.dumps({"name": "demo", "main": str(outside.resolve())}), encoding="utf-8"
+    )
+
+    report = full_scan(repo)
+
+    assert str(outside.resolve()) not in report.entry_points
+    assert all("TOP_SECRET_ABS" not in text for text in report.entry_points.values())
+
+
+def test_full_scan_ignores_non_string_package_json_main(tmp_path: Path) -> None:
+    """Non-string package.json main values must not crash scanning."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "package.json").write_text(
+        json.dumps({"name": "demo", "main": ["index.js"]}), encoding="utf-8"
+    )
+    (repo / "main.py").write_text("print('ok')\n", encoding="utf-8")
+
+    report = full_scan(repo)
+
+    assert isinstance(report, ScanReport)
     assert "main.py" in report.entry_points
 
 
