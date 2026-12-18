@@ -451,6 +451,17 @@ def test_file_hint_accepts_leading_dot_slash_and_deduplicates(shop):
         query_context(shop, files=["unknown:./entry.ts"])
 
 
+def test_prefix_anchor_does_not_demote_a_matching_definition(tmp_path, commit_workspace):
+    repo = tmp_path / "repo"
+    atomic_write_text(repo / "calls.py", "refund()\n")
+    atomic_write_text(repo / "orders.py", "def refund_order():\n    pass\n")
+    commit_workspace(repo)
+
+    for anchors in (["refund", "refund_order"], ["refund_order", "refund"]):
+        doc = query_context(repo, anchors=anchors)
+        assert [row["path"] for row in doc["evidence"]] == ["orders.py", "calls.py"]
+
+
 def test_nonblank_task_without_usable_terms_suggests_exact_anchor(tmp_path, commit_workspace):
     repo = tmp_path / "repo"
     atomic_write_text(repo / "main.py", "ID = 1\ndef run(): return ID\n")
