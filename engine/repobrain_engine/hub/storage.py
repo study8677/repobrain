@@ -62,6 +62,15 @@ def control_root(workspace: Path) -> Path:
     return workspace.expanduser().resolve() / ".repobrain"
 
 
+def _is_valid_storage_id(value: str) -> bool:
+    """Return True when *value* is a safe single-segment storage identifier."""
+    if not value or value in {".", ".."}:
+        return False
+    if "/" in value or "\\" in value:
+        return False
+    return Path(value).name == value
+
+
 def read_current_pointer(workspace: Path) -> dict[str, object] | None:
     """Read and validate the active generation pointer."""
     path = control_root(workspace) / CURRENT_FILENAME
@@ -74,7 +83,7 @@ def read_current_pointer(workspace: Path) -> dict[str, object] | None:
     if payload.get("schema_version") != GENERATION_SCHEMA_VERSION:
         return None
     generation = str(payload.get("generation", "")).strip()
-    if not generation or Path(generation).name != generation:
+    if not _is_valid_storage_id(generation):
         return None
     generation_root = control_root(workspace) / GENERATIONS_DIRNAME / generation
     if not generation_root.is_dir():
@@ -342,7 +351,7 @@ def create_generation(
     source_generation: str | None = None,
 ) -> Path:
     """Create a candidate generation, optionally cloning an existing one."""
-    if generation in {"", ".", ".."} or Path(generation).name != generation:
+    if not _is_valid_storage_id(generation):
         raise ValueError(f"Invalid generation id: {generation!r}")
     root = control_root(workspace)
     target = root / GENERATIONS_DIRNAME / generation
@@ -350,7 +359,7 @@ def create_generation(
         raise FileExistsError(f"Generation already exists: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
     if source_generation is not None:
-        if source_generation in {"", ".", ".."} or Path(source_generation).name != source_generation:
+        if not _is_valid_storage_id(source_generation):
             raise ValueError(f"Invalid source generation id: {source_generation!r}")
         active = root / GENERATIONS_DIRNAME / source_generation
         if not active.is_dir():
@@ -387,6 +396,8 @@ def promote_generation(
     snapshot_path: str = "snapshot.json",
 ) -> dict[str, object]:
     """Atomically make a completed generation visible to readers."""
+    if not _is_valid_storage_id(generation):
+        raise ValueError(f"Invalid generation id: {generation!r}")
     root = control_root(workspace)
     generation_root = root / GENERATIONS_DIRNAME / generation
     if not generation_root.is_dir():
@@ -412,7 +423,7 @@ def promote_generation(
 
 def write_run_record(workspace: Path, run_id: str, payload: dict[str, object]) -> Path:
     """Persist an auditable incremental-run document."""
-    if Path(run_id).name != run_id:
+    if not _is_valid_storage_id(run_id):
         raise ValueError(f"Invalid run id: {run_id!r}")
     runs_dir = control_root(workspace) / RUNS_DIRNAME
     path = runs_dir / f"{run_id}.json"
