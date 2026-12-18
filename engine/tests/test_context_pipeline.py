@@ -721,6 +721,90 @@ def test_pr_review_impact_summary_empty_impact_reminds_to_enable_impact(shop):
     assert "--impact" not in md
 
 
+_SEND_JSON = "const sendJson = (url: string, init: RequestInit) => fetch(url, init)\n"
+_SAVE = "export function saveBook() {\n  return %s(\"/v1/books\", {method: \"POST\"})\n}\n"
+
+
+def _book_workspace(tmp_path, commit_workspace, ui_source, extra=None):
+    atomic_write_text(tmp_path / "api/main.py", '@app.post("/v1/books")\ndef add_book():\n    pass\n')
+    atomic_write_text(tmp_path / "ui/books.ts", ui_source)
+    for name, source in (extra or {}).items():
+        atomic_write_text(tmp_path / "ui" / name, source)
+    for name in ("ui", "api"):
+        commit_workspace(tmp_path / name)
+    atomic_write_json(
+        tmp_path / ".repobrain/project.json",
+        dict(project="books", members=[dict(id=n, root=n) for n in ("ui", "api")]),
+    )
+    return query_context(tmp_path, anchors=["/v1/books"], impact=True)
+
+
+def test_same_file_fetch_wrapper_matches_a_direct_call(tmp_path, commit_workspace):
+    direct = _book_workspace(tmp_path / "d", commit_workspace, _SEND_JSON + _SAVE % "fetch")
+    wrapped = _book_workspace(tmp_path / "w", commit_workspace, _SEND_JSON + _SAVE % "sendJson")
+    for doc in (direct, wrapped):
+        assert _links(doc) == {("ui", "api", "http")}
+        assert len(doc["impact"]) == 1
+        assert len(doc["links"]) == 1
+        assert doc["links"][0]["confidence"] == "candidate"
+        client = doc["evidence"][doc["links"][0]["source"]]
+        assert doc["links"][0]["key"] == "POST /v1/books"
+        assert (client["kind"], client["contract"]) == ("client", "POST /v1/books")
+    call = wrapped["evidence"][wrapped["impact"][0]["index"]]
+    assert (call["repo"], call["path"]) == ("ui", "books.ts")
+    assert call["lines"][0] <= 3 <= call["lines"][1]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "const sendJson = (url: string, init: RequestInit) => fetch('/v2' + url, init)\n",
+        "const sendJson = (url: string, init: RequestInit) => fetch(init, url)\n",
+        "const sendJson = (url: string, init: RequestInit) => other(url, init)\n",
+        "const sendJson = (url: string, init: RequestInit) => { log(url); return fetch(url, init) }\n",
+        "let sendJson = (url: string, init: RequestInit) => fetch(url, init)\n",
+        _SEND_JSON + "function other(sendJson) { return sendJson('/x', {}) }\n",
+        _SEND_JSON + "function other() { const sendJson = (a, b) => post(a, b) }\n",
+        "import { sendJson } from './http'\n",
+        "const sendJson = (, init) => fetch(url, init)\n",
+        "const fetch = (u, i) => globalThis.fetch('/v2' + u, i)\n" + _SEND_JSON,
+        "import fetch from './mock'\n" + _SEND_JSON,
+        "const { fetch } = require('./mock')\n" + _SEND_JSON,
+        "const mock = (u, i) => globalThis.fetch('/v2' + u, i), fetch = mock\n" + _SEND_JSON,
+        "fetch = (u, i) => globalThis.fetch('/v2' + u, i)\n" + _SEND_JSON,
+        "globalThis.fetch = mock;\n" + _SEND_JSON,
+        "window.fetch = mock\n" + _SEND_JSON,
+        "self.fetch = mock\n" + _SEND_JSON,
+        "global.fetch = mock\n" + _SEND_JSON,
+        "globalThis['fetch'] = mock\n" + _SEND_JSON,
+        "globalThis.fetch &&= mock;\n" + _SEND_JSON,
+        "globalThis.fetch ||= mock;\n" + _SEND_JSON,
+        "globalThis.fetch ??= mock;\n" + _SEND_JSON,
+        "globalThis[`fetch`] = mock;\n" + _SEND_JSON,
+        "globalThis [ \"fetch\" ] ??= mock;\n" + _SEND_JSON,
+        "function* fetch(a, b) { yield a; }\n" + _SEND_JSON,
+        "function *fetch(a, b) { yield a; }\n" + _SEND_JSON,
+        "async function fetch(a, b) { return a; }\n" + _SEND_JSON,
+    ],
+)
+def test_fetch_wrapper_lookalikes_stay_unresolved(tmp_path, commit_workspace, source):
+    doc = _book_workspace(tmp_path, commit_workspace, source + _SAVE % "sendJson")
+    assert doc["links"] == [] and doc["impact"] == []
+
+
+@pytest.mark.parametrize("call", ["$sendJson", "client.$sendJson", "client.sendJson"])
+def test_fetch_wrapper_name_lookalike_calls_stay_unresolved(tmp_path, commit_workspace, call):
+    doc = _book_workspace(tmp_path, commit_workspace, _SEND_JSON + _SAVE % call)
+    assert doc["links"] == [] and doc["impact"] == []
+
+
+def test_fetch_wrapper_in_another_file_stays_unresolved(tmp_path, commit_workspace):
+    doc = _book_workspace(
+        tmp_path, commit_workspace, _SAVE % "sendJson", {"http.ts": _SEND_JSON}
+    )
+    assert doc["links"] == [] and doc["impact"] == []
+
+
 def test_evidence_handoff_requires_a_fresh_local_reference(tmp_path, commit_workspace):
     original = tmp_path / "original"
     recipient = tmp_path / "recipient"

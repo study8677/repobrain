@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `rb-context` traces a same-file `const send = (url, init) => fetch(url, init)`
+  wrapper called with a literal route, as a candidate like a direct `fetch`.
+  Other, imported, shadowed or reassigned helpers stay unresolved.
 - Add model-free `rb-context`, a coding-agent skill, scoped project manifests,
   batch refresh/status, static HTTP, gRPC and event evidence and impact tracing.
 - Pin explicit MCP roots, isolate request settings and avoid waiting for stdin
