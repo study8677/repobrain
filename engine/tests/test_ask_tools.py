@@ -1,8 +1,12 @@
 """Tests for hub.ask_tools — code exploration tools for the ask swarm."""
+import shutil
 import subprocess
 from pathlib import Path
 
-from repobrain_engine.hub.ask_tools import create_ask_tools
+import pytest
+
+from repobrain_engine.hub import ask_tools
+from repobrain_engine.hub.ask_tools import _search_with_git_grep, create_ask_tools
 from repobrain_engine.hub.retrieval_graph import record_retrieval_graph
 
 
@@ -54,6 +58,48 @@ def test_search_code_empty_query(tmp_path: Path) -> None:
     tools = _make_tools(tmp_path)
     result = tools["search_code"]("")
     assert "Error" in result
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
+def test_search_with_git_grep_leading_dash_queries(tmp_path: Path) -> None:
+    (tmp_path / "sample.py").write_text(
+        'foo = 1\nflag = "--verbose"\nmarker = "--"\n',
+        encoding="utf-8",
+    )
+
+    # "-efoo" must not be parsed as `-e foo` (false positive on "foo = 1").
+    assert _search_with_git_grep(tmp_path, "-efoo", "*") == []
+    # "-e" must not consume "--" as its pattern (false positive on "--").
+    assert _search_with_git_grep(tmp_path, "-e", "*") == []
+    # "--verbose" must be searched as a pattern, not rejected as an unknown CLI flag.
+    verbose_matches = _search_with_git_grep(tmp_path, "--verbose", "*")
+    assert verbose_matches is not None
+    assert len(verbose_matches) == 1
+    assert "sample.py:2:" in verbose_matches[0]
+    assert "--verbose" in verbose_matches[0]
+    # ERE mode (-E) with leading dash must also be guarded by -e.
+    ere_matches = _search_with_git_grep(tmp_path, "--verbose|missing_token", "*")
+    assert ere_matches is not None
+    assert len(ere_matches) == 1
+    assert "sample.py:2:" in ere_matches[0]
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
+def test_search_code_leading_dash_queries_via_git_grep_fallback(
+    tmp_path: Path, monkeypatch
+) -> None:
+    (tmp_path / "sample.py").write_text(
+        'foo = 1\nflag = "--verbose"\nmarker = "--"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ask_tools, "_search_with_rg", lambda *args, **kwargs: None)
+
+    tools = _make_tools(tmp_path)
+    assert "No results" in tools["search_code"]("-efoo")
+    assert "No results" in tools["search_code"]("-e")
+    verbose_result = tools["search_code"]("--verbose")
+    assert "sample.py" in verbose_result
+    assert "--verbose" in verbose_result
 
 
 # ---------------------------------------------------------------------------

@@ -208,7 +208,7 @@ def _search_with_git_grep(ws: Path, query: str, file_pattern: str) -> list[str] 
     else:
         pathspecs = ["--", ".", *exclusions]
 
-    cmd = ["git", "grep", "-n", "-I", "-i", "--no-index", "--no-exclude-standard", mode_flag, query, *pathspecs]
+    cmd = ["git", "grep", "-n", "-I", "-i", "--no-index", "--no-exclude-standard", mode_flag, "-e", query, *pathspecs]
     outcome = _stream_search_command(cmd, cwd=ws)
     if outcome is None:
         return None
