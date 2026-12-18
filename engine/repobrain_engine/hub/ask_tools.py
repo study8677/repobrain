@@ -646,10 +646,10 @@ def create_git_tools(workspace: Path) -> dict[str, Callable]:
             if not resolved:
                 return f"Error: could not get diff for '{commit_ref}'."
 
-            result = run_git(["show", "--format=", "--stat", resolved], cwd=ws)
+            result = run_git(["show", "-m", "--first-parent", "--format=", "--stat", resolved], cwd=ws)
             stat = result.stdout.strip() if result.returncode == 0 else ""
 
-            result = run_git(["show", "--format=", "--patch", resolved], cwd=ws)
+            result = run_git(["show", "-m", "--first-parent", "--format=", "--patch", resolved], cwd=ws)
             if result.returncode != 0:
                 return f"Error: could not get diff for '{commit_ref}'."
 

@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from repobrain_engine.hub import ask_tools
+from repobrain_engine.hub._utils import run_git
 from repobrain_engine.hub.ask_tools import (
     _search_with_git_grep,
     create_ask_tools,
@@ -354,53 +355,28 @@ def test_retrieval_graph_redacts_secret_input_fields(tmp_path: Path, monkeypatch
 # ---------------------------------------------------------------------------
 
 
+def _git(repo: Path, *args: str) -> str:
+    """Run a git command in *repo* via run_git and return stripped stdout."""
+    result = run_git(list(args), cwd=repo)
+    assert result.returncode == 0, f"git {' '.join(args)} failed: {result.stderr}"
+    return result.stdout.strip()
+
+
 def _init_git_repo_with_commits(repo: Path) -> tuple[str, str]:
     """Create a git repo with a root commit and a child commit, returning both SHAs."""
-    subprocess.run(["git", "init"], cwd=str(repo), capture_output=True, check=True)
-    subprocess.run(
-        ["git", "config", "user.email", "test@test.com"],
-        cwd=str(repo),
-        capture_output=True,
-        check=True,
-    )
-    subprocess.run(
-        ["git", "config", "user.name", "Test"],
-        cwd=str(repo),
-        capture_output=True,
-        check=True,
-    )
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@test.com")
+    _git(repo, "config", "user.name", "Test")
 
     (repo / "app.py").write_text("v1\n", encoding="utf-8")
-    subprocess.run(["git", "add", "."], cwd=str(repo), capture_output=True, check=True)
-    subprocess.run(
-        ["git", "commit", "-m", "initial version"],
-        cwd=str(repo),
-        capture_output=True,
-        check=True,
-    )
-    root_sha = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=str(repo),
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "initial version")
+    root_sha = _git(repo, "rev-parse", "HEAD")
 
     (repo / "app.py").write_text("v2\n", encoding="utf-8")
-    subprocess.run(["git", "add", "."], cwd=str(repo), capture_output=True, check=True)
-    subprocess.run(
-        ["git", "commit", "-m", "second version"],
-        cwd=str(repo),
-        capture_output=True,
-        check=True,
-    )
-    child_sha = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=str(repo),
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "second version")
+    child_sha = _git(repo, "rev-parse", "HEAD")
 
     return root_sha, child_sha
 
@@ -442,3 +418,26 @@ def test_git_diff_rejects_option_injection(tmp_path: Path) -> None:
     for bad_ref in ("", "   ", "-p", "--stat", "HEAD --stat"):
         bad_result = tools["git_diff"](bad_ref)
         assert "Error:" in bad_result
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
+def test_git_diff_merge_commit_preserves_first_parent_patch(tmp_path: Path) -> None:
+    _init_git_repo_with_commits(tmp_path)
+    default_branch = _git(tmp_path, "rev-parse", "--abbrev-ref", "HEAD")
+
+    _git(tmp_path, "checkout", "-b", "feature-branch")
+    (tmp_path / "feature.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+    _git(tmp_path, "add", "feature.py")
+    _git(tmp_path, "commit", "-m", "add feature")
+
+    _git(tmp_path, "checkout", default_branch)
+    _git(tmp_path, "merge", "--no-ff", "feature-branch", "-m", "merge feature-branch")
+    merge_sha = _git(tmp_path, "rev-parse", "HEAD")
+
+    tools = create_git_tools(tmp_path)
+    result = tools["git_diff"](merge_sha)
+    assert f"Diff for {merge_sha}:" in result
+    assert "feature.py" in result
+    assert "+def greet():" in result
+    assert "+    return 'hi'" in result
+    assert "Error:" not in result
