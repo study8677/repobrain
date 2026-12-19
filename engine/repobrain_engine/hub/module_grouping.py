@@ -246,7 +246,7 @@ def _classify_file(
     if semantics and semantics.is_test_file:
         return "test"
     if (name.startswith("test_") or name.endswith("_test")
-            or "tests/" in str(fpath) or "test/" in str(fpath)
+            or any(part.lower() in {"test", "tests"} for part in fpath.parts[:-1])
             or fname.endswith(".test.ts") or fname.endswith(".test.tsx")
             or fname.endswith(".spec.ts") or fname.endswith(".spec.tsx")
             or fname.endswith("_test.go")):

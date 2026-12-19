@@ -1,5 +1,5 @@
 """Tests for hub.module_grouping multi-language loading."""
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 
 import pytest
 
@@ -7,6 +7,7 @@ from repobrain_engine.hub import module_grouping
 from repobrain_engine.hub._constants import WORKSPACE_ROOT_MODULE_ID
 from repobrain_engine.hub.module_grouping import (
     MAX_FILES_PER_GROUP,
+    _classify_file,
     format_group_context,
     group_files,
     load_module_files,
@@ -240,3 +241,23 @@ def test_resolve_module_path_handles_underscore_parent_names(tmp_path: Path) -> 
     resolved = resolve_module_path(tmp_path, "docs_src_additional_responses")
 
     assert resolved == target
+
+
+@pytest.mark.parametrize("path_cls", [Path, PurePosixPath, PureWindowsPath])
+@pytest.mark.parametrize(
+    ("raw_path", "expected"),
+    [
+        ("tests/helper.py", "test"),
+        ("pkg/test/fixtures.ts", "test"),
+        ("latest/app.py", "implementation"),
+        ("contest/judge.py", "implementation"),
+        ("protests/model.py", "implementation"),
+    ],
+)
+def test_classify_file_matches_test_directory_components(
+    path_cls: type[PurePath],
+    raw_path: str,
+    expected: str,
+) -> None:
+    """Test directory detection should check exact parent path components."""
+    assert _classify_file(path_cls(raw_path), "def helper():\n    return 1\n") == expected
