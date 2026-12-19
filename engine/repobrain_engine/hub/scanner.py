@@ -28,7 +28,7 @@ from repobrain_engine.hub._constants import (
     SOURCE_CODE_EXTS,
     WORKSPACE_ROOT_MODULE_ID,
 )
-from repobrain_engine.hub._utils import env_float, env_int, run_git
+from repobrain_engine.hub._utils import env_float, env_int, is_safe_path, run_git
 
 # ---------------------------------------------------------------------------
 # Re-exports for backward compatibility
@@ -412,7 +412,7 @@ def _read_entry_points(root: Path, config_contents: dict[str, str]) -> dict[str,
         try:
             data = json.loads(pkg_text)
             main = data.get("main")
-            if main:
+            if isinstance(main, str) and main:
                 candidates.append(main)
         except (ValueError, KeyError, AttributeError, TypeError):
             pass
@@ -421,7 +421,14 @@ def _read_entry_points(root: Path, config_contents: dict[str, str]) -> dict[str,
 
     entry_points: dict[str, str] = {}
     for rel in candidates:
-        path = root / rel
+        if not isinstance(rel, str) or not rel:
+            continue
+        try:
+            path = (root / rel).resolve()
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if not is_safe_path(root, path):
+            continue
         if not path.is_file():
             continue
         if rel in entry_points:
