@@ -34,6 +34,26 @@ def _manifest(path: Path, *roots: tuple[str, str]) -> Path:
     return path
 
 
+def test_single_facts_request_cannot_silently_launch_neighbor_models(tmp_path, commit_workspace, monkeypatch):
+    from repobrain_engine.hub import project_pipeline
+
+    parent = tmp_path / "workspace"
+    _repo(parent, commit_workspace)
+    _repo(parent / "component", commit_workspace)
+    manifest = _manifest(parent / ".repobrain/project.json", ("child", "component"))
+    calls = []
+
+    def record(name, path, **kwargs):
+        calls.append((name, path))
+        return {"id": name, "status": "success"}
+
+    monkeypatch.setattr(project_pipeline, "_refresh_member", record)
+    refresh_project(parent, facts=True)
+    assert calls == [("workspace", parent)]
+    refresh_project(parent, facts=True, project=str(manifest))
+    assert calls[-1] == ("child", parent / "component")
+
+
 @pytest.mark.parametrize(
     ("bad", "field", "reason"),
     [

@@ -13,12 +13,14 @@ from repobrain_engine.hub._constants import (
 from repobrain_engine.hub.contracts import ModuleRegistryEntry, RefreshStatus
 from repobrain_engine.hub.storage import atomic_write_text, knowledge_root
 
+from ._utils import redact_secrets
+
 
 def _write_host_runner_git_insights(workspace: Path) -> Path:
     """Write a deterministic git insights doc for host-runner mode."""
     from repobrain_engine.hub.scanner import extract_git_insights
 
-    git_data = extract_git_insights(workspace)
+    git_data = redact_secrets(extract_git_insights(workspace))
     modules_dir = knowledge_root(workspace) / "modules"
     modules_dir.mkdir(parents=True, exist_ok=True)
     doc_path = modules_dir / "_git_insights.md"
@@ -100,6 +102,19 @@ def _tokenize_text(text: str) -> list[str]:
     }
     tokens = re.findall(r"[a-zA-Z0-9_]{3,}", text.lower())
     return [token for token in tokens if token not in stop_words]
+
+
+def sanitize_scan_report(report):
+    """Strip credentials from raw excerpts before persisting or prompting."""
+    report.readme_snippet = redact_secrets(report.readme_snippet)
+    report.git_summary = redact_secrets(report.git_summary)
+    report.config_contents = {
+        path: redact_secrets(content) for path, content in report.config_contents.items()
+    }
+    report.entry_points = {
+        path: redact_secrets(content) for path, content in report.entry_points.items()
+    }
+    return report
 
 
 def _format_scan_report(report) -> str:
@@ -277,42 +292,6 @@ def _build_scan_payload(report) -> dict[str, object]:
         "oversized_files": int(report.oversized_files),
         "binary_files": int(report.binary_files),
     }
-
-
-def _build_fallback_map_md(workspace: Path) -> str:
-    """Build a basic map.md without LLM, from agent.md file listing."""
-    from repobrain_engine.hub.scanner import detect_modules, resolve_module_path
-
-    modules = detect_modules(workspace)
-    if not modules:
-        return "# Module Map\n\n(No modules detected)\n"
-
-    lines = ["# Module Map\n"]
-    agents_dir = knowledge_root(workspace) / "agents"
-
-    for mod in modules:
-        mod_path = resolve_module_path(workspace, mod)
-        try:
-            rel_dir = str(mod_path.relative_to(workspace))
-        except ValueError:
-            rel_dir = mod
-
-        lines.append(f"## {mod}")
-        lines.append(f"**Path:** `{rel_dir}/`")
-
-        agent_md = agents_dir / f"{mod}.md" if agents_dir.exists() else None
-        if agent_md and agent_md.is_file():
-            try:
-                first_lines = agent_md.read_text(encoding="utf-8").splitlines()[:3]
-                desc = " ".join(line.strip("#").strip() for line in first_lines if line.strip())
-                if desc:
-                    lines.append(f"**Description:** {desc[:200]}")
-            except OSError:
-                pass
-
-        lines.append("")
-
-    return "\n".join(lines)
 
 
 def _list_module_files(mod_path: Path) -> str:

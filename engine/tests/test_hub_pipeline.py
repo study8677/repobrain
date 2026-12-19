@@ -203,10 +203,6 @@ async def test_generic_host_runner_full_refresh_promotes_generation(
     from repobrain_engine.hub.storage import active_generation_root
 
     reset_settings()
-    async def fail_map_agent(*_args, **_kwargs):
-        raise RuntimeError("map agent unavailable")
-
-    monkeypatch.setattr(refresh_mod, "_generate_map_md", fail_map_agent)
     status = await refresh_mod.refresh_pipeline(tmp_path)
 
     generation_root = active_generation_root(tmp_path)
@@ -214,22 +210,22 @@ async def test_generic_host_runner_full_refresh_promotes_generation(
     assert status.stages["module_registry"] == "success"
     assert status.overall_status == "success"
     assert status.exit_code == 0
-    assert status.warnings == [
-        "Map Agent failed: map agent unavailable",
-        "Deterministic map fallback used.",
-    ]
+    assert not status.warnings
+    assert status.token_usage.attempts == status.token_usage.unmetered_attempts == 2
+    assert "module_registry" in status.stage_durations_seconds
     assert generation_root is not None
-    assert (generation_root / "map.md").is_file()
+    assert "Generated" in (generation_root / "map.md").read_text(encoding="utf-8")
+    assert (generation_root / "map_entries.json").is_file()
     assert (generation_root / "modules" / "_git_insights.md").exists()
 
 
 @pytest.mark.asyncio
-async def test_failed_map_fallback_prevents_full_refresh_promotion(
+async def test_failed_map_write_prevents_full_refresh_promotion(
     tmp_path: Path,
     monkeypatch,
     commit_workspace,
 ) -> None:
-    """A missing map remains a hard failure when its fallback also fails."""
+    """Failing to save the derived map prevents publication of the generation."""
     import shlex
     import sys
 
@@ -255,15 +251,17 @@ async def test_failed_map_fallback_prevents_full_refresh_promotion(
     import repobrain_engine.hub.refresh_pipeline as refresh_mod
     from repobrain_engine.hub.storage import active_generation_root
 
-    async def fail_map_agent(*_args, **_kwargs):
-        raise RuntimeError("map agent unavailable")
+    from repobrain_engine.hub import incremental_artifacts
 
-    def fail_fallback(*_args, **_kwargs):
-        raise OSError("map fallback write source unavailable")
+    save = incremental_artifacts.atomic_write_text
+
+    def fail_map(path, text):
+        if path.name == "map.md":
+            raise OSError("map write unavailable")
+        return save(path, text)
 
     reset_settings()
-    monkeypatch.setattr(refresh_mod, "_generate_map_md", fail_map_agent)
-    monkeypatch.setattr(refresh_mod, "_build_fallback_map_md", fail_fallback)
+    monkeypatch.setattr(incremental_artifacts, "atomic_write_text", fail_map)
 
     status = await refresh_mod.refresh_pipeline(tmp_path)
 
@@ -271,7 +269,7 @@ async def test_failed_map_fallback_prevents_full_refresh_promotion(
     assert status.overall_status == "failed"
     assert status.exit_code == 1
     assert any(
-        "deterministic map fallback failed" in item.reason
+        "map write unavailable" in item.reason
         for item in status.failures
     )
     assert active_generation_root(tmp_path) is None
@@ -280,8 +278,13 @@ async def test_failed_map_fallback_prevents_full_refresh_promotion(
 @pytest.mark.asyncio
 async def test_ask_pipeline_returns_answer(tmp_path: Path, monkeypatch) -> None:
     """ask_pipeline returns an answer string."""
+    from agents import Runner
+    from repobrain_engine.hub.pipeline import ask_pipeline
+
     monkeypatch.setenv("WORKSPACE_PATH", str(tmp_path))
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "")
+    monkeypatch.setenv("RB_HOST_RUNNER", "")
 
     from repobrain_engine.config import reset_settings
     reset_settings()
@@ -293,18 +296,13 @@ async def test_ask_pipeline_returns_answer(tmp_path: Path, monkeypatch) -> None:
     mock_result = MagicMock()
     mock_result.final_output = "This project uses FastAPI."
 
-    mock_agents_module = MagicMock()
-    mock_agents_module.Runner.run = AsyncMock(return_value=mock_result)
-    mock_agents_module.Agent = MagicMock()
-    mock_agents_module.set_tracing_disabled = MagicMock()
-
-    with patch.dict("sys.modules", {"agents": mock_agents_module}):
-        import importlib
-        import repobrain_engine.hub.pipeline as pipeline_mod
-        importlib.reload(pipeline_mod)
-
-        answer = await pipeline_mod.ask_pipeline(tmp_path, "What framework?")
-
+    run = AsyncMock(return_value=mock_result)
+    monkeypatch.setattr(Runner, "run", run)
+    answer = await ask_pipeline(tmp_path, "What framework?")
+    run.assert_awaited_once()
+    router = run.await_args.args[0]
+    assert router.name == "Router"
+    assert all(worker.name in router.instructions for worker in router.handoffs)
     assert "FastAPI" in answer
 
 

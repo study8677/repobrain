@@ -210,6 +210,24 @@ async def test_manifest_cli_and_mcp_return_the_same_evidence(tmp_path, capsys, r
 
 
 @pytest.mark.asyncio
+async def test_v2_stdio_lookup_matches_cli_and_retains_missing_member(tmp_path, capsys):
+    _project(tmp_path, "web")
+    manifest = tmp_path / "shop.json"
+    atomic_write_json(manifest, dict(project="shop", members=[
+        dict(id="web", root="web"), dict(id="unavailable", root="missing"),
+    ]))
+    with pytest.raises(SystemExit) as exc:
+        context_main(["get_origin", "--project", str(manifest)])
+    assert exc.value.code == 3
+    expected = json.loads(capsys.readouterr().out)
+    async with _session(tmp_path, "--project", str(manifest), roots=None) as client:
+        result = await client.call_tool("get_context", {"task":"get_origin", "schema":"context.v2"})
+        assert not result.isError and result.structuredContent == expected
+        assert expected["coverage"]["inspected"] == 1 and expected["partial"]
+        assert [t.name for t in (await client.list_tools()).tools] == ["get_context"]
+
+
+@pytest.mark.asyncio
 async def test_get_context_does_not_discover_manifests_or_widen_pinned_subdirectories(tmp_path):
     web = _project(tmp_path, "web")
     nested = _project(web, "child")

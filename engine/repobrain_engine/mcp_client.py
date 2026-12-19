@@ -14,10 +14,17 @@ This module implements:
 import asyncio
 import json
 import os
+import sys
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from dataclasses import dataclass, field
 
 from repobrain_engine.config import settings, MCPServerConfig
+from repobrain_engine.hub._utils import redact_secrets
+
+
+def _diagnostic(message: str) -> None:
+    """Keep diagnostics separate from application and protocol output."""
+    print(redact_secrets(message), file=sys.stderr)
 
 
 @dataclass
@@ -94,7 +101,7 @@ class MCPClientManager:
         config_file = settings.resolve_path(self.config_path)
 
         if not config_file.exists():
-            print(f"   ⚠️ MCP config file not found: {config_file}")
+            _diagnostic(f"   ⚠️ MCP config file not found: {config_file}")
             return []
 
         try:
@@ -111,10 +118,10 @@ class MCPClientManager:
             return configs
 
         except json.JSONDecodeError as e:
-            print(f"   ❌ Invalid JSON in MCP config: {e}")
+            _diagnostic(f"   ❌ Invalid JSON in MCP config: {e}")
             return []
         except Exception as e:
-            print(f"   ❌ Error loading MCP config: {e}")
+            _diagnostic(f"   ❌ Error loading MCP config: {e}")
             return []
 
     async def initialize(self) -> None:
@@ -131,15 +138,15 @@ class MCPClientManager:
                 return
 
             if not settings.MCP_ENABLED:
-                print("   ℹ️ MCP integration is disabled")
+                _diagnostic("   ℹ️ MCP integration is disabled")
                 return
 
-            print("🔌 Initializing MCP Client Manager...")
+            _diagnostic("🔌 Initializing MCP Client Manager...")
 
             configs = self._load_server_configs()
 
             if not configs:
-                print("   ℹ️ No MCP servers configured")
+                _diagnostic("   ℹ️ No MCP servers configured")
                 return
 
             for config in configs:
@@ -148,8 +155,8 @@ class MCPClientManager:
             connected_count = sum(1 for s in self.servers.values() if s.connected)
             total_tools = sum(len(s.tools) for s in self.servers.values())
 
-            print(f"   ✅ Connected to {connected_count}/{len(configs)} MCP servers")
-            print(f"   📦 Discovered {total_tools} MCP tools")
+            _diagnostic(f"   ✅ Connected to {connected_count}/{len(configs)} MCP servers")
+            _diagnostic(f"   📦 Discovered {total_tools} MCP tools")
 
             self._initialized = True
 
@@ -163,7 +170,7 @@ class MCPClientManager:
         connection = MCPServerConnection(config=config)
 
         try:
-            print(
+            _diagnostic(
                 f"   🔗 Connecting to MCP server: {config.name} ({config.transport})..."
             )
 
@@ -179,18 +186,18 @@ class MCPClientManager:
             # Discover tools if connected
             if connection.connected and connection.session:
                 await self._discover_tools(connection)
-                print(
+                _diagnostic(
                     f"      ✓ {config.name}: {len(connection.tools)} tools discovered"
                 )
 
         except ImportError as e:
-            connection.error = f"MCP library not installed: {e}"
-            print(
+            connection.error = redact_secrets(f"MCP library not installed: {e}")
+            _diagnostic(
                 f"      ⚠️ {config.name}: MCP library not installed. Run: pip install 'mcp[cli]'"
             )
         except Exception as e:
-            connection.error = str(e)
-            print(f"      ⚠️ {config.name}: Connection failed - {e}")
+            connection.error = redact_secrets(e)
+            _diagnostic(f"      ⚠️ {config.name}: Connection failed - {e}")
 
         self.servers[config.name] = connection
 
@@ -229,7 +236,7 @@ class MCPClientManager:
             connection.connected = True
 
         except Exception as e:
-            connection.error = str(e)
+            connection.error = redact_secrets(e)
             connection.connected = False
             raise
 
@@ -261,7 +268,7 @@ class MCPClientManager:
             connection.connected = True
 
         except Exception as e:
-            connection.error = str(e)
+            connection.error = redact_secrets(e)
             connection.connected = False
             raise
 
@@ -308,7 +315,7 @@ class MCPClientManager:
                 tools_response = await connection.session.list_tools(cursor=cursor)
 
         except Exception as e:
-            print(f"      ⚠️ Error discovering tools: {e}")
+            _diagnostic(f"      ⚠️ Error discovering tools: {e}")
 
     def get_all_tools(self) -> List[MCPTool]:
         """
@@ -391,7 +398,7 @@ class MCPClientManager:
                 return str(result)
 
             except Exception as e:
-                return f"Error calling MCP tool '{tool.original_name}': {e}"
+                return redact_secrets(f"Error calling MCP tool '{tool.original_name}': {e}")
 
         # Set function metadata for agent tool discovery
         tool_wrapper.__name__ = tool.get_prefixed_name(self.tool_prefix)
@@ -451,13 +458,13 @@ Input Schema:
             result = await callables[tool_name](**arguments)
             return True, result
         except Exception as e:
-            return False, str(e)
+            return False, redact_secrets(e)
 
     async def shutdown(self) -> None:
         """
         Gracefully close all MCP server connections.
         """
-        print("🔌 Shutting down MCP connections...")
+        _diagnostic("🔌 Shutting down MCP connections...")
 
         for name, connection in self.servers.items():
             try:
@@ -465,9 +472,9 @@ Input Schema:
                     await connection.session.__aexit__(None, None, None)
                 if connection._client_cm is not None:
                     await connection._client_cm.__aexit__(None, None, None)
-                print(f"   ✓ Disconnected from {name}")
+                _diagnostic(f"   ✓ Disconnected from {name}")
             except Exception as e:
-                print(f"   ⚠️ Error disconnecting from {name}: {e}")
+                _diagnostic(f"   ⚠️ Error disconnecting from {name}: {e}")
 
         self.servers.clear()
         self._initialized = False

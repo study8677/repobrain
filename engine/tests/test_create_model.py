@@ -22,19 +22,24 @@ def _make_settings(**overrides):
     return s
 
 
-def test_openai_key_only_returns_model_name():
-    """Standard OpenAI (key but no custom base URL) returns raw model name."""
+def test_openai_key_only_binds_explicit_responses_client():
+    """Standard OpenAI (key but no custom base URL) uses its own Responses API client."""
     settings = _make_settings(OPENAI_API_KEY="sk-test")
     result = create_model(settings)
-    assert result == "gpt-4o-mini"
+    assert result.model == "gpt-4o-mini"
+    assert result._client.api_key == settings.OPENAI_API_KEY
+    assert str(result._client.base_url).rstrip("/") == "https://api.openai.com/v1"
 
 
 def test_base_url_routes_through_litellm():
     """Custom base URL (Ollama, NVIDIA, etc.) routes through litellm."""
     settings = _make_settings(OPENAI_BASE_URL="http://localhost:11434/v1")
     result = create_model(settings)
-    assert result.startswith("litellm/openai/")
-    assert "gpt-4o-mini" in result
+    from agents.extensions.models.litellm_model import LitellmModel
+    assert isinstance(result, LitellmModel)
+    assert result.model == "openai/gpt-4o-mini"
+    assert result.api_key is None
+    assert result.base_url == settings.OPENAI_BASE_URL
 
 
 def test_base_url_with_key_routes_through_litellm():
@@ -45,7 +50,9 @@ def test_base_url_with_key_routes_through_litellm():
         OPENAI_MODEL="moonshotai/kimi-k2.5",
     )
     result = create_model(settings)
-    assert result == "litellm/openai/moonshotai/kimi-k2.5"
+    assert result.api_key == settings.OPENAI_API_KEY
+    assert result.base_url == settings.OPENAI_BASE_URL
+    assert result.model == "openai/moonshotai/kimi-k2.5"
 
 
 def test_rb_setup_openai_config_ignores_unrelated_provider_attrs():
@@ -56,7 +63,9 @@ def test_rb_setup_openai_config_ignores_unrelated_provider_attrs():
         OPENAI_MODEL="deepseek-chat",
     )
     result = create_model(settings)
-    assert result == "litellm/openai/deepseek-chat"
+    assert result.api_key == settings.OPENAI_API_KEY
+    assert result.base_url == settings.OPENAI_BASE_URL
+    assert result.model == "openai/deepseek-chat"
 
 
 def test_no_config_raises_value_error():

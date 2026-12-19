@@ -13,7 +13,8 @@ import sys
 
 from repobrain_engine.hub._utils import redact_secrets, worktree_is_dirty
 from repobrain_engine.hub.project_scope import resolve_scope, validate_checkout
-from repobrain_engine.hub.refresh_lifecycle import load_baseline, read_json_object
+from .generation_snapshot import GROUPING_VERSION
+from .refresh_lifecycle import _current_config, load_baseline
 from repobrain_engine.hub.storage import (
     control_root,
     read_current_pointer,
@@ -24,17 +25,6 @@ from repobrain_engine.hub.versions import is_ancestor, workspace_head
 
 _MEMBER_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
 _STATUS_MAX_WORKERS = 4
-
-
-def _current_config(path: Path, pointer: dict) -> dict:
-    generation = str(pointer["generation"])
-    root = control_root(path) / "generations" / generation
-    if generation in (".", "..") or root.resolve() != root:
-        raise ValueError("Invalid knowledge generation path.")
-    config = read_json_object(root / "refresh_config.json")
-    if not config or not isinstance(config.get("scan_only"), bool):
-        raise ValueError("Missing or invalid knowledge configuration.")
-    return config
 
 
 def describe_checkout(path: Path) -> dict:
@@ -65,7 +55,6 @@ def describe_checkout(path: Path) -> dict:
     saved_head = pointer.get("head_sha")
     if not isinstance(saved_head, str) or not saved_head:
         raise ValueError("Missing knowledge commit.")
-    from repobrain_engine.hub.incremental import GROUPING_VERSION
 
     if (
         config.get("grouping_version") != GROUPING_VERSION
@@ -113,33 +102,13 @@ def project_status(
         return _summary(list(pool.map(check, members.items())))
 
 
-def _protect_full_knowledge(path: Path) -> None:
-    """Scan-only must never displace model-generated knowledge, even with --full."""
-    pointer = read_current_pointer(path)
-    if pointer is not None:
-        if _current_config(path, pointer)["scan_only"]:
-            return
-    elif not any(
-        (control_root(path) / name).exists() for name in ("current.json", "map.md")
-    ):
-        return
-    raise ValueError(
-        "Refusing scan-only replacement of existing knowledge. "
-        "Run a model-backed refresh or exclude this repository."
-    )
-
-
 def _refresh_one(path: Path, *, full: bool) -> dict:
     """Child process only. Check write policy under the same lock as publication."""
-    from repobrain_engine.config import get_settings
     from repobrain_engine.hub.refresh_pipeline import _refresh_pipeline_generation_entry
     from repobrain_engine.hub.refresh_result import format_refresh_result
 
     validate_checkout(path)
-    scan_only = get_settings().RB_REFRESH_SCAN_ONLY
     with refresh_lock(path):
-        if scan_only:
-            _protect_full_knowledge(path)
         status = asyncio.run(_refresh_pipeline_generation_entry(path, full=full))
         if status.exit_code:
             raise RuntimeError(format_refresh_result(status))
@@ -157,7 +126,7 @@ def _refresh_one(path: Path, *, full: bool) -> dict:
         }
 
 
-def _refresh_member(key: str, path: Path, *, full: bool, scan_only: bool) -> dict:
+def _refresh_member(key: str, path: Path, *, full: bool, scan_only: bool, facts: bool = False) -> dict:
     """Launch the installed engine, never a similarly named module in a checkout."""
     env = dict(
         os.environ,
@@ -168,6 +137,9 @@ def _refresh_member(key: str, path: Path, *, full: bool, scan_only: bool) -> dic
     if scan_only:
         env["RB_REFRESH_SCAN_ONLY"] = "1"
     cmd = [sys.executable, "-m", "repobrain_engine.hub.project_pipeline"]
+    if facts:
+        env["RB_CONTEXT_FACTS"] = "1"
+        cmd.append("--facts")
     if full:
         cmd.append("--full")
     try:
@@ -201,14 +173,20 @@ def refresh_project(
     full: bool = False,
     jobs: int = 2,
     scan_only: bool = False,
+    facts: bool = False,
 ) -> dict:
     """Run at most jobs isolated refreshes. Preserve manifest order and every failure."""
     if jobs < 1:
         raise ValueError("--jobs must be positive.")
-    members = resolve_scope(workspace, project, repos)
+    if scan_only and facts:
+        raise ValueError("--facts and --scan-only are mutually exclusive.")
+    # A bare --facts opts into model work for this checkout only. Discovery
+    # for a local query must not silently authorize a project-wide build.
+    single_build = facts and project is None and repos is None and isinstance(workspace, Path)
+    members = resolve_scope(workspace, project, repos, discover=not single_build)
 
     def refresh(item: tuple[str, Path]) -> dict:
-        return _refresh_member(*item, full=full, scan_only=scan_only)
+        return _refresh_member(*item, full=full, scan_only=scan_only, facts=facts)
 
     with ThreadPoolExecutor(max_workers=min(len(members), jobs)) as pool:
         return _summary(list(pool.map(refresh, members.items())))
@@ -218,6 +196,10 @@ if __name__ == "__main__":
     # Only the internal worker is dispatched here. It never discovers projects.
     try:
         with redirect_stdout(sys.stderr):
+            from repobrain_engine.config import get_settings
+
+            if "--facts" in sys.argv and get_settings().RB_REFRESH_SCAN_ONLY:
+                raise ValueError("Disable RB_REFRESH_SCAN_ONLY before requesting --facts.")
             payload = _refresh_one(
                 Path(os.environ["WORKSPACE_PATH"]), full="--full" in sys.argv
             )

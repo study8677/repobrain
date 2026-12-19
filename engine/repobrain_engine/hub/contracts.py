@@ -84,6 +84,11 @@ class ModuleClaim(BaseModel):
     claim_id: str = Field(description="Stable identifier for the claim.")
     claim_type: str = Field(description="Claim category.")
     statement: str = Field(description="Human-readable claim statement.")
+    symbol: str = Field(default="", description="Code identifier observed at the citation.")
+    reviewed: bool = Field(default=False, description="A separate model pass reviewed this interpretation.")
+    terms: list[str] = Field(default_factory=list, description="Local search aliases.")
+    condition: str = Field(default="", description="Scope or precondition of the statement.")
+    exceptions: list[str] = Field(default_factory=list, description="Known exceptions or limits.")
     importance: ClaimImportance = Field(
         default="medium",
         description="Verification priority for the claim.",
@@ -279,6 +284,8 @@ class ImpactPlan(BaseModel):
 class TokenUsage(BaseModel):
     """Aggregated LLM token usage for a refresh stage or entire run."""
 
+    attempts: int = Field(default=0, ge=0)
+    unmetered_attempts: int = Field(default=0, ge=0)
     requests: int = Field(default=0, ge=0)
     input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)

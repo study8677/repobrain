@@ -21,7 +21,7 @@ import os
 import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Awaitable, Callable, Iterator, TypeVar
 
 if TYPE_CHECKING:
@@ -86,7 +86,7 @@ class ProviderConfig:
 
     model: str
     base_url: str = ""
-    api_key: str = ""
+    api_key: str = field(default="", repr=False)
     label: str = "primary"
 
 
@@ -196,16 +196,23 @@ async def run_with_provider_failover(
             try:
                 return await operation()
             except Exception as exc:  # noqa: BLE001 — re-raised below unless we fail over
+                from ._utils import redact_secrets
+
                 last_exc = exc
                 is_last = idx >= len(providers) - 1
                 if is_last or not is_retryable(exc):
+                    clean = redact_secrets(exc)
+                    if clean != str(exc):
+                        raise RuntimeError(f"{type(exc).__name__}: {clean}") from None
                     raise
-                raw_msg = str(exc).replace("\n", " ").replace("\r", "")[:150]
+                raw_msg = redact_secrets(exc).replace("\n", " ").replace("\r", "")[:150]
                 next_label = providers[idx + 1].label
                 print(
-                    f"  ⚠ Provider '{provider.label}' failed for {label}: "
-                    f"{raw_msg or type(exc).__name__}. "
-                    f"Failing over to '{next_label}'...",
+                    redact_secrets(
+                        f"  ⚠ Provider '{provider.label}' failed for {label}: "
+                        f"{raw_msg or type(exc).__name__}. "
+                        f"Failing over to '{next_label}'..."
+                    ),
                     file=sys.stderr,
                 )
     finally:

@@ -7,6 +7,7 @@ import os
 import re
 from pathlib import Path
 
+from repobrain_engine.hub._utils import redact_secrets
 from repobrain_engine.hub.storage import control_root, knowledge_root, read_current_pointer
 from repobrain_engine.hub.working_context import current_working_context
 
@@ -14,13 +15,25 @@ logger = logging.getLogger(__name__)
 
 
 def _iter_agent_docs(agents_dir: Path) -> list[tuple[str, Path]]:
-    """Return readable agent.md document labels and paths."""
+    """Enumerate the same in-scope document labels for all answer backends."""
+    if agents_dir.is_symlink():
+        raise ValueError("Refusing linked knowledge inventory.")
+    if not agents_dir.is_dir():
+        return []
     docs: list[tuple[str, Path]] = []
     for item in sorted(agents_dir.iterdir(), key=lambda path: path.name):
+        if item.name.startswith("."):
+            continue
+        if item.is_symlink():
+            raise ValueError("Refusing linked knowledge document.")
         if item.is_file() and item.suffix == ".md":
             docs.append((item.name, item))
-        elif item.is_dir() and not item.name.startswith("."):
+        elif item.is_dir():
             for md_file in sorted(item.glob("*.md")):
+                if md_file.is_symlink():
+                    raise ValueError("Refusing linked knowledge document.")
+                if md_file.name.startswith(".") or not md_file.is_file():
+                    continue
                 docs.append((f"{item.name}/{md_file.name}", md_file))
     return docs
 
@@ -31,14 +44,15 @@ _HOST_MAP_LIMIT = 20_000
 def _host_routing_map(root: Path, documents: dict[str, Path]) -> str:
     """Give each group summary space when the published map exceeds the host budget."""
     path = root / "map.md"
+    if path.is_symlink():
+        raise ValueError("Refusing linked module map.")
     if not path.is_file():
         return ""
     try:
         with path.open(encoding="utf-8") as stream:
             text = stream.read(_HOST_MAP_LIMIT + 1)
     except (OSError, UnicodeError) as exc:
-        logger.warning("ask: could not read module map (%s)", type(exc).__name__)
-        return ""
+        raise ValueError(f"Cannot read module map ({type(exc).__name__}).") from exc
     if len(text) <= _HOST_MAP_LIMIT:
         return text
 
@@ -191,69 +205,39 @@ def _parse_router_output(output: str) -> list[str]:
     Falls back to treating each line as a module name if the format
     is not recognized (backward compatible with old Router output).
     """
-    modules: list[str] = []
-
-    for line in output.splitlines():
-        stripped = line.strip()
-        if stripped.upper().startswith("MODULES:"):
-            raw = stripped[len("MODULES:"):].strip()
-            modules = [m.strip().strip("`*") for m in raw.split(",") if m.strip()]
-
-    # Fallback: if no MODULES: line found, treat each line as a module name
-    if not modules:
-        modules = [
-            line.strip().strip("- *`#")
-            for line in output.strip().splitlines()
-            if line.strip()
-        ]
-
-    return modules
+    lines = output.splitlines()
+    for line in lines:
+        if line.strip().upper().startswith("MODULES:"):
+            lines = line.strip()[len("MODULES:"):].split(",")
+            break
+    selected = []
+    for raw in lines:
+        name = re.sub(r"\s*\(.*?\)\s*", "", raw).strip(" -*#`").removesuffix(".md")
+        if not name:
+            continue
+        if any(c in name for c in "\\:\x00") or any(
+            not part or part.startswith(".") for part in name.split("/")
+        ):
+            raise ValueError("Invalid module selection from router.")
+        if name not in selected:
+            selected.append(name)
+    if len(selected) > 3:
+        raise ValueError("Module selection exceeded the three-module limit.")
+    return selected
 
 
 def _match_to_known_modules(
-    raw_names: list[str],
-    known: set[str],
-) -> list[str]:
-    """Match LLM-output module names to known module identifiers.
-
-    Tries exact match first, then case-insensitive, then substring
-    containment. Deduplicates and preserves order (up to 3).
-    """
-    matched: list[str] = []
-    seen: set[str] = set()
-    known_lower = {k.lower(): k for k in known}
-
-    for raw in raw_names:
-        if len(matched) >= 3:
-            break
-        clean = re.sub(r"\s*\(.*?\)\s*", "", raw).strip().strip("- *`#:.")
-        if not clean:
-            continue
-
-        # 1. Exact match
-        if clean in known and clean not in seen:
-            matched.append(clean)
-            seen.add(clean)
-            continue
-
-        # 2. Case-insensitive match
-        lower = clean.lower()
-        if lower in known_lower and known_lower[lower] not in seen:
-            matched.append(known_lower[lower])
-            seen.add(known_lower[lower])
-            continue
-
-        # 3. Substring: find known modules whose name is contained
-        #    in the raw output or vice versa
-        for k in sorted(known, key=len, reverse=True):
-            if k in seen:
-                continue
-            if k.lower() in lower or lower in k.lower():
-                matched.append(k)
-                seen.add(k)
-                break
-
-    return matched
+    raw_names: list[str], known: set[str]
+) -> tuple[list[str], list[str]]:
+    """Accept exact or unambiguous case-normalized matches and report the rest."""
+    selected, missing = [], []
+    for name in raw_names:
+        matches = [name] if name in known else [k for k in known if k.casefold() == name.casefold()]
+        if len(matches) == 1:
+            selected.append(matches[0])
+        else:
+            missing.append(name)
+    return list(dict.fromkeys(selected)), missing
 
 
 def _load_project_context(
@@ -440,7 +424,7 @@ def _build_graph_skill_context(workspace: Path, question: str) -> str | None:
     try:
         result = query_graph(question, max_hops=2, workspace=str(workspace))
     except (OSError, ValueError, RuntimeError) as exc:
-        logger.warning("ask: graph skill query failed: %s", exc)
+        logger.warning("ask: graph skill query failed: %s", redact_secrets(exc))
         return None
 
     max_chars = int(os.environ.get("RB_GRAPH_CONTEXT_MAX_CHARS", "8000"))

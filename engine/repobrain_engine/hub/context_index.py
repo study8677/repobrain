@@ -14,7 +14,8 @@ from .context_relations import extract_relations
 from .storage import control_root, use_knowledge_root
 from .versions import workspace_head
 
-_INDEX_VERSION = 2
+# Bump whenever extraction semantics change, including previously empty results.
+_INDEX_VERSION = 3
 _MAX_BYTES = 2 * 1024 * 1024
 _EXTENSIONS = SOURCE_CODE_EXTS | {
     ".proto",
@@ -127,16 +128,26 @@ def _git(root: Path, *args: str, allow_empty: bool = False) -> str:
     return proc.stdout
 
 
-def _background(root: Path, head: str) -> tuple[dict, bool]:
+def _background(
+    root: Path, head: str, *, analysis: bool = False, pinned: Path | None = None,
+) -> tuple[dict, bool]:
     from .versions import context_pointer
     from .refresh_lifecycle import (
         load_baseline,
         read_json_object,
         RECOVERY_SCHEMA_VERSION,
     )
-    from .incremental import GROUPING_VERSION
+    from .generation_snapshot import GROUPING_VERSION
 
     pointer = context_pointer(root, head)
+    if pinned is not None:
+        if pinned.parent != control_root(root) / "generations":
+            raise ValueError("Invalid pinned generation.")
+        from .versions import _saved_pointers, is_ancestor
+
+        pointer = next((p for p in _saved_pointers(root) if p["generation"] == pinned.name), None)
+        if pointer is None or not is_ancestor(root, str(pointer.get("head_sha", "")), head):
+            raise ValueError("Pinned knowledge no longer belongs to this history.")
     if not pointer:
         return {}, False
     directory = control_root(root) / "generations" / pointer["generation"]
@@ -166,6 +177,17 @@ def _background(root: Path, head: str) -> tuple[dict, bool]:
             raise ValueError(
                 "Incompatible knowledge generation. Refresh this repository."
             )
+        if analysis:
+            status = read_json_object(directory / "status.json") or {}
+            if "facts_digest" in snapshot or status.get("stages", {}).get("facts") == "success":
+                from .group_facts import read_facts_index
+
+                try:
+                    snapshot["_facts"] = read_facts_index(directory, snapshot)
+                except (OSError, ValueError):
+                    # The structural index can still be read. Report the missing
+                    # model coverage separately and never load old Markdown here.
+                    snapshot["_facts_invalid"] = True
         return snapshot, scan_only
 
 
@@ -183,6 +205,9 @@ class Checkout:
     skipped: int = 0
     digests: dict[str, str] = field(default_factory=dict)
     cached_rows: dict[str, list[dict]] = field(default_factory=dict)
+    changed: set[str] = field(default_factory=set)
+    analysis: str = "absent"
+    rejected_claims: int = 0
 
     def metadata(self) -> dict:
         base = self.snapshot.get("head_sha")
@@ -238,8 +263,23 @@ class Checkout:
                 raise ValueError(f"Source changed during query: {path}. Retry.")
 
 
+def matching_paths(root: Path, terms: list[str]) -> set[str]:
+    """One native literal union search per batch, never a subprocess per file."""
+    if not terms:
+        return set()
+    args = [
+        "-c", "submodule.recurse=false", "grep", "--no-textconv", "-l", "-z",
+        "-I", "-F", "-i", "--untracked", "--exclude-standard",
+    ]
+    for term in terms:
+        args.extend(["-e", term])
+    return set(_git(root, *args, "--", ".", ":(exclude).repobrain/**",
+                    allow_empty=True).split("\0")) - {""}
+
+
 def load_checkout(
-    name: str, root: Path, terms: list[str], *, expanding: bool = False
+    name: str, root: Path, terms: list[str], *, expanding: bool = False,
+    analysis: bool = False, pinned: Path | None = None,
 ) -> Checkout:
     """Reuse the selected snapshot only for files unchanged since its commit."""
     from .project_scope import validate_checkout
@@ -248,7 +288,10 @@ def load_checkout(
     head = workspace_head(root)
     if not head:
         raise ValueError("No readable Git HEAD. Commit the repository first.")
-    snapshot, scan_only = _background(root, head)
+    if analysis:
+        snapshot, scan_only = _background(root, head, analysis=True, pinned=pinned)
+    else:
+        snapshot, scan_only = _background(root, head)
     files = set(
         _git(
             root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"
@@ -258,7 +301,13 @@ def load_checkout(
     repo = Checkout(
         name, root, head, files, worktree_is_dirty(root), snapshot, scan_only
     )
-    if expanding:
+    if snapshot.get("_facts_invalid"):
+        repo.analysis = "invalid"
+    elif "_facts" in snapshot:
+        repo.analysis = "ready"
+    elif snapshot:
+        repo.analysis = "static" if scan_only else "legacy"
+    if expanding and not analysis:
         return repo
     # Status describes the index and worktree separately; the net diff below
     # still determines which cached evidence differs from the working source.
@@ -285,7 +334,7 @@ def load_checkout(
     ):
         raise ValueError("Damaged context index")
     invalid = set(changed)
-    if cached and snapshot["head_sha"] != head:
+    if (cached or (analysis and snapshot)) and snapshot["head_sha"] != head:
         invalid.update(
             _git(
                 root,
@@ -299,25 +348,11 @@ def load_checkout(
             ).split("\0")
         )
 
-    # One native, literal union search per checkout. No per-file subprocesses.
-    hits: set[str] = set()
-    if terms:
-        args = [
-            "-c",
-            "submodule.recurse=false",
-            "grep",
-            "--no-textconv",
-            "-l",
-            "-z",
-            "-I",
-            "-F",
-            "-i",
-            "--untracked",
-            "--exclude-standard",
-        ]
-        for term in terms:
-            args.extend(["-e", term])
-        hits.update(_git(root, *args, *paths, allow_empty=True).split("\0"))
+    repo.changed = {p for p in invalid if p and eligible(p)}
+    if expanding:
+        return repo
+
+    hits = matching_paths(root, terms)
     for path in sorted(files):
         known = cached and path not in invalid and path in snapshot["file_hashes"]
         if known:
