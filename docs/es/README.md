@@ -139,7 +139,7 @@ R: El Knowledge Hub (`rb-ask`, `rb-refresh`, `rb report`, `rb log-decision`) man
 R: Python, TypeScript/JavaScript, Go, Rust, Java, Kotlin, Swift, C/C++ y C#. El escáner usa una lista unificada de extensiones para detectar módulos en todos los lenguajes soportados.
 
 **P: ¿Qué son los facts estructurados?**
-R: Desde abril 2026, `rb-refresh` produce claims JSON estructurados con evidencia de fuente (ruta de archivo + rango de líneas) por módulo. `rb-ask` verifica estos claims contra el fuente antes de responder, reduciendo alucinaciones y mejorando la trazabilidad.
+R: `rb-refresh --facts` produce afirmaciones vinculadas a líneas de código. Las consultas `context.v2` comprueban las entradas actuales. La interpretación del modelo aún puede ser incorrecta. Consulta [la guía](USAGE.md).
 
 ## 🤝 Contribuyendo
 

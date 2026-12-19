@@ -4,6 +4,13 @@
 
 安装、模型后端配置和本地 CLI 模板（包括 Trae）见 [INSTALL.md](../../INSTALL.md)。本文说明安装完成后的命令用法。
 
+## 直接取得任务上下文
+
+运行 `rb-refresh --facts` 让配置好的模型建立带引用的知识。之后用
+`rb-context "谁在消费这个事件？" --impact` 在本地查询。多仓在这两行命令后加
+`--project shop.json`。显式执行 `rb-ask "问题" --project shop.json`
+会将所选仓库的证据交给调用工作区的模型。参见[使用范围和覆盖说明](AGENT_CONTEXT.md)。
+
 ## 更新知识库与提问
 
 在项目根目录运行：
@@ -102,7 +109,7 @@ rb log-decision "使用 PostgreSQL" "团队有相关运维经验"
 rb doctor --workspace /path/to/project
 ```
 
-Doctor 检查 Engine 是否可用、配置、提供商连通性、知识库状态和诊断日志位置，不生成知识。它对 generic 本地 CLI 的诊断覆盖有限，还需单独检查该 CLI 的登录状态与命令配置。常见安装和会话问题见 [排错文档（英文）](../en/TROUBLESHOOTING.md)。
+Doctor 默认离线检查安装、问答与刷新后端、知识状态和诊断路径。需要探测问答服务时用 `rb doctor --check-provider`。API 探测可能发送配置好的凭据，Codex 检查登录状态，generic 不执行命令。参见[排错说明](../en/TROUBLESHOOTING.md)。
 
 ## 把 RepoBrain 作为 MCP 服务端
 

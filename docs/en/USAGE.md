@@ -4,6 +4,14 @@
 
 For installation, backend configuration, and local runner templates (including Trae), see [INSTALL.md](../../INSTALL.md). This page covers commands after installation.
 
+## Local context and optional AI analysis
+
+Run `rb-refresh --facts` to build source-linked claims with the configured model.
+Then use `rb-context "Who consumes this event?" --impact` for a local answer
+packet. Add `--project shop.json` to both commands for multiple repositories.
+`rb-ask "Who consumes this event?" --project shop.json` explicitly submits
+selected evidence to the invoking workspace's model. [Details and coverage](AGENT_CONTEXT.md).
+
 ## Refresh and ask
 
 Run these commands in your project's root directory:
@@ -102,7 +110,7 @@ Reports go to `.repobrain/memory/reports.md`; decisions go to `.repobrain/decisi
 rb doctor --workspace /path/to/project
 ```
 
-Doctor checks engine availability, configuration, provider reachability, knowledge health, and diagnostic log locations. It does not generate knowledge. Generic local runners have limited diagnostic coverage; check their own login and command configuration separately. See [Troubleshooting](TROUBLESHOOTING.md) for common installation and session issues.
+Doctor checks installation, backend selection and knowledge health offline. Use `rb doctor --check-provider` to probe the ask backend. The API probe may send its configured credential. Codex checks login status. Generic commands are never launched by doctor. See [Troubleshooting](TROUBLESHOOTING.md).
 
 ## Exposing RepoBrain as an MCP server
 

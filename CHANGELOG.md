@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- Engine and plugins 0.6.0, CLI 2.3.0. Opt into model analysis with
+  `rb-refresh --facts`. Retrieve it locally with `rb-context "task"` or
+  MCP `get_context` using `schema="context.v2"`. Existing option-only
+  queries keep the `context.v1` response. Project MCP stays read-only.
+- Add bounded project evidence with version checks, independent review of
+  behavioral rules, structured coverage, scope-bound continuations and
+  explicit `rb-ask --project` answers. See [usage](docs/en/AGENT_CONTEXT.md).
+- Isolate backend credentials per request, redact diagnostic output, reject
+  invalid concurrency and propagate missing document coverage. Unify group
+  execution and publication across refresh modes and report unmetered attempts.
+- Invalidate old structural caches when extraction rules change. Keep scan-only
+  refresh from displacing full knowledge through any entry point.
+- Restrict refresh source grouping and scan excerpts to the chosen Git tree.
+  A single-checkout `--facts` command cannot start neighboring model builds
+  through a discovered manifest.
+- `rb doctor` now runs offline unless `--check-provider` is requested. The CLI
+  reads dotenv files using the same syntax as the engine.
+
 - `rb-context` traces a same-file `const send = (url, init) => fetch(url, init)`
   wrapper called with a literal route, as a candidate like a direct `fetch`.
   Other, imported, shadowed or reassigned helpers stay unresolved.

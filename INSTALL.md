@@ -175,7 +175,8 @@ installed.
 
 ## Verifying
 
-- **General check**: run `rb doctor --workspace <project>` after installation. It should report engine, provider, knowledge freshness, and log locations without exposing the API key.
+- Run `rb doctor --workspace <project>` for offline engine, backend and knowledge diagnostics. Add `--check-provider` only to probe the ask backend. An API probe sends the configured credentials to its models endpoint. A Codex probe checks login status. Generic commands are never executed by doctor.
+- For [source-linked AI analysis](docs/en/AGENT_CONTEXT.md), run `rb-refresh --facts` with your configured backend, or set `RB_CONTEXT_FACTS=1` for subsequent refreshes. Use the same mode on retries. Keep `--scan-only` for offline indexing.
 - **Claude Code**: `/repobrain:rb-ask "what does the engine do?"` should run `rb-ask` and print a routed answer.
 - **Codex CLI**: `/rb-ask "what does the engine do?"` (or `rb-ask "..." --workspace <project>` from the shell) should print a routed answer.
 - **DeepSeek Harness**: `rb-ask "what does the engine do?" --workspace <project>` from the DSH shell, or `ask_project` after loading the overlay, should print a routed answer.
