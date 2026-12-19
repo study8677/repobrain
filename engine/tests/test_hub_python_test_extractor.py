@@ -1,0 +1,74 @@
+"""Tests for hub.python_test_extractor."""
+
+from pathlib import Path
+
+from repobrain_engine.hub.python_test_extractor import (
+    PythonTestEntry,
+    extract_python_tests,
+    extract_python_tests_from_file,
+)
+
+FIXTURE_DIR = Path(__file__).parent / "fixtures" / "python_test_index"
+
+
+def test_extracts_module_functions_and_class_methods() -> None:
+    entries = extract_python_tests_from_file(FIXTURE_DIR / "sample_tests.py", path="tests/test_cart.py")
+
+    assert entries == [
+        PythonTestEntry("tests/test_cart.py", "test_module_function_with_docstring", "Checks module-level extraction."),
+        PythonTestEntry("tests/test_cart.py", "test_async_module_function", "Async module function"),
+        PythonTestEntry("tests/test_cart.py", "test_parameterized_module_function", "Covers parameterized tests."),
+        PythonTestEntry("tests/test_cart.py", "test_1", None),
+        PythonTestEntry("tests/test_cart.py", "test_x", None),
+        PythonTestEntry("tests/test_cart.py", "test_rejects_duplicate_request", "Rejects duplicate request"),
+        PythonTestEntry("tests/test_cart.py", "TestCart.test_retry_keeps_one_item", "Retrying the same request keeps a single cart item."),
+        PythonTestEntry("tests/test_cart.py", "TestCart.test_async_checkout", "Async checkout"),
+        PythonTestEntry("tests/test_cart.py", "TestCart.test_add_item", "Add item"),
+    ]
+
+
+def test_helper_only_file_preserves_path() -> None:
+    entries = extract_python_tests_from_file(FIXTURE_DIR / "helpers_only.py", path="tests/test_helpers.py")
+
+    assert entries == [PythonTestEntry("tests/test_helpers.py", None, None)]
+
+
+def test_path_is_preserved_verbatim() -> None:
+    entries = extract_python_tests("def test_ok():\n    pass\n", "engine/tests/test_ok.py")
+
+    assert entries == [PythonTestEntry("engine/tests/test_ok.py", "test_ok", "Ok")]
+
+
+def test_unittest_testcase_class_is_recognized() -> None:
+    source = (
+        "import unittest\n"
+        "\n"
+        "class CartTests(unittest.TestCase):\n"
+        "    def test_total(self):\n"
+        "        \"\"\"Computes the cart total.\"\"\"\n"
+        "        pass\n"
+    )
+
+    entries = extract_python_tests(source, "tests/test_cart_total.py")
+
+    assert entries == [PythonTestEntry("tests/test_cart_total.py", "CartTests.test_total", "Computes the cart total.")]
+
+
+def test_multiline_docstring_uses_first_non_empty_line() -> None:
+    source = "def test_shipping():\n    \"\"\"\n    Computes shipping tax.\n\n    Extra details are ignored.\n    \"\"\"\n    pass\n"
+
+    entries = extract_python_tests(source, "tests/test_shipping.py")
+
+    assert entries == [PythonTestEntry("tests/test_shipping.py", "test_shipping", "Computes shipping tax.")]
+
+
+def test_unparseable_source_preserves_path() -> None:
+    entries = extract_python_tests("def test_broken(:\n", "tests/test_broken.py")
+
+    assert entries == [PythonTestEntry("tests/test_broken.py", None, None)]
+
+
+def test_unreadable_file_preserves_path(tmp_path: Path) -> None:
+    entries = extract_python_tests_from_file(tmp_path / "missing.py", path="tests/test_missing.py")
+
+    assert entries == [PythonTestEntry("tests/test_missing.py", None, None)]
