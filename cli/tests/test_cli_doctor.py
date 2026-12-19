@@ -365,3 +365,274 @@ def test_knowledge_health_without_installed_engine(tmp_path: Path) -> None:
 
     assert prefix == "⚠"
     assert "scan-only index matches current commit" not in message
+# ── User-level runner defaults (~/.config/repobrain/.env) ──────────
+
+
+def _write_user_defaults(home: Path, text: str) -> None:
+    config = home / ".config" / "repobrain"
+    config.mkdir(parents=True, exist_ok=True)
+    (config / ".env").write_text(text, encoding="utf-8")
+
+
+def _clear_config_env(monkeypatch) -> None:
+    for key in (
+        "OPENAI_BASE_URL",
+        "OPENAI_API_KEY",
+        "OPENAI_MODEL",
+        "RB_HOST_RUNNER",
+        "RB_HOST_COMMAND",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
+def test_doctor_reports_user_default_runner(
+    tmp_path: Path, monkeypatch, isolated_home: Path
+) -> None:
+    """A fresh checkout reports the user-level runner default as its config."""
+    _write_user_defaults(isolated_home, "RB_HOST_RUNNER=codex\n")
+    _write_knowledge(tmp_path)
+    _clear_config_env(monkeypatch)
+
+    def which(name, *args, **kwargs):
+        return {"rb-ask": "/usr/local/bin/rb-ask", "codex": "/usr/local/bin/codex"}.get(name)
+
+    def run(cmd, **kwargs):
+        if cmd and cmd[0] == "/usr/local/bin/codex":
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return _git_run_with_lag(0)(cmd, **kwargs)
+
+    with patch("rb_cli.cli.shutil.which", side_effect=which):
+        with patch("rb_cli.cli.subprocess.run", side_effect=run):
+            result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert "✓ user config: RB_HOST_RUNNER=codex" in result.output
+    assert "✓ Provider reachability: codex host runner login status ok" in result.output
+
+
+def test_doctor_project_env_beats_user_default(
+    tmp_path: Path, monkeypatch, isolated_home: Path
+) -> None:
+    """A project's own .env runner wins over the user-level default."""
+    _write_user_defaults(isolated_home, "RB_HOST_RUNNER=codex\n")
+    _write_knowledge(tmp_path)
+    (tmp_path / ".env").write_text(
+        "RB_HOST_RUNNER=generic\nRB_HOST_COMMAND=cli {prompt_file}\n", encoding="utf-8"
+    )
+    _clear_config_env(monkeypatch)
+
+    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
+        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
+            result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert "✓ .env config: RB_HOST_RUNNER=generic" in result.output
+    assert "⚠ Provider reachability: generic host runner is not checked" in result.output
+
+
+def test_doctor_process_env_beats_user_default(
+    tmp_path: Path, monkeypatch, isolated_home: Path
+) -> None:
+    """The process environment wins over the user-level default."""
+    _write_user_defaults(isolated_home, "RB_HOST_RUNNER=codex\n")
+    _write_knowledge(tmp_path)
+    for key in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("RB_HOST_RUNNER", "generic")
+    monkeypatch.setenv("RB_HOST_COMMAND", "cli {prompt_file}")
+
+    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
+        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
+            result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert "✓ process env config: RB_HOST_RUNNER=generic" in result.output
+
+
+def test_doctor_user_default_respects_explicit_api_backend(
+    tmp_path: Path, monkeypatch, isolated_home: Path
+) -> None:
+    """A user runner default must not take over an API-backend project."""
+    _write_user_defaults(isolated_home, "RB_HOST_RUNNER=codex\n")
+    _write_env(tmp_path)
+    _write_knowledge(tmp_path)
+    _clear_config_env(monkeypatch)
+
+    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
+        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
+            with _mock_provider_ok():
+                result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 0
+    assert "✓ .env config:" in result.output
+    assert "RB_HOST_RUNNER=codex" not in result.output
+
+
+def test_doctor_user_default_generic_still_requires_command(
+    tmp_path: Path, monkeypatch, isolated_home: Path
+) -> None:
+    """A generic user default without a command keeps the existing error."""
+    _write_user_defaults(isolated_home, "RB_HOST_RUNNER=generic\n")
+    _write_knowledge(tmp_path)
+    _clear_config_env(monkeypatch)
+
+    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
+        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
+            result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert (
+        "✗ user config: missing RB_HOST_COMMAND for RB_HOST_RUNNER=generic; run rb-setup"
+        in result.output
+    )
+
+
+def test_doctor_user_file_scope_is_runner_keys_only(
+    tmp_path: Path, monkeypatch, isolated_home: Path
+) -> None:
+    """Keys outside the runner pair are ignored, keeping current behavior."""
+    _write_user_defaults(
+        isolated_home,
+        "OPENAI_API_KEY=sk-hush\nRB_HOST_MODEL=some-model\n",
+    )
+    _write_knowledge(tmp_path)
+    _clear_config_env(monkeypatch)
+
+    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
+        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
+            result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert "✗ .env config: .env missing; run rb-setup" in result.output
+    assert "sk-hush" not in result.output
+
+
+# ── The doctor and the engine must resolve the same runner (#142) ──────────
+
+
+def _engine_resolution(workspace: Path) -> tuple[str, str]:
+    """Resolve the runner exactly the way the engine does, for comparison."""
+    pytest.importorskip("repobrain_engine")
+    from repobrain_engine.config import get_settings, use_workspace_settings
+
+    with use_workspace_settings(workspace):
+        settings = get_settings()
+        return settings.RB_HOST_RUNNER, settings.RB_HOST_COMMAND
+
+
+def _doctor_resolution(workspace: Path) -> tuple[str, str]:
+    """Resolve the runner exactly the way `rb doctor` does."""
+    from rb_cli.cli import _load_workspace_env
+
+    _, values, _applied = _load_workspace_env(workspace)
+    return values.get("RB_HOST_RUNNER", ""), values.get("RB_HOST_COMMAND", "")
+
+
+@pytest.mark.parametrize(
+    ("case", "process_env", "project_env", "user_env"),
+    [
+        pytest.param(
+            "explicitly empty RB_HOST_RUNNER in the process env",
+            {"RB_HOST_RUNNER": ""},
+            None,
+            "RB_HOST_RUNNER=codex\n",
+            id="empty-process-runner",
+        ),
+        pytest.param(
+            "lowercase rb_host_runner in the project .env",
+            None,
+            "rb_host_runner=generic\n",
+            "RB_HOST_RUNNER=codex\n",
+            id="lowercase-project-runner",
+        ),
+        pytest.param(
+            "explicitly empty RB_HOST_COMMAND in the process env",
+            {"RB_HOST_COMMAND": ""},
+            "RB_HOST_RUNNER=generic\nRB_HOST_COMMAND=cli {prompt_file}\n",
+            "RB_HOST_COMMAND=other --prompt {prompt_file}\n",
+            id="empty-process-command",
+        ),
+        pytest.param(
+            "export RB_HOST_RUNNER=generic in the project .env",
+            None,
+            "export RB_HOST_RUNNER=generic\nRB_HOST_COMMAND=demo\n",
+            "RB_HOST_RUNNER=codex\nRB_HOST_COMMAND=other\n",
+            id="export-prefix-project-runner",
+        ),
+        pytest.param(
+            "inline # comment on RB_HOST_RUNNER in the project .env",
+            None,
+            "RB_HOST_RUNNER=generic # local\nRB_HOST_COMMAND=demo\n",
+            "RB_HOST_RUNNER=codex\nRB_HOST_COMMAND=other\n",
+            id="inline-comment-project-runner",
+        ),
+        pytest.param(
+            "whitespace-only OPENAI_API_KEY in the project .env",
+            None,
+            'OPENAI_API_KEY="   "\n',
+            "RB_HOST_RUNNER=codex\nRB_HOST_COMMAND=other\n",
+            id="whitespace-project-api-key",
+        ),
+        pytest.param(
+            "whitespace-only OPENAI_BASE_URL in the project .env",
+            None,
+            'OPENAI_BASE_URL="   "\n',
+            "RB_HOST_RUNNER=codex\nRB_HOST_COMMAND=other\n",
+            id="whitespace-project-base-url",
+        ),
+    ],
+)
+def test_doctor_resolves_the_runner_exactly_like_the_engine(
+    tmp_path: Path,
+    monkeypatch,
+    isolated_home: Path,
+    case: str,
+    process_env: dict[str, str] | None,
+    project_env: str | None,
+    user_env: str,
+) -> None:
+    """The cases where doctor and engine used to disagree (#142).
+
+    An explicitly empty value from the process env or the project .env must
+    stay empty — not fall back to the user default — a lowercase project key
+    must resolve like pydantic's case-insensitive match, an empty
+    RB_HOST_COMMAND from the process env must clear the project's command,
+    the project .env must be parsed with python-dotenv semantics, so an
+    ``export`` prefix or an inline ``#`` comment on the runner resolves the
+    same generic runner in doctor as in the engine instead of falling back
+    to the user default or keeping the comment in the value, and a
+    whitespace-only OPENAI_API_KEY or OPENAI_BASE_URL is no configured
+    backend — the engine strips both values before testing them, so the
+    doctor must apply the user default on its side too.
+    """
+    _clear_config_env(monkeypatch)
+    _write_user_defaults(isolated_home, user_env)
+    if project_env is not None:
+        (tmp_path / ".env").write_text(project_env, encoding="utf-8")
+    for key, value in (process_env or {}).items():
+        monkeypatch.setenv(key, value)
+
+    assert _doctor_resolution(tmp_path) == _engine_resolution(tmp_path), case
+
+
+def test_an_explicitly_empty_runner_does_not_report_the_user_default(
+    tmp_path: Path, monkeypatch, isolated_home: Path
+) -> None:
+    """`RB_HOST_RUNNER=` in the process env keeps the runner unset end to end.
+
+    Doctor used to fall back to the user default and report codex as ready;
+    it must agree with the engine that the runner is empty and no host
+    runner is configured.
+    """
+    _write_user_defaults(isolated_home, "RB_HOST_RUNNER=codex\n")
+    _write_knowledge(tmp_path)
+    _clear_config_env(monkeypatch)
+    monkeypatch.setenv("RB_HOST_RUNNER", "")
+
+    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
+        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
+            result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert "✓ user config: RB_HOST_RUNNER=codex" not in result.output
+    assert "codex host runner" not in result.output

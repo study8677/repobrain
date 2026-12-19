@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Final
 
 import typer
+from dotenv import dotenv_values
 from rich.console import Console
 
 from rb_cli.reader import append_to_memory, append_decision
@@ -138,20 +139,54 @@ def _run_hub(workspace: Path, *args: str) -> int:
     return 1
 
 
-def _load_workspace_env(workspace: Path) -> tuple[bool, dict[str, str]]:
-    """Load simple KEY=VALUE entries from the workspace .env plus process env."""
+def _read_user_env_defaults(home: Path | None = None) -> dict[str, str]:
+    """Read only the runner defaults from the optional user file.
+
+    ~/.config/repobrain/.env supplies personal defaults; only RB_HOST_RUNNER
+    and RB_HOST_COMMAND are honored. Reading never creates anything.
+    """
+    path = (home or Path.home()) / ".config" / "repobrain" / ".env"
+    if not path.is_file():
+        return {}
+    values: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip("\"'")
+        if key in ("RB_HOST_RUNNER", "RB_HOST_COMMAND") and value:
+            values[key] = value
+    return values
+
+
+def _load_workspace_env(workspace: Path) -> tuple[bool, dict[str, str], set[str]]:
+    """Load the workspace .env with python-dotenv plus the process env.
+
+    Resolution mirrors the engine's pydantic-settings exactly, so the doctor
+    and the engine can never disagree: the project .env is parsed with the
+    same python-dotenv rules the engine's env_file uses (``export`` prefixes,
+    inline ``#`` comments stripped from unquoted values, quoted values kept
+    verbatim), keys are matched case-insensitively on both sides, and a key
+    the process or the project .env set — even to an empty value — counts as
+    set, so it does not fall back to the user defaults. A bare key without a
+    value stays unset, matching pydantic-settings. Runner settings still
+    unset fall back to the optional user defaults file
+    (~/.config/repobrain/.env), unless the project has an explicitly
+    configured API backend. A whitespace-only OPENAI_BASE_URL or
+    OPENAI_API_KEY counts as unset here, exactly as the engine's own
+    check strips both values before testing them. The third return value
+    lists the keys taken from that file.
+    """
     env_path = workspace / ".env"
     values: dict[str, str] = {}
     if env_path.is_file():
-        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
+        for key, value in dotenv_values(str(env_path)).items():
+            if value is None or not key.strip():
                 continue
-            key, value = line.split("=", 1)
-            key = key.strip()
-            value = value.strip().strip("\"'")
-            if key:
-                values[key] = value
+            values[key.strip().upper()] = value
+    process_env = {name.upper(): value for name, value in os.environ.items()}
     for key in (
         "OPENAI_BASE_URL",
         "OPENAI_API_KEY",
@@ -159,9 +194,24 @@ def _load_workspace_env(workspace: Path) -> tuple[bool, dict[str, str]]:
         "RB_HOST_RUNNER",
         "RB_HOST_COMMAND",
     ):
-        if os.environ.get(key):
-            values[key] = os.environ[key]
-    return env_path.is_file(), values
+        if key in process_env:
+            values[key] = process_env[key]
+    user_applied: set[str] = set()
+    # The engine strips both values before testing them (config.py), so a
+    # whitespace-only key or base URL is no backend at all; the check must
+    # agree or the doctor would skip a user default the engine applies.
+    if not (
+        values.get("OPENAI_BASE_URL", "").strip()
+        or values.get("OPENAI_API_KEY", "").strip()
+    ):
+        user_values = _read_user_env_defaults()
+        for key in ("RB_HOST_RUNNER", "RB_HOST_COMMAND"):
+            if key in values:
+                continue
+            if user_values.get(key):
+                values[key] = user_values[key]
+                user_applied.add(key)
+    return env_path.is_file(), values, user_applied
 
 
 def _mask_secret(value: str) -> str:
@@ -619,7 +669,7 @@ def doctor_cmd(
         _doctor_print(f"✗ Engine install: {engine_detail}")
         blocking = True
 
-    env_exists, env_values = _load_workspace_env(workspace_path)
+    env_exists, env_values, user_applied = _load_workspace_env(workspace_path)
     openai_keys = ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL")
     missing = [key for key in openai_keys if not env_values.get(key)]
     host_runner = env_values.get("RB_HOST_RUNNER", "").strip().lower()
@@ -629,6 +679,8 @@ def doctor_cmd(
         host_runner == "generic" and bool(host_command)
     )
     config_source = ".env" if env_exists else "process env"
+    if host_runner and "RB_HOST_RUNNER" in user_applied:
+        config_source = "user"
     if openai_ready:
         key = _mask_secret(env_values.get("OPENAI_API_KEY", ""))
         _doctor_print(
