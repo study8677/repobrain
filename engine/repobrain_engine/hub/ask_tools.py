@@ -634,16 +634,27 @@ def create_git_tools(workspace: Path) -> dict[str, Callable]:
         Returns:
             The diff output for the commit, truncated to 3000 chars.
         """
+        commit_ref = commit_hash.strip()
+        if not commit_ref or commit_ref.startswith("-") or any(ch.isspace() for ch in commit_ref):
+            return f"Error: invalid commit hash '{commit_hash}'."
+
         try:
-            result = run_git(["diff", f"{commit_hash}~1", commit_hash, "--stat"], cwd=ws)
+            rev = run_git(["rev-parse", "--verify", f"{commit_ref}^{{commit}}"], cwd=ws)
+            if rev.returncode != 0:
+                return f"Error: could not get diff for '{commit_ref}'."
+            resolved = rev.stdout.strip()
+            if not resolved:
+                return f"Error: could not get diff for '{commit_ref}'."
+
+            result = run_git(["show", "-m", "--first-parent", "--format=", "--stat", resolved], cwd=ws)
             stat = result.stdout.strip() if result.returncode == 0 else ""
 
-            result = run_git(["diff", f"{commit_hash}~1", commit_hash], cwd=ws)
+            result = run_git(["show", "-m", "--first-parent", "--format=", "--patch", resolved], cwd=ws)
             if result.returncode != 0:
-                return f"Error: could not get diff for '{commit_hash}'."
+                return f"Error: could not get diff for '{commit_ref}'."
 
             diff = result.stdout.strip()
-            header = f"Diff for {commit_hash}:\n\n{stat}\n\n"
+            header = f"Diff for {commit_ref}:\n\n{stat}\n\n"
             if len(diff) > 3000:
                 diff = diff[:3000] + "\n... (truncated)"
             return header + diff

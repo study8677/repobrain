@@ -6,7 +6,12 @@ from pathlib import Path
 import pytest
 
 from repobrain_engine.hub import ask_tools
-from repobrain_engine.hub.ask_tools import _search_with_git_grep, create_ask_tools
+from repobrain_engine.hub._utils import run_git
+from repobrain_engine.hub.ask_tools import (
+    _search_with_git_grep,
+    create_ask_tools,
+    create_git_tools,
+)
 from repobrain_engine.hub.retrieval_graph import record_retrieval_graph
 
 
@@ -343,3 +348,96 @@ def test_retrieval_graph_redacts_secret_input_fields(tmp_path: Path, monkeypatch
     assert '"api_key": "<redacted>"' in combined
     assert '"password": "<redacted>"' in combined
     assert '"query": "safe"' in combined
+
+
+# ---------------------------------------------------------------------------
+# git_diff
+# ---------------------------------------------------------------------------
+
+
+def _git(repo: Path, *args: str) -> str:
+    """Run a git command in *repo* via run_git and return stripped stdout."""
+    result = run_git(list(args), cwd=repo)
+    assert result.returncode == 0, f"git {' '.join(args)} failed: {result.stderr}"
+    return result.stdout.strip()
+
+
+def _init_git_repo_with_commits(repo: Path) -> tuple[str, str]:
+    """Create a git repo with a root commit and a child commit, returning both SHAs."""
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@test.com")
+    _git(repo, "config", "user.name", "Test")
+
+    (repo / "app.py").write_text("v1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "initial version")
+    root_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "app.py").write_text("v2\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "second version")
+    child_sha = _git(repo, "rev-parse", "HEAD")
+
+    return root_sha, child_sha
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
+def test_git_diff_root_commit(tmp_path: Path) -> None:
+    root_sha, _ = _init_git_repo_with_commits(tmp_path)
+    tools = create_git_tools(tmp_path)
+
+    result = tools["git_diff"](root_sha[:7])
+    assert f"Diff for {root_sha[:7]}:" in result
+    assert "app.py" in result
+    assert "+v1" in result
+    assert "Error:" not in result
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
+def test_git_diff_child_commit(tmp_path: Path) -> None:
+    _, child_sha = _init_git_repo_with_commits(tmp_path)
+    tools = create_git_tools(tmp_path)
+
+    result = tools["git_diff"](child_sha)
+    assert f"Diff for {child_sha}:" in result
+    assert "app.py" in result
+    assert "-v1" in result
+    assert "+v2" in result
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
+def test_git_diff_rejects_option_injection(tmp_path: Path) -> None:
+    _init_git_repo_with_commits(tmp_path)
+    tools = create_git_tools(tmp_path)
+    injected_file = tmp_path / "pwned.txt"
+
+    result = tools["git_diff"](f"--output={injected_file}")
+    assert "Error:" in result
+    assert not injected_file.exists()
+
+    for bad_ref in ("", "   ", "-p", "--stat", "HEAD --stat"):
+        bad_result = tools["git_diff"](bad_ref)
+        assert "Error:" in bad_result
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
+def test_git_diff_merge_commit_preserves_first_parent_patch(tmp_path: Path) -> None:
+    _init_git_repo_with_commits(tmp_path)
+    default_branch = _git(tmp_path, "rev-parse", "--abbrev-ref", "HEAD")
+
+    _git(tmp_path, "checkout", "-b", "feature-branch")
+    (tmp_path / "feature.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+    _git(tmp_path, "add", "feature.py")
+    _git(tmp_path, "commit", "-m", "add feature")
+
+    _git(tmp_path, "checkout", default_branch)
+    _git(tmp_path, "merge", "--no-ff", "feature-branch", "-m", "merge feature-branch")
+    merge_sha = _git(tmp_path, "rev-parse", "HEAD")
+
+    tools = create_git_tools(tmp_path)
+    result = tools["git_diff"](merge_sha)
+    assert f"Diff for {merge_sha}:" in result
+    assert "feature.py" in result
+    assert "+def greet():" in result
+    assert "+    return 'hi'" in result
+    assert "Error:" not in result
