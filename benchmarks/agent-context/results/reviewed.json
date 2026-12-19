@@ -1,0 +1,449 @@
+{
+  "single": {
+    "native": {
+      "response": {
+        "edits": [
+          {
+            "path": "pickup/holds.py",
+            "line": 6,
+            "value": 259200
+          },
+          {
+            "path": "pickup/display.py",
+            "line": 4,
+            "value": 72
+          }
+        ],
+        "evidence": [
+          {
+            "path": "pickup/holds.py",
+            "line": 6
+          },
+          {
+            "path": "pickup/display.py",
+            "line": 4
+          }
+        ]
+      },
+      "metrics": {
+        "build_ms": 0,
+        "build_tokens": 0,
+        "agent_ms": 17273,
+        "query_ms": 0,
+        "query_tokens": 0,
+        "tool_calls": 0,
+        "agent_tokens": 3896
+      }
+    },
+    "static": {
+      "observation": {
+        "matches": 0,
+        "links": 0,
+        "chars": 657,
+        "claims": 0
+      },
+      "response": {
+        "edits": [
+          {
+            "path": "pickup/holds.py",
+            "line": 6,
+            "value": 259200
+          },
+          {
+            "path": "pickup/display.py",
+            "line": 4,
+            "value": 72
+          }
+        ],
+        "evidence": [
+          {
+            "path": "pickup/holds.py",
+            "line": 6
+          },
+          {
+            "path": "pickup/display.py",
+            "line": 4
+          }
+        ]
+      },
+      "metrics": {
+        "build_ms": 300,
+        "build_tokens": 0,
+        "agent_ms": 17302,
+        "query_ms": 137,
+        "query_tokens": 0,
+        "tool_calls": 1,
+        "agent_tokens": 3873
+      }
+    },
+    "ai": {
+      "observation": {
+        "matches": 6,
+        "links": 0,
+        "chars": 5238,
+        "claims": 8
+      },
+      "response": {
+        "edits": [
+          {
+            "path": "pickup/holds.py",
+            "line": 6,
+            "value": 259200
+          },
+          {
+            "path": "pickup/display.py",
+            "line": 4,
+            "value": 72
+          }
+        ],
+        "evidence": [
+          {
+            "path": "pickup/holds.py",
+            "line": 6
+          },
+          {
+            "path": "pickup/display.py",
+            "line": 4
+          }
+        ]
+      },
+      "metrics": {
+        "build_ms": 109631,
+        "build_tokens": 21554,
+        "agent_ms": 18447,
+        "query_ms": 153,
+        "query_tokens": 0,
+        "tool_calls": 1,
+        "agent_tokens": 5768
+      }
+    },
+    "static-deep": {
+      "observation": {
+        "matches": 0,
+        "links": 0,
+        "chars": 657,
+        "claims": 0
+      },
+      "response": {
+        "edits": [
+          {
+            "path": "pickup/holds.py",
+            "line": 6,
+            "value": 259200
+          },
+          {
+            "path": "pickup/display.py",
+            "line": 4,
+            "value": 72
+          }
+        ],
+        "evidence": [
+          {
+            "path": "pickup/holds.py",
+            "line": 6
+          },
+          {
+            "path": "pickup/display.py",
+            "line": 4
+          }
+        ]
+      },
+      "metrics": {
+        "build_ms": 300,
+        "build_tokens": 0,
+        "agent_ms": 18149,
+        "query_ms": 341,
+        "query_tokens": 0,
+        "tool_calls": 2,
+        "agent_tokens": 3904
+      }
+    },
+    "ai-deep": {
+      "observation": {
+        "matches": 6,
+        "links": 0,
+        "chars": 5238,
+        "claims": 8
+      },
+      "response": {
+        "edits": [
+          {
+            "path": "pickup/holds.py",
+            "line": 6,
+            "value": 259200
+          },
+          {
+            "path": "pickup/display.py",
+            "line": 4,
+            "value": 72
+          }
+        ],
+        "evidence": [
+          {
+            "path": "pickup/holds.py",
+            "line": 6
+          },
+          {
+            "path": "pickup/display.py",
+            "line": 4
+          }
+        ]
+      },
+      "metrics": {
+        "build_ms": 109631,
+        "build_tokens": 21554,
+        "agent_ms": 15839,
+        "query_ms": 35886,
+        "query_tokens": 7684,
+        "tool_calls": 2,
+        "agent_tokens": 5998
+      }
+    }
+  },
+  "multi": {
+    "native": {
+      "response": {
+        "edits": [
+          {
+            "path": "intake/routes.py",
+            "line": 4,
+            "value": "stocktake.closed.v3"
+          },
+          {
+            "path": "catalog/consumer.py",
+            "line": 2,
+            "value": "stocktake.closed.v3"
+          },
+          {
+            "path": "ledger/consumer.py",
+            "line": 2,
+            "value": "stocktake.closed.v3"
+          }
+        ],
+        "evidence": [
+          {
+            "path": "intake/routes.py",
+            "line": 4
+          },
+          {
+            "path": "catalog/consumer.py",
+            "line": 2
+          },
+          {
+            "path": "ledger/consumer.py",
+            "line": 2
+          }
+        ]
+      },
+      "metrics": {
+        "build_ms": 0,
+        "build_tokens": 0,
+        "agent_ms": 17347,
+        "query_ms": 0,
+        "query_tokens": 0,
+        "tool_calls": 0,
+        "agent_tokens": 3846
+      }
+    },
+    "static": {
+      "observation": {
+        "matches": 0,
+        "links": 0,
+        "chars": 1279,
+        "claims": 0
+      },
+      "response": {
+        "edits": [
+          {
+            "path": "intake/routes.py",
+            "line": 4,
+            "value": "stocktake.closed.v3"
+          },
+          {
+            "path": "catalog/consumer.py",
+            "line": 2,
+            "value": "stocktake.closed.v3"
+          },
+          {
+            "path": "ledger/consumer.py",
+            "line": 2,
+            "value": "stocktake.closed.v3"
+          }
+        ],
+        "evidence": [
+          {
+            "path": "intake/routes.py",
+            "line": 4
+          },
+          {
+            "path": "catalog/consumer.py",
+            "line": 2
+          },
+          {
+            "path": "ledger/consumer.py",
+            "line": 2
+          }
+        ]
+      },
+      "metrics": {
+        "build_ms": 532,
+        "build_tokens": 0,
+        "agent_ms": 16618,
+        "query_ms": 230,
+        "query_tokens": 0,
+        "tool_calls": 1,
+        "agent_tokens": 4171
+      }
+    },
+    "ai": {
+      "observation": {
+        "matches": 11,
+        "links": 2,
+        "chars": 5938,
+        "claims": 6
+      },
+      "response": {
+        "edits": [
+          {
+            "path": "intake/routes.py",
+            "line": 4,
+            "value": "stocktake.closed.v3"
+          },
+          {
+            "path": "catalog/consumer.py",
+            "line": 2,
+            "value": "stocktake.closed.v3"
+          },
+          {
+            "path": "ledger/consumer.py",
+            "line": 2,
+            "value": "stocktake.closed.v3"
+          }
+        ],
+        "evidence": [
+          {
+            "path": "intake/routes.py",
+            "line": 4
+          },
+          {
+            "path": "catalog/consumer.py",
+            "line": 2
+          },
+          {
+            "path": "ledger/consumer.py",
+            "line": 2
+          }
+        ]
+      },
+      "metrics": {
+        "build_ms": 183501,
+        "build_tokens": 65841,
+        "agent_ms": 16763,
+        "query_ms": 242,
+        "query_tokens": 0,
+        "tool_calls": 1,
+        "agent_tokens": 5899
+      }
+    },
+    "static-deep": {
+      "observation": {
+        "matches": 0,
+        "links": 0,
+        "chars": 1279,
+        "claims": 0
+      },
+      "response": {
+        "edits": [
+          {
+            "path": "intake/routes.py",
+            "line": 4,
+            "value": "stocktake.closed.v3"
+          },
+          {
+            "path": "catalog/consumer.py",
+            "line": 2,
+            "value": "stocktake.closed.v3"
+          },
+          {
+            "path": "ledger/consumer.py",
+            "line": 2,
+            "value": "stocktake.closed.v3"
+          }
+        ],
+        "evidence": [
+          {
+            "path": "intake/routes.py",
+            "line": 4
+          },
+          {
+            "path": "catalog/consumer.py",
+            "line": 2
+          },
+          {
+            "path": "ledger/consumer.py",
+            "line": 2
+          }
+        ]
+      },
+      "metrics": {
+        "build_ms": 532,
+        "build_tokens": 0,
+        "agent_ms": 16146,
+        "query_ms": 438,
+        "query_tokens": 0,
+        "tool_calls": 2,
+        "agent_tokens": 3717
+      }
+    },
+    "ai-deep": {
+      "observation": {
+        "matches": 11,
+        "links": 2,
+        "chars": 5938,
+        "claims": 6
+      },
+      "response": {
+        "edits": [
+          {
+            "path": "intake/routes.py",
+            "line": 4,
+            "value": "stocktake.closed.v3"
+          },
+          {
+            "path": "catalog/consumer.py",
+            "line": 2,
+            "value": "stocktake.closed.v3"
+          },
+          {
+            "path": "ledger/consumer.py",
+            "line": 2,
+            "value": "stocktake.closed.v3"
+          }
+        ],
+        "evidence": [
+          {
+            "path": "intake/routes.py",
+            "line": 4
+          },
+          {
+            "path": "catalog/consumer.py",
+            "line": 2
+          },
+          {
+            "path": "ledger/consumer.py",
+            "line": 2
+          }
+        ]
+      },
+      "metrics": {
+        "build_ms": 183501,
+        "build_tokens": 65841,
+        "agent_ms": 16290,
+        "query_ms": 43336,
+        "query_tokens": 11413,
+        "tool_calls": 2,
+        "agent_tokens": 7122
+      }
+    }
+  }
+}
