@@ -5,9 +5,12 @@ import json
 import subprocess
 import builtins
 import pytest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from importlib.util import find_spec
 from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from threading import Thread
+from unittest.mock import patch
 
 from typer.testing import CliRunner
 
@@ -15,6 +18,189 @@ from rb_cli.cli import app
 
 runner = CliRunner()
 _ORIGINAL_IMPORT = builtins.__import__
+
+
+@pytest.fixture(autouse=True)
+def isolated_provider(monkeypatch):
+    """Keep the operator's real provider settings out of doctor tests."""
+    for key in (
+        "OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL", "RB_HOST_RUNNER",
+        "RB_HOST_COMMAND", "RB_HOST_OUTPUT_MODE", "RB_REFRESH_SCAN_ONLY",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
+def test_export_quotes_and_empty_process_values_match_engine(tmp_path, monkeypatch):
+    from rb_cli.cli import _load_workspace_env
+
+    (tmp_path / ".env").write_text(
+        "export RB_HOST_RUNNER='generic'  # tool\n"
+        'export RB_HOST_COMMAND="demo --cfg=#main {prompt_file}"\n'
+        "export OPENAI_BASE_URL=https://example.test/v1\n"
+        "export OPENAI_API_KEY=fixture-token\n"
+        "export openai_model=文件值\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    found, values, _ = _load_workspace_env(tmp_path)
+    assert found
+    assert values["RB_HOST_RUNNER"] == "generic"
+    assert values["RB_HOST_COMMAND"] == "demo --cfg=#main {prompt_file}"
+    assert values["OPENAI_MODEL"] == "文件值"
+    assert values["OPENAI_API_KEY"] == ""
+    if find_spec("repobrain_engine"):
+        from repobrain_engine.config import Settings
+
+        settings = Settings(PROJECT_ROOT=str(tmp_path), _env_file=str(tmp_path / ".env"))
+        for name in values:
+            assert getattr(settings, name) == values[name]
+
+
+def test_doctor_offline_by_default_and_explains_mixed_routes(tmp_path):
+    _write_env(tmp_path)
+    with (tmp_path / ".env").open("a", encoding="utf-8") as stream:
+        stream.write("\nexport RB_HOST_RUNNER=codex\n")
+    with patch("rb_cli.cli.shutil.which", return_value="/opt/bin/rb-ask"), \
+            patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)), \
+            _mock_provider_ok() as provider:
+        result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0, result.exception
+    provider.assert_not_called()
+    assert "ask=codex" in result.output and "refresh=api" in result.output
+    assert "--check-provider" in result.output
+    assert "7890" not in result.output
+
+
+def test_doctor_bad_host_does_not_report_api_success(tmp_path):
+    _write_env(tmp_path)
+    with (tmp_path / ".env").open("a", encoding="utf-8") as stream:
+        stream.write("\nRB_HOST_RUNNER=unsupported\n")
+    with patch("rb_cli.cli.shutil.which", return_value="/opt/bin/rb-ask"), _mock_provider_ok() as provider:
+        result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "unsupported RB_HOST_RUNNER" in result.output
+    assert "refresh=api" in result.output
+    provider.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "configuration, expected",
+    [
+        ({"OPENAI_BASE_URL": "http://localhost:11434/v1"}, "ask=api, refresh=api"),
+        ({"OPENAI_API_KEY": "test-key"}, "ask=api, refresh=api"),
+        ({"RB_HOST_RUNNER": "codex", "RB_REFRESH_SCAN_ONLY": "on"}, "ask=codex, refresh=scan-only"),
+        ({"OPENAI_API_KEY": "test-key", "RB_HOST_RUNNER": "generic",
+          "RB_HOST_COMMAND": "test-runner"}, "ask=generic, refresh=api"),
+    ],
+)
+def test_doctor_uses_runtime_backend_precedence(tmp_path, monkeypatch, configuration, expected):
+    for name, value in configuration.items():
+        monkeypatch.setenv(name, value)
+    with patch("rb_cli.cli.shutil.which", return_value="/opt/bin/rb-ask"), _mock_provider_ok() as provider:
+        result = runner.invoke(app, ["doctor", "-w", str(tmp_path)])
+    assert result.exit_code == 0 and expected in result.output
+    assert "test-key" not in result.output
+    provider.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "base, key, reason",
+    [
+        ("https://api.example.test/v1", None, "different sources"),
+        ("https://example.test/${SAMPLE_TOKEN}", "fixture-key", "interpolated"),
+        ("https://example.test/v1", "${SAMPLE_TOKEN}", "interpolated"),
+        ("http://api.example.test/v1", "fixture-key", "HTTPS"),
+        ("https://user:secret-marker@api.example.test/v1", "fixture-key", "credentials"),
+        ("https://api.example.test/v1?token=secret-marker", "fixture-key", "query"),
+        ("https://api.example.test/v1#secret-marker", "fixture-key", "fragment"),
+    ],
+)
+def test_check_provider_rejects_unsafe_probes_without_disabling_http_config(
+    tmp_path, monkeypatch, base, key, reason,
+):
+    monkeypatch.setenv("SAMPLE_TOKEN", "secret-marker")
+    config = f"OPENAI_BASE_URL={base}\n"
+    if key is None:
+        monkeypatch.setenv("OPENAI_API_KEY", "secret-marker")
+    else:
+        config += f"OPENAI_API_KEY={key}\n"
+    (tmp_path / ".env").write_text(config, encoding="utf-8")
+    with patch("rb_cli.cli.shutil.which", return_value="/opt/bin/rb-ask"), _mock_provider_ok() as provider:
+        result = runner.invoke(app, ["doctor", "-w", str(tmp_path), "--check-provider"])
+    assert result.exit_code == 0
+    assert "provider not checked" in result.output and reason in result.output
+    assert "secret-marker" not in result.output and "fixture-key" not in result.output
+    provider.assert_not_called()
+
+
+def test_provider_rejects_real_redirect_and_keeps_credentials_local(tmp_path, monkeypatch):
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append((self.path, self.headers.get("Authorization")))
+            self.send_response(302 if self.path == "/v1/models" else 200)
+            self.send_header("Location", "/other")
+            self.end_headers()
+
+        def log_message(self, *args):
+            return
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        monkeypatch.setenv("NO_PROXY", "*")
+        monkeypatch.setenv("no_proxy", "*")
+        monkeypatch.setenv("OPENAI_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
+        monkeypatch.setenv("OPENAI_API_KEY", "synthetic-test-value")
+        worker = Thread(target=server.serve_forever, args=(0.01,))
+        worker.start()
+        try:
+            with patch("rb_cli.cli.shutil.which", return_value="/opt/bin/rb-ask"):
+                result = runner.invoke(app, ["doctor", "-w", str(tmp_path), "--check-provider"])
+        finally:
+            server.shutdown()
+            worker.join()
+    assert result.exit_code == 0
+    assert seen == [("/v1/models", "Bearer synthetic-test-value")]
+    assert "HTTP 302" in result.output and "synthetic-test-value" not in result.output
+
+
+def test_only_selected_host_is_probed_and_raw_errors_are_never_echoed(tmp_path, monkeypatch):
+    _write_env(tmp_path)
+    monkeypatch.setenv("RB_HOST_RUNNER", "codex")
+
+    def child(cmd, **kwargs):
+        if cmd[1:] == ["login", "status"]:
+            assert kwargs["stdout"] == kwargs["stderr"] == subprocess.DEVNULL
+            return subprocess.CompletedProcess(cmd, 1, stderr="secret-marker")
+        return _git_run_with_lag(0)(cmd, **kwargs)
+
+    with patch("rb_cli.cli.shutil.which", return_value="/opt/bin/codex"), \
+            patch("rb_cli.cli.subprocess.run", side_effect=child), _mock_provider_ok() as provider:
+        result = runner.invoke(app, ["doctor", "-w", str(tmp_path), "--check-provider"])
+    provider.assert_not_called()
+    assert result.exit_code == 0 and "codex login status exited 1" in result.output
+    assert "secret-marker" not in result.output
+
+
+def test_api_error_cannot_expose_request_details(tmp_path):
+    _write_env(tmp_path)
+    with patch("rb_cli.cli.shutil.which", return_value="/opt/bin/rb-ask"), \
+            patch("urllib.request.OpenerDirector.open", side_effect=OSError("secret-marker")):
+        result = runner.invoke(app, ["doctor", "-w", str(tmp_path), "--check-provider"])
+    assert result.exit_code == 0 and "GET /models failed (OSError)" in result.output
+    assert "secret-marker" not in result.output
+
+
+def test_unreadable_env_and_malformed_state_do_not_print_values(tmp_path):
+    _write_knowledge(tmp_path)
+    (tmp_path / ".env").write_bytes(b"SECRET=private-marker\xff")
+    (tmp_path / ".repobrain/status.json").write_text('{"modules":{"key":["private-marker"]}}', encoding="utf-8")
+    with patch("rb_cli.cli.shutil.which", return_value="/opt/bin/rb-ask"):
+        result = runner.invoke(app, ["doctor", "-w", str(tmp_path)])
+    assert result.exit_code == 1
+    assert "private-marker" not in result.output
+    assert "unreadable (UnicodeDecodeError)" in result.output
+    assert "status.json unreadable" in result.output
 
 
 def _write_env(workspace: Path) -> None:
@@ -52,6 +238,8 @@ def _write_knowledge(workspace: Path) -> None:
 
 def _git_run_with_lag(lag: int):
     def fake_run(cmd, **kwargs):
+        assert kwargs["encoding"] == "utf-8" and kwargs["errors"] == "replace"
+        assert kwargs["stdin"] == subprocess.DEVNULL
         if cmd[:3] == ["git", "rev-parse", "--is-inside-work-tree"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
         if cmd[:3] == ["git", "rev-list", "--count"]:
@@ -62,9 +250,7 @@ def _git_run_with_lag(lag: int):
 
 
 def _mock_provider_ok():
-    response = MagicMock()
-    response.raise_for_status.return_value = None
-    return patch("requests.get", return_value=response)
+    return patch("urllib.request.OpenerDirector.open", return_value=nullcontext())
 
 
 def _import_without_requests(name, *args, **kwargs):
@@ -82,13 +268,18 @@ def test_doctor_happy_path(tmp_path: Path, monkeypatch) -> None:
 
     with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
         with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
-            with _mock_provider_ok():
-                result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+            with _mock_provider_ok() as provider:
+                result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path), "--check-provider"])
 
     assert result.exit_code == 0
+    provider.assert_called_once()
+    request = provider.call_args.args[0]
+    assert request.full_url == "https://api.example.test/v1/models"
+    assert request.has_header("Authorization")
     assert "✓ Engine install: rb-ask at /usr/local/bin/rb-ask" in result.output
-    assert "OPENAI_API_KEY=sk-t...7890" in result.output
-    assert "✓ Provider reachability: GET https://api.example.test/v1/models ok" in result.output
+    assert "OPENAI_API_KEY=configured" in result.output
+    assert "sk-t" not in result.output and "7890" not in result.output
+    assert "✓ Provider reachability: GET /models ok" in result.output
     assert "✓ Knowledge base health:" in result.output
     assert "0 commit(s) behind HEAD" in result.output
 
@@ -97,7 +288,7 @@ def test_doctor_provider_uses_urllib_when_requests_missing(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    """Provider check falls back to urllib if requests is unavailable."""
+    """The standalone provider check uses urllib without requests."""
     _write_env(tmp_path)
     _write_knowledge(tmp_path)
     for key in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL", "RB_HOST_RUNNER"):
@@ -106,11 +297,12 @@ def test_doctor_provider_uses_urllib_when_requests_missing(
     with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
         with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
             with patch("builtins.__import__", side_effect=_import_without_requests):
-                with patch("rb_cli.cli.urllib.request.urlopen", return_value=nullcontext()):
-                    result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+                with _mock_provider_ok() as provider:
+                    result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path), "--check-provider"])
 
     assert result.exit_code == 0
-    assert "✓ Provider reachability: GET https://api.example.test/v1/models ok" in result.output
+    assert provider.call_args.args[0].full_url == "https://api.example.test/v1/models"
+    assert "✓ Provider reachability: GET /models ok" in result.output
 
 
 def test_doctor_missing_env_is_blocking(tmp_path: Path, monkeypatch) -> None:
@@ -138,12 +330,14 @@ def test_doctor_accepts_process_env_without_dotenv(tmp_path: Path, monkeypatch) 
 
     with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
         with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
-            with _mock_provider_ok():
+            with _mock_provider_ok() as provider:
                 result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
 
     assert result.exit_code == 0
     assert "✓ process env config:" in result.output
-    assert "OPENAI_API_KEY=sk-t...7890" in result.output
+    assert "OPENAI_API_KEY=configured" in result.output
+    assert "sk-t" not in result.output and "7890" not in result.output
+    provider.assert_not_called()
 
 
 def test_doctor_accepts_generic_host_runner(tmp_path: Path, monkeypatch) -> None:
@@ -183,7 +377,7 @@ def test_doctor_generic_host_runner_requires_non_empty_command(
         in result.output
     )
     assert (
-        "⚠ Provider reachability: provider not checked because RB_HOST_COMMAND is missing"
+        "⚠ Provider reachability: provider not checked (missing RB_HOST_COMMAND"
         in result.output
     )
 
@@ -401,9 +595,15 @@ def test_doctor_reports_user_default_runner(
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         return _git_run_with_lag(0)(cmd, **kwargs)
 
-    with patch("rb_cli.cli.shutil.which", side_effect=which):
-        with patch("rb_cli.cli.subprocess.run", side_effect=run):
-            result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+    with (
+        patch("rb_cli.cli.shutil.which", side_effect=which),
+        patch("rb_cli.doctor_provider.shutil.which", side_effect=which),
+        patch("rb_cli.cli.subprocess.run", side_effect=run),
+        patch("rb_cli.doctor_provider.subprocess.run", side_effect=run),
+    ):
+        result = runner.invoke(
+            app, ["doctor", "--workspace", str(tmp_path), "--check-provider"]
+        )
 
     assert result.exit_code == 0
     assert "✓ user config: RB_HOST_RUNNER=codex" in result.output

@@ -9,12 +9,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from importlib import resources as importlib_resources
 from importlib.util import find_spec
 from pathlib import Path
@@ -24,6 +23,12 @@ import typer
 from dotenv import dotenv_values
 from rich.console import Console
 
+from rb_cli.doctor_provider import (
+    check_provider as _check_provider,
+    configuration_source,
+    load_workspace_env as _load_workspace_env,
+    provider_routes,
+)
 from rb_cli.reader import append_to_memory, append_decision
 from rich.panel import Panel
 from rich.text import Text
@@ -139,94 +144,6 @@ def _run_hub(workspace: Path, *args: str) -> int:
     return 1
 
 
-def _read_user_env_defaults(home: Path | None = None) -> dict[str, str]:
-    """Read only the runner defaults from the optional user file.
-
-    ~/.config/repobrain/.env supplies personal defaults; only RB_HOST_RUNNER
-    and RB_HOST_COMMAND are honored. Reading never creates anything.
-    """
-    path = (home or Path.home()) / ".config" / "repobrain" / ".env"
-    if not path.is_file():
-        return {}
-    values: dict[str, str] = {}
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        key = key.strip()
-        value = value.strip().strip("\"'")
-        if key in ("RB_HOST_RUNNER", "RB_HOST_COMMAND") and value:
-            values[key] = value
-    return values
-
-
-def _load_workspace_env(workspace: Path) -> tuple[bool, dict[str, str], set[str]]:
-    """Load the workspace .env with python-dotenv plus the process env.
-
-    Resolution mirrors the engine's pydantic-settings exactly, so the doctor
-    and the engine can never disagree: the project .env is parsed with the
-    same python-dotenv rules the engine's env_file uses (``export`` prefixes,
-    inline ``#`` comments stripped from unquoted values, quoted values kept
-    verbatim), keys are matched case-insensitively on both sides, and a key
-    the process or the project .env set — even to an empty value — counts as
-    set, so it does not fall back to the user defaults. A bare key without a
-    value stays unset, matching pydantic-settings. Runner settings still
-    unset fall back to the optional user defaults file
-    (~/.config/repobrain/.env), unless the project has an explicitly
-    configured API backend. A whitespace-only OPENAI_BASE_URL or
-    OPENAI_API_KEY counts as unset here, exactly as the engine's own
-    check strips both values before testing them. The third return value
-    lists the keys taken from that file.
-    """
-    env_path = workspace / ".env"
-    values: dict[str, str] = {}
-    if env_path.is_file():
-        for key, value in dotenv_values(str(env_path)).items():
-            if value is None or not key.strip():
-                continue
-            values[key.strip().upper()] = value
-    process_env = {name.upper(): value for name, value in os.environ.items()}
-    for key in (
-        "OPENAI_BASE_URL",
-        "OPENAI_API_KEY",
-        "OPENAI_MODEL",
-        "RB_HOST_RUNNER",
-        "RB_HOST_COMMAND",
-    ):
-        if key in process_env:
-            values[key] = process_env[key]
-    user_applied: set[str] = set()
-    # The engine strips both values before testing them (config.py), so a
-    # whitespace-only key or base URL is no backend at all; the check must
-    # agree or the doctor would skip a user default the engine applies.
-    if not (
-        values.get("OPENAI_BASE_URL", "").strip()
-        or values.get("OPENAI_API_KEY", "").strip()
-    ):
-        user_values = _read_user_env_defaults()
-        for key in ("RB_HOST_RUNNER", "RB_HOST_COMMAND"):
-            if key in values:
-                continue
-            if user_values.get(key):
-                values[key] = user_values[key]
-                user_applied.add(key)
-    return env_path.is_file(), values, user_applied
-
-
-def _mask_secret(value: str) -> str:
-    """Mask an API key, preserving only the first and last four characters."""
-    if len(value) <= 8:
-        return "*" * len(value)
-    return f"{value[:4]}...{value[-4:]}"
-
-
-def _one_line_error(exc: BaseException) -> str:
-    """Return an exception message safe for one-line CLI output."""
-    message = str(exc).replace("\n", " ").replace("\r", " ").strip()
-    return message or exc.__class__.__name__
-
-
 def _mcp_log_path() -> Path:
     """Return the rb-mcp diagnostic log path without importing the engine."""
     data_dir = os.environ.get("CLAUDE_PLUGIN_DATA_DIR", "").strip()
@@ -247,117 +164,61 @@ def _engine_is_available() -> tuple[bool, str]:
     return False, f"not found; install: {_INSTALL_ENGINE_HINT}"
 
 
-def _check_provider(env_values: dict[str, str]) -> tuple[str, str]:
-    """Check configured provider reachability."""
-    host_runner = env_values.get("RB_HOST_RUNNER", "").strip().lower()
-    if host_runner == "codex":
-        codex = shutil.which("codex")
-        if not codex:
-            return "⚠", "codex CLI not found on PATH"
-        try:
-            result = subprocess.run(
-                [codex, "login", "status"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            return "⚠", _one_line_error(exc)
-        if result.returncode != 0:
-            error = (
-                result.stderr
-                or result.stdout
-                or f"exit {result.returncode}"
-            ).strip()
-            return "⚠", _one_line_error(RuntimeError(error))
-        return "✓", "codex host runner login status ok"
-    if host_runner == "generic":
-        if not env_values.get("RB_HOST_COMMAND", "").strip():
-            return "⚠", "provider not checked because RB_HOST_COMMAND is missing"
-        return "⚠", "generic host runner is not checked"
-
-    base_url = env_values.get("OPENAI_BASE_URL", "").rstrip("/")
-    api_key = env_values.get("OPENAI_API_KEY", "")
-    if not base_url or not api_key:
-        return "⚠", "provider not checked because OpenAI-compatible config is incomplete"
-    models_url = f"{base_url}/models"
-    try:
-        import requests
-    except ImportError:
-        request = urllib.request.Request(
-            models_url,
-            headers={"Authorization": f"Bearer {api_key}"},
-            method="GET",
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=5):
-                pass
-        except (OSError, urllib.error.URLError, urllib.error.HTTPError) as exc:
-            return "⚠", _one_line_error(exc)
-    else:
-        try:
-            response = requests.get(
-                models_url,
-                headers={"Authorization": f"Bearer {api_key}"},
-                timeout=5,
-            )
-            response.raise_for_status()
-        except Exception as exc:  # noqa: BLE001 - doctor should report raw provider errors
-            return "⚠", _one_line_error(exc)
-    return "✓", f"GET {models_url} ok"
+def _doctor_git(workspace: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """Read Git without inheriting stdin or a platform-specific encoding."""
+    return subprocess.run(
+        ["git", *args], cwd=str(workspace), stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=5, check=False,
+    )
 
 
-def _git_commit_lag(workspace: Path) -> str:
+def _git_commit_lag(workspace: Path, *, root: Path | None = None) -> str:
     """Return a human-readable freshness summary against git HEAD."""
     try:
-        inside = subprocess.run(
-            ["git", "rev-parse", "--is-inside-work-tree"],
-            cwd=str(workspace),
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
+        inside = _doctor_git(workspace, "rev-parse", "--is-inside-work-tree")
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return f"git skipped ({_one_line_error(exc)})"
-    if inside.returncode != 0 or inside.stdout.strip() != "true":
+        return f"git skipped ({type(exc).__name__})"
+    if inside.returncode or inside.stdout.strip() != "true":
         return "git freshness skipped (not a git repository)"
 
     control = workspace / ".repobrain"
     if (control / "current.json").exists() or (control / "generations").is_dir():
-        root = _active_knowledge_root(workspace)
+        root = root or _active_knowledge_root(workspace)
         if root == control / "unavailable":
             return "no knowledge matches the current commit; run rb-refresh"
-        snapshot = json.loads((root / "snapshot.json").read_text(encoding="utf-8"))
+        try:
+            snapshot = json.loads((root / "snapshot.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return f"snapshot.json unreadable ({type(exc).__name__})"
+        head = snapshot.get("head_sha") if isinstance(snapshot, dict) else None
+        if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
+            return "snapshot.json contains an invalid commit"
         from repobrain_engine.hub.versions import workspace_head
-        if snapshot["head_sha"] != workspace_head(workspace):
-            return f"knowledge from ancestor commit {snapshot['head_sha'][:12]}; run rb-refresh to update knowledge"
+        if head != workspace_head(workspace):
+            return f"knowledge from ancestor commit {head[:12]}; run rb-refresh to update knowledge"
         return "0 commit(s) behind HEAD (knowledge matches current commit)"
 
-    sha_path = workspace / ".repobrain" / ".last_refresh_sha"
     try:
-        last_sha = sha_path.read_text(encoding="utf-8").strip()
-    except OSError:
+        last_sha = (control / ".last_refresh_sha").read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
         return ".last_refresh_sha missing"
+    except (OSError, UnicodeError) as exc:
+        return f".last_refresh_sha unreadable ({type(exc).__name__})"
     if not last_sha:
         return ".last_refresh_sha empty"
-
+    if not re.fullmatch(r"[0-9a-fA-F]{4,64}", last_sha):
+        return ".last_refresh_sha invalid"
     try:
-        result = subprocess.run(
-            ["git", "rev-list", "--count", f"{last_sha}..HEAD"],
-            cwd=str(workspace),
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
+        result = _doctor_git(workspace, "rev-list", "--count", f"{last_sha}..HEAD")
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return f"git freshness skipped ({_one_line_error(exc)})"
-    if result.returncode != 0:
-        error = _one_line_error(RuntimeError(result.stderr or result.stdout))
-        return f"git freshness skipped ({error})"
-    return f"{int(result.stdout.strip() or '0')} commit(s) behind HEAD"
+        return f"git freshness unavailable ({type(exc).__name__})"
+    if result.returncode:
+        return f"git freshness unavailable (git rev-list exited {result.returncode})"
+    count = result.stdout.strip()
+    if not count.isdecimal():
+        return "git freshness unavailable (invalid count)"
+    return f"{count} commit(s) behind HEAD"
 
 
 def _active_knowledge_root(workspace: Path) -> Path:
@@ -370,7 +231,9 @@ def _active_knowledge_root(workspace: Path) -> Path:
             from repobrain_engine.hub.versions import select_ask_generation, workspace_head
 
             head = workspace_head(workspace)
-            config = generation_config(Settings(_env_file=str(workspace / ".env")))
+            config = generation_config(Settings(
+                PROJECT_ROOT=str(workspace.resolve()), _env_file=str(workspace / ".env")
+            ))
             selected = select_ask_generation(workspace, head, config) if head else None
             if selected is not None:
                 return control / "generations" / selected["generation"]
@@ -381,28 +244,33 @@ def _active_knowledge_root(workspace: Path) -> Path:
     return control
 
 
-def _status_health(workspace: Path) -> str:
-    """Return partial/failed module and group counts from status.json."""
-    status_path = _active_knowledge_root(workspace) / "status.json"
+def _status_health(root: Path) -> str:
+    """Read failure counts from the generation selected for this check."""
     try:
-        payload = json.loads(status_path.read_text(encoding="utf-8"))
+        payload = json.loads((root / "status.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
         return "status.json missing"
-    except (json.JSONDecodeError, OSError, TypeError) as exc:
-        return f"status.json unreadable ({_one_line_error(exc)})"
+    except (ValueError, OSError) as exc:
+        return f"status.json unreadable ({type(exc).__name__})"
     if not isinstance(payload, dict):
         return "status.json unreadable (not an object)"
 
-    def _count_degraded(name: str) -> int:
+    counts = {}
+    for name in ("modules", "groups"):
         values = payload.get(name, {})
-        if not isinstance(values, dict):
-            return 0
-        return sum(1 for state in values.values() if state in {"partial", "failed", "unresolved"})
-
-    return (
-        f"{_count_degraded('modules')} partial/failed module(s), "
-        f"{_count_degraded('groups')} partial/failed group(s)"
+        if not isinstance(values, dict) or any(
+            state not in ("success", "skipped", "partial", "failed", "unresolved")
+            for state in values.values()
+        ):
+            return f"status.json unreadable (invalid {name})"
+        counts[name] = sum(state not in ("success", "skipped") for state in values.values())
+    detail = (
+        f"{counts['modules']} partial/failed module(s), "
+        f"{counts['groups']} partial/failed group(s)"
     )
+    if payload.get("overall_status", "success") != "success":
+        return f"refresh incomplete, {detail}"
+    return detail
 
 
 def _current_scan_only_health(workspace: Path) -> tuple[str, str] | None:
@@ -451,8 +319,8 @@ def _knowledge_health(workspace: Path) -> tuple[str, str]:
         if not exists
     ]
     existence = "artifacts present" if not missing else f"missing {', '.join(missing)}"
-    lag = _git_commit_lag(workspace)
-    status = _status_health(workspace)
+    lag = _git_commit_lag(workspace, root=rb_dir)
+    status = _status_health(rb_dir)
     degraded = not lag.startswith("0 commit(s)") and not lag.startswith(
         "git freshness skipped"
     )
@@ -570,6 +438,8 @@ def version_cmd() -> None:
 def ask_cmd(
     question: str = typer.Argument(..., help="Question about the project."),
     workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
+    project: str | None = typer.Option(None, "--project", help="Send selected project evidence to the workspace model."),
+    repo: list[str] | None = typer.Option(None, "--repo", help="Limit project evidence to these members."),
     json_output: bool = typer.Option(
         False,
         "--json",
@@ -578,7 +448,7 @@ def ask_cmd(
 ) -> None:
     """Ask a question about the project (requires LLM)."""
     workspace_path = Path(workspace).resolve()
-    args = ["ask", question]
+    args = ["ask", question, *_scope_args(project, repo)]
     if json_output:
         args.append("--json")
     code = _run_hub(workspace_path, *args)
@@ -601,6 +471,7 @@ def _run_scoped(workspace: list[str] | None, args: list[str]) -> int:
 
 @app.command("context")
 def context_cmd(
+    question: str | None = typer.Argument(None, help="Business task to look up locally (context.v2)."),
     workspace: list[str] | None = typer.Option(None, "--workspace", "-w", help="Repeat for independent Git roots."),
     project: str | None = typer.Option(None, "--project"),
     repo: list[str] | None = typer.Option(None, "--repo"),
@@ -610,10 +481,21 @@ def context_cmd(
     expand: list[str] | None = typer.Option(None, "--expand"),
     budget: int = typer.Option(6000, "--budget"),
     impact: bool = typer.Option(False, "--impact"),
+    schema: str | None = typer.Option(None, "--schema", help="Select context.v2 to retrieve published AI analysis."),
+    cursor: str | None = typer.Option(None, "--cursor", help="Resume with the original task and scope."),
     json_output: bool = typer.Option(False, "--json", help="JSON is the default format."),
 ) -> None:
     """Get local code evidence from one or more Git checkouts without a model."""
     args = ["context", *_scope_args(project, repo), "--budget", str(budget)]
+    if question is not None:
+        if task:
+            raise typer.BadParameter("Use either a question or --task.")
+        task = question
+        schema = schema or "context.v2"
+    if schema is not None:
+        args.extend(["--schema", schema])
+    if cursor is not None:
+        args.append(f"--cursor={cursor}")
     if task:
         args.append(f"--task={task}")
     for flag, values in (("--anchor", anchor), ("--file", file), ("--expand", expand)):
@@ -633,6 +515,7 @@ def refresh_cmd(
     repo: list[str] | None = typer.Option(None, "--repo"),
     status: bool = typer.Option(False, "--status"),
     scan_only: bool = typer.Option(False, "--scan-only"),
+    facts: bool = typer.Option(False, "--facts", help="Build source-linked AI knowledge."),
     jobs: int | None = typer.Option(None, "--jobs"),
     full: bool = typer.Option(
         False,
@@ -646,6 +529,8 @@ def refresh_cmd(
         args.append("--status")
     if scan_only:
         args.append("--scan-only")
+    if facts:
+        args.append("--facts")
     if jobs is not None:
         args.extend(["--jobs", str(jobs)])
     if full:
@@ -657,55 +542,51 @@ def refresh_cmd(
 @app.command("doctor")
 def doctor_cmd(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
+    check_provider: bool = typer.Option(
+        False, "--check-provider",
+        help="Probe the ask provider using its configured credentials. "
+             "仅使用已配置的凭据检查问答服务，默认离线。",
+    ),
 ) -> None:
-    """Diagnose RepoBrain first-run and provider configuration."""
+    """Diagnose RepoBrain locally. Use --check-provider for a connectivity check."""
     workspace_path = Path(workspace).resolve()
-    blocking = False
-
     engine_ok, engine_detail = _engine_is_available()
-    if engine_ok:
-        _doctor_print(f"✓ Engine install: {engine_detail}")
-    else:
-        _doctor_print(f"✗ Engine install: {engine_detail}")
+    _doctor_print(f"{'✓' if engine_ok else '✗'} Engine install: {engine_detail}")
+    blocking = not engine_ok
+
+    try:
+        env_exists, values, user_applied = _load_workspace_env(workspace_path)
+        routes = provider_routes(values)
+        source = configuration_source(env_exists, values, user_applied)
+        if routes.problem:
+            _doctor_print(f"✗ {source} config: {routes.problem}; run rb-setup")
+            blocking = True
+        elif routes.ask == "unconfigured":
+            reason = ".env missing" if not env_exists else "missing API or host configuration"
+            _doctor_print(f"✗ .env config: {reason}; run rb-setup")
+            blocking = True
+        else:
+            fields = []
+            if routes.ask in {"codex", "generic"}:
+                fields.append(f"RB_HOST_RUNNER={routes.ask}")
+            if "api" in {routes.ask, routes.refresh}:
+                fields.extend([
+                    "OPENAI_BASE_URL=" + ("configured" if values.get("OPENAI_BASE_URL") else "default"),
+                    "OPENAI_API_KEY=" + ("configured" if values.get("OPENAI_API_KEY") else "absent"),
+                    "OPENAI_MODEL=" + ("configured" if values.get("OPENAI_MODEL") else "default"),
+                ])
+            _doctor_print(f"✓ {source} config: " + ", ".join(fields))
+        _doctor_print(f"Backend selection: ask={routes.ask}, refresh={routes.refresh}")
+        prefix, detail = _check_provider(workspace_path, values, routes, enabled=check_provider)
+        _doctor_print(f"{prefix} Provider reachability: {detail}")
+    except (OSError, UnicodeError) as exc:
+        _doctor_print(f"✗ .env config: unreadable ({type(exc).__name__})")
         blocking = True
 
-    env_exists, env_values, user_applied = _load_workspace_env(workspace_path)
-    openai_keys = ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL")
-    missing = [key for key in openai_keys if not env_values.get(key)]
-    host_runner = env_values.get("RB_HOST_RUNNER", "").strip().lower()
-    host_command = env_values.get("RB_HOST_COMMAND", "").strip()
-    openai_ready = not missing
-    host_ready = host_runner == "codex" or (
-        host_runner == "generic" and bool(host_command)
-    )
-    config_source = ".env" if env_exists else "process env"
-    if host_runner and "RB_HOST_RUNNER" in user_applied:
-        config_source = "user"
-    if openai_ready:
-        key = _mask_secret(env_values.get("OPENAI_API_KEY", ""))
-        _doctor_print(
-            f"✓ {config_source} config: "
-            f"OPENAI_BASE_URL={env_values['OPENAI_BASE_URL']}; "
-            f"OPENAI_API_KEY={key}; "
-            f"OPENAI_MODEL={env_values['OPENAI_MODEL']}"
-        )
-    elif host_ready:
-        _doctor_print(f"✓ {config_source} config: RB_HOST_RUNNER={host_runner}")
-    elif host_runner == "generic":
-        _doctor_print(
-            f"✗ {config_source} config: "
-            "missing RB_HOST_COMMAND for RB_HOST_RUNNER=generic; run rb-setup"
-        )
-        blocking = True
-    else:
-        reason = ".env missing" if not env_exists else f"missing {', '.join(missing)}"
-        _doctor_print(f"✗ .env config: {reason}; run rb-setup")
-        blocking = True
-
-    provider_prefix, provider_detail = _check_provider(env_values)
-    _doctor_print(f"{provider_prefix} Provider reachability: {provider_detail}")
-
-    knowledge_prefix, knowledge_detail = _knowledge_health(workspace_path)
+    try:
+        knowledge_prefix, knowledge_detail = _knowledge_health(workspace_path)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        knowledge_prefix, knowledge_detail = "⚠", f"validation failed ({type(exc).__name__})"
     _doctor_print(f"{knowledge_prefix} Knowledge base health: {knowledge_detail}")
 
     _doctor_print(f"✓ Log location: rb-mcp diagnostic log: {_mcp_log_path()}")

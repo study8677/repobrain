@@ -6,6 +6,20 @@ from typer.testing import CliRunner
 from rb_cli.cli import app
 
 
+def test_new_context_prompt_cursor_ask_scope_and_facts_are_explicit(tmp_path):
+    runner = CliRunner()
+    manifest = tmp_path / "shop.json"
+    with patch("rb_cli.cli._run_hub", return_value=0) as run:
+        result = runner.invoke(app, ["context","退款给谁？","--project",str(manifest),"--cursor","page"])
+        assert result.exit_code == 0, result.output
+        args=run.call_args.args
+        assert "--task=退款给谁？" in args and "--cursor=page" in args and "context.v2" in args
+        assert runner.invoke(app, ["refresh","--facts"]).exit_code == 0
+        assert "--facts" in run.call_args.args
+        assert runner.invoke(app, ["ask","业务问题","--repo","web","--project",str(manifest)]).exit_code==0
+        assert run.call_args.args[1:]==("ask","业务问题","--project",str(manifest),"--repo","web")
+
+
 def test_context_wrapper_preserves_multiple_targets_and_exit_code(tmp_path):
     runner = CliRunner()
     with patch("rb_cli.cli._run_hub", return_value=3) as run:
