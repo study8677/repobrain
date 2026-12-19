@@ -10,11 +10,14 @@ from repobrain_engine.hub import ask_pipeline, versions
 from repobrain_engine.hub._utils import run_git
 from repobrain_engine.hub.refresh_lifecycle import valid_artifact
 from repobrain_engine.hub.storage import (
+    GENERATION_SCHEMA_VERSION,
     atomic_write_json,
     atomic_write_text,
     create_generation,
     promote_generation,
     prune_generations,
+    read_current_pointer,
+    write_run_record,
 )
 from repobrain_engine.hub.working_context import collect_working_context
 
@@ -219,3 +222,45 @@ async def test_single_agent_doc_skips_host_routing_call(tmp_path, monkeypatch) -
     )
     context = await ask_pipeline._build_host_runner_agent_context(tmp_path, "How does core work?", settings)
     assert "Important details." in context
+
+
+@pytest.mark.parametrize("bad_id", ["", ".", "..", "../escape", "..\\escape", "a/b", "a\\b"])
+def test_read_current_pointer_rejects_invalid_generation_ids(tmp_path, bad_id: str) -> None:
+    rb_dir = tmp_path / ".repobrain"
+    (rb_dir / "generations").mkdir(parents=True)
+    (rb_dir / "escape").mkdir(parents=True)
+    atomic_write_json(
+        rb_dir / "current.json",
+        {
+            "schema_version": GENERATION_SCHEMA_VERSION,
+            "generation": bad_id,
+            "head_sha": "a" * 40,
+            "merkle_root": "m",
+        },
+    )
+    assert read_current_pointer(tmp_path) is None
+
+
+@pytest.mark.parametrize("bad_id", ["", ".", "..", "../escape", "..\\escape", "a/b", "a\\b"])
+def test_promote_generation_rejects_invalid_generation_ids(tmp_path, bad_id: str) -> None:
+    rb_dir = tmp_path / ".repobrain"
+    (rb_dir / "generations").mkdir(parents=True)
+    (rb_dir / "escape").mkdir(parents=True)
+    with pytest.raises(ValueError, match="Invalid generation id"):
+        promote_generation(tmp_path, generation=bad_id, head_sha="a" * 40, merkle_root="m")
+    assert not (rb_dir / "published.json").exists()
+    assert not (rb_dir / "escape" / "published.json").exists()
+
+
+@pytest.mark.parametrize("bad_id", ["", ".", "..", "../escape", "..\\escape", "a/b", "a\\b"])
+def test_write_run_record_rejects_invalid_run_ids(tmp_path, bad_id: str) -> None:
+    with pytest.raises(ValueError, match="Invalid run id"):
+        write_run_record(tmp_path, bad_id, {"status": "ok"})
+
+
+@pytest.mark.parametrize("bad_id", ["", ".", "..", "../escape", "..\\escape", "a/b", "a\\b"])
+def test_create_generation_rejects_invalid_ids(tmp_path, bad_id: str) -> None:
+    with pytest.raises(ValueError, match="Invalid generation id"):
+        create_generation(tmp_path, bad_id, clone_active=False)
+    with pytest.raises(ValueError, match="Invalid source generation id"):
+        create_generation(tmp_path, "valid-gen", clone_active=False, source_generation=bad_id)
