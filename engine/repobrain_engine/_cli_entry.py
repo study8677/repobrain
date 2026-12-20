@@ -205,12 +205,26 @@ def ask_main(argv: Sequence[str] | None = None) -> None:
         "human-formatted text. Errors are also emitted as JSON on stderr. "
         "Use this when an LLM or script calls rb-ask programmatically.",
     )
+    parser.add_argument(
+        "--profile",
+        default="",
+        metavar="NAME",
+        help="Use a named host-runner profile for this call only. Profiles are "
+        "read from ~/.config/repobrain/profiles.json (override the path with "
+        "RB_RUNNER_PROFILES). The project .env and scheduled refreshes keep "
+        "their own settings.",
+    )
     args = _parse_args(parser, argv)
 
     workspace = Path(args.workspace).resolve()
     os.environ["WORKSPACE_PATH"] = str(workspace)
 
     try:
+        if args.profile:
+            from repobrain_engine.config import settings
+            from repobrain_engine.hub.runner_profiles import apply_profile, get_profile
+
+            apply_profile(get_profile(args.profile), settings)
         answer_text = _run_ask_pipeline(workspace, args.question)
         if args.json:
             _emit_ask_json(workspace, args.question, answer_text)
