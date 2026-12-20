@@ -499,6 +499,47 @@ def _proto(tokens: list[str], lines: list[int], pairs: dict[int, int]) -> list[d
     return records
 
 
+def _js_route_handler(
+    tokens: list[str], pairs: dict[int, int], first: int, args: list[list[str]]
+) -> tuple[str, int | None]:
+    """Return the final name or opening body brace of a static middleware chain."""
+    # _args splits only at outer commas. Keep absolute offsets so callbacks
+    # sharing a line can be distinguished without searching their source text.
+    stop = first + len(args[0])
+    name, brace = "", None
+    for arg in args[1:]:
+        start = stop + 1
+        stop = start + len(arg)
+        if len(arg) == 1 and arg[0].isidentifier():
+            name, brace = arg[0], None
+            continue
+
+        if not arg or arg[-1] != "}":
+            return "", None
+        pos = start
+        if tokens[pos] == "async" and tokens[pos + 1] != "=>":
+            pos += 1
+        function = tokens[pos] == "function"
+        if function:
+            pos += 1
+            if tokens[pos].isidentifier():
+                pos += 1
+        if tokens[pos] == "(" and pos in pairs:
+            pos = pairs[pos] + 1
+        elif not function and tokens[pos].isidentifier():
+            pos += 1
+        else:
+            return "", None
+        if not function:
+            if tokens[pos] != "=>":
+                return "", None
+            pos += 1
+        if tokens[pos] != "{" or pairs.get(pos) != stop - 1:
+            return "", None
+        name, brace = "", pos
+    return name, brace
+
+
 def _attach_owners(
     records: list[dict],
     owners: dict[int, tuple[str, int]],
@@ -518,6 +559,11 @@ def _attach_owners(
                 record["owner"] = next(iter(locations))
             continue
         owner = owners.get(record["line"])
+        if "_js_body" in record:
+            # Keep a nested function or subscription's own binding.
+            body = record.pop("_js_body")
+            if not owner or owner[1] <= body:
+                continue
         if record.pop("_decorator", False) and not owner:
             owner = owners.get(record["end"] + 1)
         if owner:
@@ -541,7 +587,10 @@ def extract_relations(path: str, text: str) -> list[dict]:
     if ext == ".proto":
         return _proto(tokens, lines, pairs)
     records = []
+    pending = []  # Records still eligible for name or enclosing-function lookup.
     inline = []
+    js_bodies = []  # Active token ranges, innermost registration last.
+    js_handlers = []  # Each group starts with its route, followed by calls in its body.
     stubs = {}
     owners = None
     prefixes = {}
@@ -625,23 +674,15 @@ def extract_relations(path: str, text: str) -> list[dict]:
         role, key, scope = details
         if redact_secrets(key) != key or redact_secrets(scope) != scope:
             continue
-        # Do not include the entire callback body when a handler is registered inline.
-        end = lines[close]
-        if (
-            role in ("server", "subscriber")
-            and len(args) > 1
-            and "{" in args[1]
-            and not decorated
-        ):
-            end = lines[i + 2]
-            inline.append((lines[i], lines[close]))
-        record = dict(kind=kind, role=role, key=key, line=lines[i], end=end)
+        record = dict(kind=kind, role=role, key=key, line=lines[i], end=lines[close])
+        records.append(record)
         if decorated:
             record["_decorator"] = True
         if scope:
             record["scope"] = scope
+        while js_bodies and i >= js_bodies[-1][1]:
+            js_bodies.pop()
         if role in ("server", "subscriber") and not decorated and len(args) > 1:
-            handler = args[1]
             if (
                 kind == "http"
                 and role == "server"
@@ -649,20 +690,43 @@ def extract_relations(path: str, text: str) -> list[dict]:
                 and len(args) > 2
                 and _literal(args[0])
             ):
-                # The final identifier is the handler in a simple middleware
-                # chain. For dynamic registrations, do not name a middleware.
-                handler = (
-                    args[-1]
-                    if all(len(arg) == 1 and arg[0].isidentifier() for arg in args[1:])
-                    else []
-                )
-            if len(handler) == 1 and handler[0].isidentifier():
-                record["symbol"] = handler[0]
-        records.append(record)
-    if records:
+                symbol, brace = _js_route_handler(tokens, pairs, i + 2, args)
+                if brace is not None or "{" in args[1]:
+                    record["end"] = lines[i + 2]
+                if brace is not None:
+                    handler = [record]
+                    js_handlers.append(handler)
+                    js_bodies.append((brace, pairs[brace], handler))
+                if not symbol:
+                    # Neither inline nor unresolved routes belong to the setup function.
+                    continue
+                record["symbol"] = symbol
+            elif "{" in args[1]:
+                record["end"] = lines[i + 2]
+                inline.append((lines[i], lines[close]))
+            elif len(args[1]) == 1 and args[1][0].isidentifier():
+                record["symbol"] = args[1][0]
+        elif js_bodies and role in ("client", "publisher") and not decorated:
+            start, _, handler = js_bodies[-1]
+            if i < start:
+                continue  # A call in middleware, outside the final handler.
+            record["_js_body"] = lines[start]
+            handler.append(record)
+        pending.append(record)
+    if pending:
         if owners is None:
             owners = _functions(text, ext == ".py", tokens, lines, pairs)
-        _attach_owners(records, owners, inline)
+        _attach_owners(pending, owners, inline)
+    if js_handlers:
+        # Owners are line numbers. Do not combine registrations on the same
+        # line, or reuse a line already identifying another function.
+        used = Counter(r.get("owner") for r in records)
+        used.update(group[0]["line"] for group in js_handlers)
+        for group in js_handlers:
+            line = group[0]["line"]
+            if used[line] == 1:
+                for row in group:
+                    row.setdefault("owner", line)
     return records
 
 

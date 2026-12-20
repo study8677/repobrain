@@ -133,6 +133,103 @@ def test_js_route_does_not_guess_handler_from_dynamic_registration():
     assert "symbol" not in route
 
 
+def _orders_impact(path, source):
+    records = [
+        *_rows("api", path, source),
+        *_rows(
+            "jobs",
+            "worker.js",
+            "queue.subscribe('order.new', save); queue.subscribe('audit', log);",
+        ),
+    ]
+    links, _ = scoped_links(records, [0])
+    effects = impact_relations(records, links, [0])
+    return records, [records[e["index"]]["key"] for e in effects]
+
+
+@pytest.mark.parametrize(
+    ("path", "handler"),
+    [
+        ("routes.ts", "async (req: Request, res: Response) =>"),
+        ("routes.js", "function (req, res)"),
+        ("routes.mjs", "async function submit(req, res)"),
+        ("routes.js", "req =>"),
+    ],
+)
+def test_js_middleware_route_traces_only_its_inline_handler(path, handler):
+    records, impacted = _orders_impact(
+        path,
+        f"""function mount(router) {{
+  router.post('/orders', auth, validate, {handler} {{
+    bus.publish('order.new', {{item: parse(req, 1)}});
+  }},);
+  router.get('/admin', auth, () => {{
+    bus.publish('audit', data);
+  }});
+}}""",
+    )
+    assert impacted == ["order.new"]
+    assert records[0]["end"] == records[0]["line"]
+    assert records[0]["owner"] == records[1]["owner"] != records[2]["owner"]
+
+
+@pytest.mark.parametrize(
+    "handler", ["handle", "() => { bus.publish('order.new', data); }"]
+)
+def test_js_inline_middleware_does_not_own_the_route(handler):
+    _, impacted = _orders_impact(
+        "routes.js",
+        f"""app.post('/orders', () => {{ bus.publish('audit', data); }}, {handler});
+function handle() {{ bus.publish('order.new', data); }}""",
+    )
+    assert impacted == ["order.new"]
+
+
+def test_js_inline_handler_preserves_nested_owners():
+    route, helper, subscriber, nested, direct = extract_relations(
+        "routes.js",
+        """app.post('/orders', auth, () => {
+  function helper() { bus.publish('other', data); }
+  queue.subscribe('tick', () => {
+    bus.publish('timer', data);
+  });
+  bus.publish('order.new', data);
+});""",
+    )
+    assert route["owner"] == direct["owner"] != helper["owner"]
+    assert subscriber["owner"] == nested["owner"] != route["owner"]
+
+
+def test_js_middleware_routes_on_one_line_do_not_share_an_owner():
+    records = extract_relations(
+        "routes.js",
+        "app.post('/a', auth, () => { bus.publish('a', data); }); "
+        "app.post('/b', auth, () => { bus.publish('b', data); });",
+    )
+    assert all("owner" not in row for row in records)
+
+
+@pytest.mark.parametrize(
+    "chain",
+    [
+        "auth, wrap(() => { bus.publish('x', data); })",
+        "auth, flag ? a : () => {}",
+        "auth, {handler}",
+        "wrap(auth), handle",
+    ],
+)
+def test_js_dynamic_handler_does_not_inherit_the_registration_function(chain):
+    records = extract_relations(
+        "routes.ts",
+        f"""function mount(router) {{
+  router.get('/orders', {chain});
+  bus.publish('mounted', data);
+}}""",
+    )
+    assert "owner" not in records[0]
+    assert "symbol" not in records[0]
+
+
 @pytest.mark.parametrize(
     ("path", "text", "role", "key"),
     [
