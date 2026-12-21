@@ -88,6 +88,11 @@ Setup is needed only when the backend is not configured. There is no standalone 
 
 ```bash
 rb init /path/to/project
+```
+
+⚠️ Only run the next command if you intend to replace existing managed template files:
+
+```bash
 rb init /path/to/project --force
 ```
 

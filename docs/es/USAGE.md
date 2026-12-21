@@ -100,6 +100,11 @@ Setup solo es necesario cuando el backend no está configurado. No existe un eje
 
 ```bash
 rb init /path/to/project
+```
+
+⚠️ Ejecuta el siguiente comando solo si quieres reemplazar los archivos de plantilla administrados que ya existan:
+
+```bash
 rb init /path/to/project --force
 ```
 

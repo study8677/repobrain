@@ -87,6 +87,11 @@ rb-ask "认证逻辑在哪里？" --workspace /path/to/project --json
 
 ```bash
 rb init /path/to/project
+```
+
+⚠️ 仅当你确定要替换已有的托管模板文件时，才运行下面的命令：
+
+```bash
 rb init /path/to/project --force
 ```
 
