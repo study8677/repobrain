@@ -22,7 +22,7 @@ def read_repobrain_context(workspace: Path) -> dict[str, str]:
     for md_file in sorted(rb_dir.glob("*.md")):
         try:
             context[md_file.name] = md_file.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             pass
     return context
 
