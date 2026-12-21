@@ -72,3 +72,41 @@ def test_init_bootstrap_files_defer_to_agents_md(tmp_path: Path) -> None:
     assert "Use `AGENTS.md` as the single authoritative behavior file." in cursor
     assert "`AGENTS.md` is the single source of truth for agent behavior." in context
     assert "Behavioral rules are defined in `AGENTS.md`." in repobrain_rules
+
+
+def _customize_one_and_remove_one(tmp_path: Path) -> str:
+    """Run init, customize AGENTS.md, delete CLAUDE.md; return AGENTS.md template."""
+    result = runner.invoke(app, ["init", str(tmp_path)])
+    assert result.exit_code == 0
+    agents = tmp_path / "AGENTS.md"
+    template = agents.read_text(encoding="utf-8")
+    agents.write_text("CUSTOM CONTENT", encoding="utf-8")
+    (tmp_path / "CLAUDE.md").unlink()
+    return template
+
+
+def test_init_reports_kept_and_copied_files(tmp_path: Path) -> None:
+    """A repeated init marks preserved files instead of listing them as copied."""
+    _customize_one_and_remove_one(tmp_path)
+
+    result = runner.invoke(app, ["init", str(tmp_path)])
+    assert result.exit_code == 0
+
+    assert "AGENTS.md (kept existing)" in result.output
+    assert "CLAUDE.md" in result.output
+    assert "CLAUDE.md (kept existing)" not in result.output
+    assert (tmp_path / "AGENTS.md").read_text(encoding="utf-8") == "CUSTOM CONTENT"
+    assert (tmp_path / "CLAUDE.md").is_file()
+
+
+def test_init_force_reports_overwritten_files_as_copied(tmp_path: Path) -> None:
+    """With --force, customized files are overwritten and none are reported as kept."""
+    template = _customize_one_and_remove_one(tmp_path)
+
+    result = runner.invoke(app, ["init", "--force", str(tmp_path)])
+    assert result.exit_code == 0
+
+    assert "AGENTS.md" in result.output
+    assert "(kept existing)" not in result.output
+    assert (tmp_path / "AGENTS.md").read_text(encoding="utf-8") == template
+    assert (tmp_path / "CLAUDE.md").is_file()
