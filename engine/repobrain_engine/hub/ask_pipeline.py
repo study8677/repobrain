@@ -183,8 +183,26 @@ async def _consume_stream_events(
     return str(stream_result.final_output)
 
 
-async def ask_pipeline(workspace: Path, question: str) -> str:
-    """Pin committed background knowledge while answering against current code."""
+async def ask_pipeline(
+    workspace: Path,
+    question: str,
+    *,
+    runner_settings: object = None,
+) -> str:
+    """Pin committed background knowledge while answering against current code.
+
+    Args:
+        workspace: Project workspace to answer about.
+        question: Question to answer.
+        runner_settings: Optional request-local settings that replace the
+            configured ones for this answer only (``rb-ask --profile``). The
+            knowledge generation is still selected with the unchanged workspace
+            settings, so a profiled call reads the same generation as a call
+            without a profile.
+    """
+    from contextlib import nullcontext
+
+    from repobrain_engine.config import get_settings, use_request_settings
     from repobrain_engine.hub.refresh_lifecycle import generation_config
     from repobrain_engine.hub.storage import use_knowledge_root
     from repobrain_engine.hub.versions import (
@@ -195,6 +213,7 @@ async def ask_pipeline(workspace: Path, question: str) -> str:
     )
 
     workspace = workspace.expanduser().resolve()
+    base_settings = get_settings()
     head_sha = workspace_head(workspace)
     versioned = has_generations(workspace)
     if not versioned and head_sha is None:
@@ -202,7 +221,9 @@ async def ask_pipeline(workspace: Path, question: str) -> str:
     if head_sha is None:
         raise ValueError("Cannot determine the current Git commit; run `rb-refresh` in a committed repository.")
     if versioned:
-        pointer = select_ask_generation(workspace, head_sha, generation_config())
+        pointer = select_ask_generation(
+            workspace, head_sha, generation_config(base_settings)
+        )
         if pointer is None:
             raise ValueError(
                 f"No complete compatible knowledge for current commit {head_sha[:12]}. "
@@ -223,7 +244,12 @@ async def ask_pipeline(workspace: Path, question: str) -> str:
             raise ValueError("Legacy knowledge is not on current history; run `rb-refresh` / 旧知识库不在当前分支历史上，请先刷新。")
         knowledge_head = last_sha
     context = collect_working_context(workspace, knowledge_head, head_sha)
-    with use_knowledge_root(root), use_working_context(context):
+    scope = (
+        use_request_settings(runner_settings)
+        if runner_settings is not None
+        else nullcontext()
+    )
+    with scope, use_knowledge_root(root), use_working_context(context):
         answer = await _ask_selected_generation(workspace, question)
     if workspace_head(workspace) != head_sha:
         raise ValueError("Git HEAD changed during the answer; ask again / 回答期间切换了代码版本，请重新提问。")
