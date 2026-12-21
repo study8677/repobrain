@@ -181,11 +181,12 @@ def test_ask_main_without_profile_keeps_configured_runner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from repobrain_engine import _cli_entry
-    from repobrain_engine.config import settings
+    from repobrain_engine.config import reset_settings
 
     monkeypatch.setenv(PROFILES_PATH_ENV, str(tmp_path / "unused.json"))
-    settings.RB_HOST_RUNNER = "codex"
-    settings.RB_HOST_MODEL = "configured-model"
+    monkeypatch.setenv("RB_HOST_RUNNER", "codex")
+    monkeypatch.setenv("RB_HOST_MODEL", "configured-model")
+    reset_settings()
     seen = _capture_ask_settings(monkeypatch)
 
     _cli_entry.ask_main(["Where is auth?", "--workspace", str(tmp_path)])
@@ -205,7 +206,7 @@ def test_ask_main_with_profile_applies_runner_for_one_call(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from repobrain_engine import _cli_entry
-    from repobrain_engine.config import settings
+    from repobrain_engine.config import reset_settings
 
     path = _write_profiles(
         tmp_path,
@@ -218,8 +219,9 @@ def test_ask_main_with_profile_applies_runner_for_one_call(
         },
     )
     monkeypatch.setenv(PROFILES_PATH_ENV, str(path))
-    settings.RB_HOST_RUNNER = "codex"
-    settings.RB_HOST_MODEL = "configured-model"
+    monkeypatch.setenv("RB_HOST_RUNNER", "codex")
+    monkeypatch.setenv("RB_HOST_MODEL", "configured-model")
+    reset_settings()
     seen = _capture_ask_settings(monkeypatch)
 
     _cli_entry.ask_main(["Where is auth?", "--profile", "agy", "--workspace", str(tmp_path)])
@@ -378,7 +380,7 @@ def test_back_to_back_calls_keep_the_configured_runner(
     """A profiled call must not leave its runner behind for the next call."""
 
     from repobrain_engine import _cli_entry
-    from repobrain_engine.config import get_settings, settings
+    from repobrain_engine.config import get_settings, reset_settings
 
     path = _write_profiles(
         tmp_path,
@@ -391,8 +393,9 @@ def test_back_to_back_calls_keep_the_configured_runner(
         },
     )
     monkeypatch.setenv(PROFILES_PATH_ENV, str(path))
-    settings.RB_HOST_RUNNER = "codex"
-    settings.RB_HOST_MODEL = "configured-model"
+    monkeypatch.setenv("RB_HOST_RUNNER", "codex")
+    monkeypatch.setenv("RB_HOST_MODEL", "configured-model")
+    reset_settings()
     seen = _capture_ask_settings(monkeypatch)
 
     _cli_entry.ask_main(["Where is auth?", "--workspace", str(tmp_path)])
