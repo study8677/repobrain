@@ -31,7 +31,9 @@ RepoBrain 正收敛为一个可移植的 repository knowledge engine：把 works
 
 ### Phase 10: Knowledge Hub ✅
 - **生成式知识存储**：`.repobrain/` 目录中的模块知识库
-- **结构化证据** 通过 `rb-refresh --facts` 启用。证据位置验证与业务解释复核分开显示。
+- **静态索引（无模型）**：`rb-refresh --scan-only` 仅构建静态索引，不调用模型
+- **可选结构化分析**：`rb-refresh --facts` 调用模型生成带源码引用的可检索分析（与 `--scan-only` 互斥）；证据位置验证与业务解释复核分开显示
+- **本地证据检索**：`rb-context` 直接返回 scoped JSON 证据，不调用模型也不刷新检出（详见 [AGENT_CONTEXT.md](AGENT_CONTEXT.md)）
 - **多语言支持**：Python、TypeScript/JavaScript、Go、Rust、Java、Kotlin、Swift、C/C++、C#
 - **Host-runner**：本地 CLI 后端（RB_HOST_RUNNER），无需 API key 即可运行
 - **增量刷新**：`rb-refresh` 只刷新受影响的 agent-group
