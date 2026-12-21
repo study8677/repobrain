@@ -20,11 +20,11 @@ pip install -e ./cli -e './engine[dev]'
 ### 2. Construir la Base de Conocimiento
 ```bash
 rb-refresh
-# Solo para forzar una reconstrucción completa:
-rb-refresh --full
 ```
 
 `rb-refresh` crea, actualiza, reanuda una tarea interrumpida coincidente o termina si la base ya está actualizada. `--workspace` es la carpeta del proyecto y por defecto usa el directorio actual. Se requiere un árbol Git limpio.
+
+Si necesitas forzar deliberadamente una reconstrucción completa desde cero, ejecuta `rb-refresh --full` por separado.
 
 Este comando escanea el proyecto, construye `.repobrain/` y prepara la base
 de conocimiento del repositorio para preguntas enrutadas sobre el codebase.
