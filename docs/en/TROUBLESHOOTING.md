@@ -12,6 +12,22 @@
 
 The first refresh creates the project-local `.repobrain/` knowledge directory automatically.
 
+## Reading `rb doctor` Results
+
+Run plain `rb doctor` to diagnose a workspace offline:
+
+```bash
+rb doctor
+```
+
+| Result | What it means | Next step |
+|---|---|---|
+| `✗ Engine install: not found` (exit 1) | The engine CLI (`rb-ask` / `rb-refresh`) is not installed or not on `PATH`. | Install the engine CLI as described in [CLI Command Not Found](#cli-command-not-found). |
+| `✗ … config: …; run rb-setup` (exit 1) | LLM configuration is missing or invalid (for example, `.env` is absent). | Run `/repobrain:rb-setup` in the project root, as in [Missing LLM Configuration](#missing-llm-configuration). |
+| `⚠ Knowledge base health: … commit(s) behind HEAD` (exit 0) | Knowledge is stale: it was built from an earlier commit than `HEAD`. | Run `/repobrain:rb-refresh` to rebuild it. |
+
+A successful default `rb doctor` run (exit 0) is **not** proof that the knowledge base is fresh or that the provider is reachable: the default check runs offline and does not probe the provider. Freshness is only reported by the knowledge-health line, and provider reachability requires `rb doctor --check-provider`.
+
 ## CLI Command Not Found
 
 Symptom:
