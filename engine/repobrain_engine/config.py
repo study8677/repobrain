@@ -277,6 +277,25 @@ def use_workspace_settings(workspace: Path) -> Iterator[None]:
         _request_settings.reset(token)
 
 
+@contextmanager
+def use_request_settings(scoped: Settings) -> Iterator[None]:
+    """Bind settings for one call without touching the cached CLI instance.
+
+    ``rb-ask --profile`` uses this so a named runner profile applies to a single
+    answer: the process-wide defaults that ``rb-refresh`` reads are left
+    unchanged, and a later call in the same interpreter sees them again.
+
+    Args:
+        scoped: Settings to expose through :func:`get_settings` inside the block.
+    """
+
+    token = _request_settings.set(scoped)
+    try:
+        yield
+    finally:
+        _request_settings.reset(token)
+
+
 def get_settings() -> Settings:
     """Prefer request-local settings, otherwise use the lazy CLI instance."""
     scoped = _request_settings.get()
