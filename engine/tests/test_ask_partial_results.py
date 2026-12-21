@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -204,3 +206,101 @@ async def test_group_attribution_survives_synthesis_failure(run_ask):
     assert "Partial answer" in answer and "auth/session" in answer
     assert "**From auth/token:**" in answer
     assert AUTH_ANSWER in answer and API_ANSWER in answer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["0", "-1", "invalid"])
+async def test_bad_concurrency_is_rejected_before_routing(run_ask, monkeypatch, value):
+    monkeypatch.setenv("RB_API_CONCURRENCY", value)
+    with pytest.raises(ValueError, match="RB_API_CONCURRENCY"):
+        await asyncio.wait_for(run_ask.run({}), timeout=1)
+    assert run_ask.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["blank", "unreadable", "removed"])
+async def test_missing_selected_document_is_visible_with_one_survivor(run_ask, monkeypatch, failure):
+    read = Path.read_text
+
+    def read_doc(path, *args, **kwargs):
+        if path.name == "token.md":
+            if failure == "blank":
+                return " \n"
+            if failure == "removed":
+                raise FileNotFoundError("selected document disappeared")
+            raise PermissionError("private details")
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_doc)
+    answer = await run_ask.run(
+        {"AnswerAgent": API_ANSWER},
+        docs={"auth/token": "Auth knowledge", "api": "API knowledge"},
+        router="MODULES: auth, api",
+    )
+    assert "Partial answer" in answer and "auth/token" in answer
+    assert "private details" not in answer
+    assert API_ANSWER in answer
+    assert run_ask.calls == ["QuickRouter", "AnswerAgent"]
+
+
+@pytest.mark.asyncio
+async def test_no_readable_selected_documents_is_an_error(run_ask):
+    with pytest.raises(RuntimeError, match="auth.*api"):
+        await run_ask.run({}, docs={"auth": "", "api": "  "}, router="MODULES: auth, api")
+    assert run_ask.calls == ["QuickRouter"]
+
+
+@pytest.mark.asyncio
+async def test_missing_document_reaches_synthesis_and_final_answer(run_ask):
+    answer = await run_ask.run(
+        {"Reader_auth": AUTH_ANSWER, "Reader_api": API_ANSWER, "Synthesizer": "Combined"},
+        docs={"auth": "auth notes", "api": "api notes", "db": ""},
+    )
+    assert "Reader_db" not in run_ask.calls
+    assert "db" in run_ask.prompts["Synthesizer"] and "missing" in run_ask.prompts["Synthesizer"]
+    assert "db" in answer and "Partial answer" in answer
+
+
+@pytest.mark.asyncio
+async def test_missing_model_output_never_becomes_literal_none(run_ask):
+    result = await run_ask.run({
+        "Reader_auth": AUTH_ANSWER,
+        "Reader_api": None,
+        "Reader_db": "(not relevant)",
+    })
+    assert "Partial answer" in result and "api" in result and "None" not in result
+    assert "Synthesizer" not in run_ask.calls
+
+
+@pytest.mark.asyncio
+async def test_reader_and_synthesis_diagnostics_are_sanitized(run_ask, caplog, capsys):
+    marker = "synthetic-diagnostic-value"
+    error = RuntimeError(f"provider Authorization: Bearer {marker}")
+    answer = await run_ask.run({
+        "Reader_auth": AUTH_ANSWER,
+        "Reader_api": API_ANSWER,
+        "Reader_db": error,
+        "Synthesizer": error,
+    })
+    assert marker not in caplog.text + capsys.readouterr().err + answer
+    assert "reader" in caplog.text and "synthesis" in caplog.text
+    assert "Partial answer" in answer and "db" in answer
+
+
+@pytest.mark.asyncio
+async def test_missing_label_is_not_replaced_with_a_similar_module(run_ask):
+    answer = await run_ask.run(
+        {"AnswerAgent": API_ANSWER},
+        docs={"oauth": "Distinct identity provider", "api": "API notes"},
+        router="MODULES: auth, api",
+    )
+    assert "Partial answer" in answer and "auth" in answer
+    assert "oauth" not in answer
+    assert run_ask.calls == ["QuickRouter", "AnswerAgent"]
+
+
+@pytest.mark.asyncio
+async def test_malformed_module_selection_does_not_trigger_other_reads(run_ask):
+    with pytest.raises(ValueError, match="selection"):
+        await run_ask.run({}, router="MODULES: ../auth")
+    assert run_ask.calls == ["QuickRouter"]

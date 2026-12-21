@@ -5,6 +5,50 @@ model, credentials, background service or `rb init` are required for a query.
 The optional `rb context` wrapper forwards the same arguments. Use `rb-ask` for
 a separate model-generated answer.
 
+## Start with a business question
+
+```bash
+rb-refresh --facts
+rb-context "Which rules limit pickup reservations?" --impact
+```
+
+Add `--project shop.json` to both commands for a trusted project. The example
+manifest below also works with `rb context` and `rb refresh`.
+
+- `--facts` calls the configured model per checkout. It extracts domain terms,
+  conditions, exceptions and source citations. A separate model pass challenges
+  behavioral rules in each group. Set `RB_CONTEXT_FACTS=1` to keep this mode
+  across refreshes. Switching modes can trigger a full rebuild. Repeat the same
+  command to resume. For a model-free build use `--scan-only` on its own.
+- A positional question requests `context.v2` locally. The original option-only
+  queries still default to `context.v1`. Add `--schema context.v2` to combine
+  the richer response with exact anchors. Cross-language matches depend on
+  terms in the analysis. Use code identifiers if the vocabulary is incomplete.
+- `rb-ask "question" --project shop.json --repo api --repo worker --json`
+  explicitly sends selected evidence to the **calling workspace's model**.
+  Specify the configuration directory via `--workspace`. Omit the manifest
+  to keep single-repository answering. Evidence-based host commands run in
+  an empty working directory and must be on PATH or use an absolute path.
+  Use only trusted host commands.
+
+### Read context.v2
+
+- `coverage` counts selected and inspected members, skipped inputs and analysis
+  states. `absent`, `static` and `legacy` denote no structured knowledge.
+  `stale` or `invalid` excludes affected claims. Read `limitations` and the
+  `omitted*` counts even if `partial` is false.
+- A claim's `index` points into this page's evidence. `source_located` means
+  the referenced symbol and quotation were located. `reviewed` records an
+  independent model review. Check scope, conditions and exceptions before
+  relying on a claim. `checks` are suggested inspection and test locations.
+  Python call sites in test files are candidates. No tests are executed by a query.
+- Reissue the same query with `--cursor "$CURSOR"` using a value from
+  `continuations`. Use `repos` for member details starting with the full sorted
+  scope, `evidence` for later evidence or `depth` to go beyond two hops, up to
+  eight. Indices are local to each page. Rerun from the beginning if stale.
+- MCP clients can send `{"task":"Who credits refunds?","schema":"context.v2","impact":true}`
+  to `get_context`. The project server exposes this read-only tool only.
+
 ## Choose the scope
 
 In a single checkout with at least one commit, run
@@ -45,7 +89,7 @@ limits starting points. Repeated `--repo` filters the whole scope. Pass returned
 refs verbatim to a separate expansion with the same scope. Rerun the query
 if the file, checkout or commit has changed.
 
-## Read the result
+## Read the base context.v1 result
 
 - `repos` reports commits, dirty checkouts and failures. Queries use live source,
   with published structural evidence from the current commit or its history
@@ -69,6 +113,9 @@ if the file, checkout or commit has changed.
 - Exit 0 includes valid empty searches. Exit 3 still returns JSON on stdout
   with `partial: true` and member errors. Overall runtime errors exit 1 with JSON
   on stderr. Invalid CLI syntax exits 2.
+
+An explicit `rb-ask --project … --json` also exits 3 for unavailable members,
+preserving findings and limitations with `partial: true`.
 
 ## Manage snapshots
 

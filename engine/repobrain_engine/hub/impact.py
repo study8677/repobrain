@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Iterable, Iterator, Mapping
 
 from repobrain_engine.hub._constants import SOURCE_CODE_EXTS
 from repobrain_engine.hub.contracts import (
@@ -15,7 +16,11 @@ from repobrain_engine.hub.contracts import (
     ImpactDecision,
     ImpactPlan,
     ImpactVerification,
+    RefreshStatus,
 )
+
+from ._utils import redact_secrets
+from .refresh_execution import _run_with_retry, module_agent_timeout, required_text
 
 IMPACT_SCHEMA_VERSION = 1
 _ALLOWED_ARTIFACTS = {
@@ -26,6 +31,19 @@ _ALLOWED_ARTIFACTS = {
 
 class ImpactPlanningError(RuntimeError):
     """Raised when planner/verifier output cannot be trusted."""
+
+
+_usage: ContextVar[RefreshStatus | None] = ContextVar("rb_impact_usage", default=None)
+
+
+@contextmanager
+def track_impact_usage(status: RefreshStatus) -> Iterator[None]:
+    """Attach planner and verifier attempts to this refresh only."""
+    token = _usage.set(status)
+    try:
+        yield
+    finally:
+        _usage.reset(token)
 
 
 def _candidate(
@@ -141,6 +159,7 @@ def _extract_json(raw: object) -> dict[str, object]:
 
 async def _run_json_agent(*, name: str, instructions: str, prompt: str, model: object) -> dict[str, object]:
     from agents import Agent, Runner
+
     from repobrain_engine.hub.agents import _get_model_settings_kwargs
 
     agent = Agent(
@@ -149,11 +168,21 @@ async def _run_json_agent(*, name: str, instructions: str, prompt: str, model: o
         model=model,
         **_get_model_settings_kwargs(),
     )
-    result = await Runner.run(agent, prompt, max_turns=1)
-    payload = _extract_json(result.final_output)
+    result = await _run_with_retry(
+        Runner.run, agent, prompt, max_turns=1, timeout=module_agent_timeout(),
+        context=name, stage="impact_plan", status=_usage.get(),
+    )
+    payload = _extract_json(required_text(result, name))
     if not payload:
         raise ImpactPlanningError(f"{name} returned invalid JSON.")
     return payload
+
+
+def _sanitize_decision(decision: ImpactDecision) -> None:
+    decision.reason = redact_secrets(decision.reason)
+    decision.evidence = [redact_secrets(item) for item in decision.evidence]
+    decision.impact_path = [redact_secrets(item) for item in decision.impact_path]
+    decision.artifacts = sorted(set(decision.artifacts) & _ALLOWED_ARTIFACTS)
 
 
 _PLANNER_INSTRUCTIONS = """You are RepoBrain ImpactPlanner.
@@ -218,7 +247,7 @@ async def run_impact_planner(
             continue
         if decision.group_id not in allowed:
             continue
-        decision.artifacts = sorted(set(decision.artifacts) & _ALLOWED_ARTIFACTS)
+        _sanitize_decision(decision)
         if decision.decision == "affected" and not decision.impact_path:
             decision.decision = "unresolved"
             decision.reason = "Affected classification omitted an impact path."
@@ -256,10 +285,13 @@ async def run_impact_verifier(
     )
     try:
         verification = ImpactVerification.model_validate(raw)
-    except Exception as exc:
-        raise ImpactPlanningError(f"ImpactVerifier returned invalid schema: {exc}") from exc
+    except ValueError as exc:
+        raise ImpactPlanningError(f"ImpactVerifier returned invalid schema: {redact_secrets(exc)}") from None
     allowed = {candidate.group_id for candidate in candidates}
     verification.decisions = [item for item in verification.decisions if item.group_id in allowed]
+    verification.reason = redact_secrets(verification.reason)
+    for decision in verification.decisions:
+        _sanitize_decision(decision)
     verification.missing_group_ids = sorted(set(verification.missing_group_ids))
     verification.extraneous_group_ids = sorted(set(verification.extraneous_group_ids) & allowed)
     return verification
@@ -367,7 +399,6 @@ async def build_impact_plan(
         pending = next_pending
         conflicts = next_conflicts
         if not pending and verifier.approved:
-            global_unresolved = False
             break
 
     unresolved = sorted(pending)

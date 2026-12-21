@@ -1,6 +1,6 @@
 {
   "name": "repobrain",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Repository knowledge engine plugin. Bundles CLI-backed slash commands (rb-setup / rb-init / rb-refresh / rb-ask) plus the rb-context and agent-repo-init skills. Works in both Claude Code and Codex CLI.",
   "author": {
     "name": "RepoBrain Team",

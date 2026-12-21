@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
-import json
 import re
 import subprocess
-from collections import Counter, defaultdict
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from ._utils import redact_secrets
 from .context_index import Checkout, load_checkout
+from .context_evidence import EvidenceSet, source_item
 from .context_relations import scoped_links, impact_relations
+from .context_knowledge import Match, add_claims, add_test_locations, rank_claims
+from .context_response import Page, pack_task
 from .project_scope import resolve_scope
+from .context_packing import _pack, _size as _size
 
 _LOCATION = tuple[str, str, int]
 _DEFINITION = re.compile(
@@ -29,7 +32,7 @@ class _InvalidMember(ValueError):
         self.name = name
 
 
-def _terms(task: str, anchors: list[str]) -> list[str]:
+def _terms(task: str, anchors: list[str], *, bounded_task: bool = False) -> list[str]:
     terms = [s.strip() for s in anchors]
     if not terms:
         terms = [
@@ -37,6 +40,10 @@ def _terms(task: str, anchors: list[str]) -> list[str]:
             for s in re.findall(r"[a-zA-Z_][a-zA-Z_0-9]{2,}|[\u3400-\u9fff]{2,}", task)
             if s.lower() not in _STOP
         ]
+        if bounded_task:
+            # The full question still participates in model-knowledge ranking.
+            # Keep the number of literal git grep arguments bounded.
+            terms = list(dict.fromkeys(s[:256] for s in terms))[:32]
     if len(terms) > 32 or any(
         not s or len(s) > 256 or any(c in s for c in "\n\r\0") for s in terms
     ):
@@ -112,13 +119,18 @@ def _literal_hits(
 
 
 def _trace(
-    records: list[dict], seeds: list[int], impact: bool
-) -> tuple[list[int], list[dict], list[dict], bool]:
-    """Walk at most two contract boundaries, joining only the same enclosing handler."""
+    records: list[dict], seeds: list[int], impact: bool, *, page: Page | None,
+) -> tuple[list[int], list[dict], list[dict], bool, bool]:
+    """Keep v1 traversal stable. Probe one extra hop for v2 continuations."""
     if not seeds:
-        return [], [], [], False
-    links, limited = scoped_links(records, seeds)
-    effects = impact_relations(records, links, seeds) if impact else []
+        return [], [], [], False, False
+    depth = page.depth if page else 2
+    links, limited = scoped_links(records, seeds, max_hops=depth)
+    deeper = False
+    if page and links and not limited:
+        extended, capped = scoped_links(records, seeds, max_hops=depth + 1)
+        deeper = capped or len(extended) > len(links)
+    effects = impact_relations(records, links, seeds, max_hops=depth) if impact else []
     # scoped_links already enforces hop and cardinality limits. Preserve every
     # caller/callee pair, and the other contracts of the same handler.
     reached = dict.fromkeys(seeds)
@@ -133,24 +145,7 @@ def _trace(
     for i in range(len(records)):
         if owner(i) in owners:
             reached[i] = None
-    return list(reached), links, effects, limited
-
-
-def _item(repo: Checkout, path: str, start: int, end: int, kind: str) -> dict:
-    lines = repo.lines(path)
-    end = min(end, len(lines))
-    if not 1 <= start <= end:
-        raise ValueError(
-            "Invalid evidence line range. Query the current checkout again."
-        )
-    return dict(
-        repo=repo.name,
-        path=path,
-        lines=[start, end],
-        kind=kind,
-        ref=repo.reference(path, start, end),
-        text=redact_secrets("\n".join(lines[start - 1 : end])),
-    )
+    return list(reached), links, effects, limited, deeper
 
 
 def _expand(checkouts: dict[str, Checkout], refs: list[str]) -> list[dict]:
@@ -164,59 +159,8 @@ def _expand(checkouts: dict[str, Checkout], refs: list[str]) -> list[dict]:
             raise ValueError("Invalid or out-of-scope evidence reference.") from exc
         if ref != repo.reference(path, start, end):
             raise ValueError("Stale evidence reference. Rerun the context query.")
-        result.append(_item(repo, path, max(1, start - 8), end + 12, "expanded"))
+        result.append(source_item(repo, path, max(1, start - 8), end + 12, "expanded"))
     return result
-
-
-def _size(obj: object) -> int:
-    return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
-
-
-def _pack(
-    out: dict, items: list[dict], links: list[dict], effects: list[dict], budget: int
-) -> dict:
-    """Clip whole rows, never truncate a snippet or emit dangling relation references."""
-    out.update(
-        evidence=[],
-        links=[],
-        impact=[],
-        omitted=out["matches"],
-        omitted_links=len(links),
-        omitted_impact=len(effects),
-    )
-    used = _size(out)
-    if used > budget:
-        raise ValueError(
-            f"Budget too small for repository status ({used} characters). Increase --budget."
-        )
-    # Evidence IDs are positions within this response. Stable refs are only for expansion.
-    by_index = {}
-    pending = defaultdict(list)
-    for field, rows, keys in (
-        ("impact", effects, ("via", "index")),
-        ("links", links, ("source", "target")),
-    ):
-        for row in rows:
-            pending[max(row[k] for k in keys)].append((field, row, keys))
-    for index, item in enumerate(items):
-        cost = _size(item) + 1
-        if used + cost > budget:
-            continue
-        by_index[index] = len(out["evidence"])
-        used += cost
-        out["evidence"].append(item)
-        out["omitted"] -= 1
-        # Preserve each edge as soon as its endpoints fit, before unrelated text.
-        for field, row, keys in pending[index]:
-            if not all(row[k] in by_index for k in keys):
-                continue
-            mapped = {**row, **{k: by_index[row[k]] for k in keys}}
-            cost = _size(mapped) + 1
-            if used + cost <= budget:
-                out[field].append(mapped)
-                out["omitted_" + field] -= 1
-                used += cost
-    return out
 
 
 def _collect(
@@ -224,12 +168,17 @@ def _collect(
     terms: list[str],
     files: set[tuple[str, str]],
     impact: bool,
-    budget: int,
-):
+    *,
+    page: Page | None,
+    matches: list[Match],
+) -> EvidenceSet:
     hits = _literal_hits(checkouts, terms, files)
     positions = {loc for _, loc in hits}
     records = [r for repo in checkouts.values() for r in repo.records]
     needles = {s.casefold() for s in terms}
+    claim_seeds = {
+        (m.repo, m.file, m.claim.symbol) for m in matches
+    }
     seeds = []
     for i, row in enumerate(records):
         source = row["repo"], row["path"]
@@ -237,16 +186,18 @@ def _collect(
             continue
         if (
             not terms
+            or (*source, row.get("symbol")) in claim_seeds
             or row.get("symbol", "").casefold() in needles
             or row["key"].casefold() in needles
             or (*source, row["line"]) in positions
         ):
             seeds.append(i)
-    reached, links, effects, limited = _trace(records, seeds, impact)
+    reached, links, effects, limited, deeper = _trace(records, seeds, impact, page=page)
     # Keep seed and directly related contracts ahead of broad lexical matches.
     ordered = list(dict.fromkeys(seeds + [e["index"] for e in effects] + reached))
     indices = {idx: n for n, idx in enumerate(ordered)}
-    items = []
+    result = EvidenceSet(links=links, effects=effects, edge_limit=limited, more_depth=deeper)
+    items = result.items
     covered = set()
     linked = {e[k] for e in links for k in ("source", "target")}
     for idx in ordered:
@@ -259,8 +210,10 @@ def _collect(
         start = r.get("owner", line)
         start = start if line - 2 <= start < line else line
         end = min(line + 6, max(r["end"] + 1, line + 1))
-        item = _item(checkouts[repo], path, start, end, r["role"])
+        item = source_item(checkouts[repo], path, start, end, r["role"])
         item["contract"] = r["key"]
+        if page and r.get("scope"):
+            item["scope"] = r["scope"]
         if idx not in linked:
             item["gap"] = "No matching counterpart verified in selected scope"
         if r.get("symbol"):
@@ -274,17 +227,15 @@ def _collect(
         for k in ("index", "via"):
             effect[k] = indices[effect[k]]
     # Avoid spending all of the evidence budget on adjacent matches in one file.
-    count = len(items)
+    if matches:
+        result.claims = add_claims(checkouts, matches, items, covered)
+        add_test_locations(checkouts, items)
     for _, (repo, path, line) in hits:
         if (repo, path, line) in covered:
             continue
-        count += 1
-        # Each record needs more than 80 characters even with an empty snippet.
-        # Skip hashing and redaction of the long tail for very common anchors.
-        if len(items) < budget // 80:
-            items.append(_item(checkouts[repo], path, line, line + 2, "source"))
+        result.tail.append((checkouts[repo], path, line))
         covered.update((repo, path, n) for n in range(line, line + 3))
-    return items, links, effects, count, limited
+    return result
 
 
 def query_context(
@@ -299,13 +250,21 @@ def query_context(
     impact: bool = False,
     budget: int = 6000,
     discover: bool = True,
+    schema: str = "context.v1",
+    cursor: str | None = None,
+    _pinned: Path | None = None,
 ) -> dict:
     """Locate current code across scoped Git checkouts without running an LLM."""
+    if schema not in ("context.v1", "context.v2"):
+        raise ValueError("Use context.v1 or context.v2.")
+    rich = schema == "context.v2"
+    if cursor and not rich:
+        raise ValueError("A continuation requires context.v2.")
     if not 512 <= budget <= 100000:
         raise ValueError("Budget must be between 512 and 100000 JSON characters.")
     if expand and (task or anchors or files or impact):
         raise ValueError("Use --expand separately from query terms and --impact.")
-    terms = _terms(task, anchors or [])
+    terms = _terms(task, anchors or [], bounded_task=rich)
     if not terms and not expand and not files:
         if task.strip():
             raise ValueError(
@@ -320,7 +279,8 @@ def query_context(
     checkouts, states = {}, []
     with ThreadPoolExecutor(max_workers=min(len(scope), 4)) as pool:
         jobs = {
-            name: pool.submit(load_checkout, name, root, terms, expanding=bool(expand))
+            name: pool.submit(load_checkout, name, root, terms, expanding=bool(expand),
+                              analysis=rich, pinned=_pinned)
             for name, root in scope.items()
         }
         for name, job in jobs.items():
@@ -335,31 +295,39 @@ def query_context(
                 states.append(
                     dict(id=name, state="unavailable", error=redact_secrets(str(exc)))
                 )
-    limited = False
+    query = (task, anchors, files, impact, expand)
+    page = Page.for_query(scope, checkouts, query, cursor) if rich else None
     if expand:
-        items, links, effects = _expand(checkouts, expand), [], []
-        count = len(items)
+        result = EvidenceSet(items=_expand(checkouts, expand))
     else:
-        # Rebuild links without a damaged member so that no stale edge survives.
+        # Discard every edge from a damaged member, including indirect links.
         while True:
             try:
-                items, links, effects, count, limited = _collect(
-                    checkouts, terms, selected, impact, budget
-                )
+                matches = rank_claims(checkouts, task, anchors or [], selected) if rich else []
+                result = _collect(checkouts, terms, selected, impact, page=page, matches=matches)
                 break
             except _InvalidMember as exc:
                 del checkouts[exc.name]
-                states.append(
-                    dict(id=exc.name, state="unavailable", error=redact_secrets(exc))
-                )
+                states.append(dict(id=exc.name, state="unavailable", error=redact_secrets(exc)))
+    for repo in checkouts.values():
+        state = repo.metadata()
+        if rich:
+            state["analysis"] = repo.analysis
+            if repo.rejected_claims:
+                state["rejected_claims"] = repo.rejected_claims
+        states.append(state)
+    states.sort(key=lambda row: row["id"])
+    if page:
+        response = pack_task(states, result, budget=budget, page=page)
+    else:
+        out = dict(
+            schema="context.v1", partial=len(checkouts) != len(scope), repos=states,
+            matches=len(result), link_limit_reached=result.edge_limit,
+        )
+        # v1 retains its original conservative lexical-tail bound.
+        bound = min(len(result), max(len(result.items), budget // 80))
+        items = [result.row(i) for i in range(bound)]
+        response = _pack(out, items, result.links, result.effects, budget)
     for repo in checkouts.values():
         repo.verify()
-        states.append(repo.metadata())
-    out = dict(
-        schema="context.v1",
-        partial=len(checkouts) != len(scope),
-        repos=sorted(states, key=lambda row: row["id"]),
-        matches=count,
-        link_limit_reached=limited,
-    )
-    return _pack(out, items, links, effects, budget)
+    return response

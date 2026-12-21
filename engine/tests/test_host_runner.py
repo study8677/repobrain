@@ -1,6 +1,7 @@
 """Tests for local host runner integration."""
 from __future__ import annotations
 
+import os
 import stat
 import subprocess
 from pathlib import Path
@@ -468,7 +469,8 @@ def test_create_model_prefers_api_key_over_host_runner() -> None:
     model = create_model(
         _settings(OPENAI_API_KEY="sk-x", RB_HOST_RUNNER="generic", RB_HOST_COMMAND="cli")
     )
-    assert model == "gpt-4o-mini"
+    assert model.model == "gpt-4o-mini"
+    assert model._client.api_key == "sk-x"
     assert not is_host_runner_model(model)
 
 
@@ -479,7 +481,9 @@ def test_create_model_prefers_base_url_over_host_runner(monkeypatch) -> None:
     model = create_model(
         _settings(OPENAI_BASE_URL="http://localhost:11434/v1", RB_HOST_RUNNER="codex")
     )
-    assert model == "litellm/openai/gpt-4o-mini"
+    assert model.model == "openai/gpt-4o-mini"
+    assert model.base_url == "http://localhost:11434/v1"
+    assert "OPENAI_API_BASE" not in os.environ
     assert not is_host_runner_model(model)
 
 

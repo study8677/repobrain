@@ -74,7 +74,7 @@ When no API key is configured (`RB_HOST_RUNNER` set to `codex` or `generic`), Re
 
 **Important:** Host-runner mode for refresh is single-turn only. It does not use the full three-agent handoff chain.
 
-## 💬 Ask Swarm: Dynamic Module Router
+## Legacy single-checkout answers
 
 When you run `rb-ask "question"`, the Ask Swarm routes your question to the relevant module's agent and returns an answer with file paths and line numbers.
 
@@ -121,7 +121,7 @@ Each module gets its own agent with:
 - Tools to explore code (read_file, search_code, etc.)
 - Ability to hand off to other ModuleAgents for cross-module information
 
-ModuleAgents are created dynamically in the legacy swarm path (one agent per detected module). When structured artifacts exist, the ask pipeline uses `_ask_with_agent_md` instead, which routes directly via `map.md` without building the full swarm.
+The legacy workspace reviewer creates one ModuleAgent per detected module. Older document generations use the routing map.
 
 #### 📜 GitAgent
 **Responsibility:** Git history and change analysis
@@ -138,33 +138,17 @@ Handles questions about:
 - **Pipeline:** `engine/repobrain_engine/hub/ask_pipeline.py`
 - **Knowledge:** Reads from generation directory pointed to by `.repobrain/current.json`
 
-### Host-Runner Mode (Model-Selected Knowledge)
+### Evidence and document routing
 
-When `RB_HOST_RUNNER` is set (`codex` or `generic`), Ask uses `_ask_with_host_runner` exclusively:
-- When agent knowledge documents exist, a local CLI routing call reads the question and module map and selects document labels by meaning across languages.
-- A subsequent local CLI invocation answers with the selected knowledge and project context. Routing reuses the configured host runner, model, command, and timeout.
-- No keyword scoring or arbitrary first-document fallback is used. If routing fails or selects no documents, the answer call receives project context and a notice to inspect source files directly.
-- Does **not** build Router/ModuleAgent/GitAgent or perform multi-agent handoffs
-- Returns direct answer from the local host CLI (no swarm orchestration)
+With a published facts index, the host and API answer paths use the same scoped
+`context.v2` evidence. Missing or stale analysis stays visible. An empty result
+does not trigger a second attempt with old Markdown. An explicit project ask
+uses only the selected members and the caller's model.
 
-Users of the no-API-key path must understand that they get a single-turn local answer, not the full Router-Worker collaboration.
-
-### Fallback Strategy
-
-The ask pipeline implements a context-sensitive fallback mechanism:
-
-**When `RB_HOST_RUNNER` is set** (codex or generic):
-- Uses `_ask_with_host_runner` exclusively
-- Does not build Router/ModuleAgent/GitAgent
-- Model-based document selection followed by a local CLI answer, with no Router/Worker swarm handoffs. If no knowledge documents exist, the selection call is skipped.
-
-**Standard API-based ask flow:**
-1. **`_ask_with_structured_facts`** (when `.repobrain/map.md` and `agents/*.md` exist):
-   - First tries `_ask_with_agent_md` — Routes via map.md to agent.md knowledge
-   - Falls back to `_ask_with_legacy_facts` within the same call — Uses legacy `*.facts.json` if available
-2. **`_ask_with_legacy_swarm`** — Final fallback when structured artifacts return no answer
-
-This ensures ask functionality remains available even if knowledge base is partially generated or uses older formats.
+For older generations, the host runner selects from the document inventory.
+The API routes via the module map when available. Both report unreadable or
+truncated selections. The direct reviewer can handle a workspace without a
+matching document. Failed model calls remain explicit.
 
 For cross-module questions in the `map.md` / `agents/*.md` path, Reader Agents
 run in parallel and a Synthesizer combines their findings. If a reader fails
@@ -174,9 +158,7 @@ A reader that explicitly answers `(not relevant)` is not counted as a failure.
 If synthesis fails or returns empty output, all usable reader answers are
 returned in routing/document order with their module labels and original code
 references, plus a notice that the findings have not been reconciled. This
-fallback makes no additional model call. If no reader produces usable findings,
-the existing legacy fallback chain still applies. Retry the question to recover
-missing answers; this is separate from incomplete knowledge that needs refresh.
+fallback makes no additional model call. If all selected readers fail, the operation returns an error. If all readers explicitly report irrelevance, source review remains available.
 
 ## 🔧 Configuration & Extension
 

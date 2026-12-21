@@ -136,3 +136,65 @@ def test_duplicate_and_foreign_index_paths_are_not_used(knowledge, bad_label):
     (root / "map_entries.json").write_text(json.dumps(entries), encoding="utf-8")
     view = _host_routing_map(root, dict(_iter_agent_docs(root / "agents")))
     assert "partial map" in view and "UNTRUSTED ROW" not in view
+
+
+@pytest.mark.asyncio
+async def test_unreadable_host_document_survives_model_omission(knowledge, settings, monkeypatch):
+    from repobrain_engine.hub.ask_pipeline import _ask_with_host_runner
+    from repobrain_engine.hub.host_runner import HostRunnerAnswer
+
+    settings.RB_HOST_MAX_CONTEXT_CHARS = 60_000
+    (knowledge / ".repobrain/agents/audit.md").write_text("  ")
+    monkeypatch.setattr(
+        "repobrain_engine.hub.host_runner.run_host_text_generation",
+        lambda **kw: '{"answer":"selected","sources":["audit.md","security/auth.md"]}',
+    )
+
+    async def reply(**kwargs):
+        assert "audit.md" in kwargs["context"] and "AUTH KNOWLEDGE" in kwargs["context"]
+        return HostRunnerAnswer("answer omitted gaps", [], [])
+
+    monkeypatch.setattr("repobrain_engine.hub.host_runner.run_host_runner", reply)
+    answer = await _ask_with_host_runner(knowledge, "Where are checks defined?", settings)
+    assert "answer omitted gaps" in str(answer)
+    assert any("audit" in text for text in answer.limitations)
+
+
+@pytest.mark.asyncio
+async def test_host_does_not_invent_answers_when_selected_knowledge_is_missing(knowledge, settings, monkeypatch):
+    from repobrain_engine.hub.ask_pipeline import _ask_with_host_runner
+
+    settings.RB_HOST_MAX_CONTEXT_CHARS = 60_000
+    (knowledge / ".repobrain/agents/audit.md").write_text(" ")
+    monkeypatch.setattr(
+        "repobrain_engine.hub.host_runner.run_host_text_generation",
+        lambda **kw: '{"answer":"selected","sources":["audit.md"]}',
+    )
+
+    async def unexpected(**kwargs):
+        pytest.fail("All selected docs failed, no further call is permitted")
+
+    monkeypatch.setattr("repobrain_engine.hub.host_runner.run_host_runner", unexpected)
+    with pytest.raises(RuntimeError, match="audit"):
+        await _ask_with_host_runner(knowledge, "Where?", settings)
+
+
+@pytest.mark.asyncio
+async def test_host_router_error_propagates_without_exposing_diagnostics(knowledge, settings, monkeypatch, caplog):
+    from repobrain_engine.hub.ask_pipeline import _ask_with_host_runner
+    from repobrain_engine.hub.host_runner import HostRunnerError
+
+    settings.RB_HOST_MAX_CONTEXT_CHARS = 60_000
+    marker = "synthetic-host-detail"
+
+    def failed(**kwargs):
+        raise HostRunnerError(f"timeout Authorization: Bearer {marker}")
+
+    async def unexpected(**kwargs):
+        pytest.fail("A routing failure must not silently change the backend")
+
+    monkeypatch.setattr("repobrain_engine.hub.host_runner.run_host_text_generation", failed)
+    monkeypatch.setattr("repobrain_engine.hub.host_runner.run_host_runner", unexpected)
+    with pytest.raises(HostRunnerError, match="routing") as exc:
+        await _ask_with_host_runner(knowledge, "Where?", settings)
+    assert marker not in str(exc.value) + caplog.text

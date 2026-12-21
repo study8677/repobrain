@@ -3,13 +3,12 @@ from __future__ import annotations
 
 import json
 import subprocess
-from pathlib import Path
 
 import pytest
 
 from repobrain_engine.config import reset_settings
 from repobrain_engine.hub.contracts import RefreshStatus
-from repobrain_engine.hub.incremental import build_workspace_snapshot, save_snapshot
+from repobrain_engine.hub.incremental import build_workspace_snapshot
 from repobrain_engine.hub.refresh_lifecycle import generation_config, load_baseline, save_recovery
 from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
 from repobrain_engine.hub.storage import (
@@ -357,7 +356,7 @@ def test_credentials_are_not_persisted_in_recovery_metadata(project, monkeypatch
 async def test_root_level_code_full_build_has_valid_incremental_baseline(project, monkeypatch):
     from types import SimpleNamespace
     from agents import Runner
-    from repobrain_engine.hub import agents, refresh_pipeline as pipeline
+    from repobrain_engine.hub import agents
 
     (project / "entry.py").write_text("def main():\n    return 42\n")
     subprocess.run(["git", "add", "entry.py"], cwd=project, check=True)
@@ -373,10 +372,6 @@ async def test_root_level_code_full_build_has_valid_incremental_baseline(project
 
     monkeypatch.setattr(Runner, "run", analyze)
 
-    async def generate_map(*args):
-        return "# Module map\n"
-
-    monkeypatch.setattr(pipeline, "_generate_map_md", generate_map)
     assert (await refresh_pipeline(project)).overall_status == "success"
     snapshot = json.loads((knowledge_root(project) / "snapshot.json").read_text())
     assert any(group["module"] == "__workspace_root__" for group in snapshot["groups"].values())
@@ -393,7 +388,7 @@ async def test_full_refresh_rejects_colliding_module_docs_before_writing(project
 
     from agents import Runner
 
-    from repobrain_engine.hub import agents, refresh_pipeline as pipeline
+    from repobrain_engine.hub import agents
     from repobrain_engine.hub._utils import run_git
     from repobrain_engine.hub.refresh_result import format_refresh_result
 
@@ -411,11 +406,7 @@ async def test_full_refresh_rejects_colliding_module_docs_before_writing(project
             atomic_write_text(knowledge_root(project) / "modules/_git_insights.md", "# Git history\n")
         return SimpleNamespace(final_output="# Source knowledge\n")
 
-    async def generate_map(*args):
-        return "# Module map\n"
-
     monkeypatch.setattr(Runner, "run", analyze)
-    monkeypatch.setattr(pipeline, "_generate_map_md", generate_map)
 
     status = await refresh_pipeline(project, full=True)
 

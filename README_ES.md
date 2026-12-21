@@ -68,6 +68,20 @@ Un proyecto existente no necesita ejecutar primero `rb init` ni `rb-init`.
 
 ## Contexto local para agentes
 
+Con un manifiesto de confianza, el primer comando pide a los modelos configurados
+que analicen cada repositorio. El segundo consulta las conclusiones publicadas
+y el código actual de forma local.
+
+```bash
+rb-refresh --project shop.json --facts
+rb-context "¿Quién procesa el abono de un reembolso aprobado?" --project shop.json --impact
+```
+
+Para un solo repositorio, omite `--project shop.json`. Revisa el código citado,
+las condiciones y los límites de cobertura. Los enlaces entre servicios son
+indicios estáticos. La recuperación depende de los términos generados durante
+el análisis. Consulta la [evaluación de cambios](benchmarks/agent-context/README.md).
+
 Ejecuta `rb-context --anchor submitRefund` en un repositorio Git. El agente puede
 consultar varios repositorios y explorar relaciones HTTP, RPC y eventos sin
 invocar otro modelo. Consulta la [guía de proyectos en inglés](docs/en/AGENT_CONTEXT.md).

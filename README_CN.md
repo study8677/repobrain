@@ -64,6 +64,15 @@ Trae 等命令行工具可以作为后端，无需额外 API key；也支持 Ope
 
 ## 给编程 Agent 的本地检索
 
+单仓可以直接问一条业务规则适用于哪些入口。多仓可以从一个需求追到接口、事件、消费者和相关测试。第一次用可信项目清单建库时，配置好的模型会分析各仓。后续查询只读已有知识和当前源码。
+
+```bash
+rb-refresh --project shop.json --facts
+rb-context "退款通过后谁负责入账？" --project shop.json --impact
+```
+
+单仓省略两行里的 `--project shop.json`。结果会区分代码片段、模型解释、可能的跨仓关系和未覆盖范围。命中同名事件无法证明消息实际送达。参见[独立改码评测](benchmarks/agent-context/README.md)。
+
 安装 Engine 后即可运行 `rb-context --anchor submitRefund`。查询读取当前源码和已有索引，无需 API Key。外层模型可以一次检索多个独立 Git 仓库，追踪 HTTP、RPC 和消息事件，再按引用补读代码。关联仅代表静态证据。
 
 参见[多仓清单、影响分析与批量刷新](docs/zh/AGENT_CONTEXT.md)。

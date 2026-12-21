@@ -137,7 +137,7 @@ A: 知识中枢（`rb-ask`、`rb-refresh`、`rb report`、`rb log-decision`）�
 A: Python、TypeScript/JavaScript、Go、Rust、Java、Kotlin、Swift、C/C++、C#。扫描器使用统一的扩展名列表跨语言检测模块。
 
 **Q: 什么是结构化 facts？**
-A: 自 2026 年 4 月起，`rb-refresh` 为每个模块生成结构化 JSON 声明（claims），附带源码证据（文件路径 + 行范围）。`rb-ask` 在回答前先对照源码验证这些声明，降低幻觉率并提高可追溯性。
+A: `rb-refresh --facts` 会生成带源码位置的版本化结论。`context.v2` 查询会检查引用是否仍有效。模型解释仍可能有误，参见[使用范围与证据](AGENT_CONTEXT.md)。
 
 ## 🤝 贡献
 

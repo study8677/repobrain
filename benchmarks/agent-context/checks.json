@@ -1,0 +1,11 @@
+{
+  "single": [
+    {"path": "pickup/holds.py", "line": 6, "before": 172800, "after": 259200},
+    {"path": "pickup/display.py", "line": 4, "before": 48, "after": 72}
+  ],
+  "multi": [
+    {"path": "intake/routes.py", "line": 4, "before": "stocktake.closed.v2", "after": "stocktake.closed.v3"},
+    {"path": "catalog/consumer.py", "line": 2, "before": "stocktake.closed.v2", "after": "stocktake.closed.v3"},
+    {"path": "ledger/consumer.py", "line": 2, "before": "stocktake.closed.v2", "after": "stocktake.closed.v3"}
+  ]
+}

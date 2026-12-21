@@ -1,6 +1,7 @@
 """Selection and durable recovery metadata for automatic knowledge refresh."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
@@ -10,27 +11,74 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from repobrain_engine.config import Settings
 
+    from .contracts import RefreshStatus
+
 from repobrain_engine.hub.storage import (
     atomic_write_json,
+    atomic_write_text,
     control_root,
+    promote_generation,
     read_current_pointer,
+)
+
+from .generation_snapshot import (
+    GROUPING_VERSION,
+    _load_snapshot_from_root,
+    ensure_clean_worktree,
+    get_head_sha,
+    save_snapshot,
 )
 
 RECOVERY_SCHEMA_VERSION = 1
 
 
-def generation_config(settings: Settings | None = None) -> dict[str, object]:
+def _current_config(path: Path, pointer: dict) -> dict:
+    generation = str(pointer["generation"])
+    root = control_root(path) / "generations" / generation
+    if generation in (".", "..") or root.resolve() != root:
+        raise ValueError("Invalid knowledge generation path.")
+    config = read_json_object(root / "refresh_config.json")
+    if not config or not isinstance(config.get("scan_only"), bool):
+        raise ValueError("Missing or invalid knowledge configuration.")
+    return config
+
+
+def _protect_full_knowledge(path: Path) -> None:
+    """Scan-only must never displace model-generated knowledge, even with --full."""
+    pointer = read_current_pointer(path)
+    if pointer is not None:
+        if _current_config(path, pointer)["scan_only"]:
+            return
+    elif not any(
+        (control_root(path) / name).exists() for name in ("current.json", "map.md")
+    ):
+        return
+    raise ValueError(
+        "Refusing scan-only replacement of existing knowledge. "
+        "Run a model-backed refresh or exclude this repository."
+    )
+
+
+def scan_only_enabled(settings: Settings) -> bool:
+    """Use the same scan mode when fingerprinting, guarding and executing a build."""
+    raw = os.environ.get("RB_REFRESH_SCAN_ONLY")
+    if raw is None:
+        return bool(settings.RB_REFRESH_SCAN_ONLY)
+    return raw.lower().strip() in {"1", "true", "yes", "on", "y", "t"}
+
+
+def generation_config(
+    settings: Settings | None = None, *, grouping_version: str = GROUPING_VERSION,
+) -> dict[str, object]:
     """Fingerprint output-affecting settings without persisting credentials."""
     from repobrain_engine.config import get_settings
-    from repobrain_engine.hub.incremental import GROUPING_VERSION
 
     settings = settings if settings is not None else get_settings()
-    raw = os.environ.get("RB_REFRESH_SCAN_ONLY")
-    scan_only = bool(settings.RB_REFRESH_SCAN_ONLY) if raw is None else raw.lower().strip() in {"1", "true", "yes"}
+    scan_only = scan_only_enabled(settings)
     backend = "api" if settings.OPENAI_BASE_URL or settings.OPENAI_API_KEY else "host"
     values = {
         "schema_version": RECOVERY_SCHEMA_VERSION,
-        "grouping_version": GROUPING_VERSION,
+        "grouping_version": grouping_version,
         "scan_only": scan_only,
         "backend": backend,
         "model": settings.OPENAI_MODEL if backend == "api" else settings.RB_HOST_MODEL,
@@ -46,6 +94,11 @@ def generation_config(settings: Settings | None = None) -> dict[str, object]:
             "RB_REASONING_EFFORT",
         )},
     }
+    if not scan_only:
+        from .group_facts import FACTS_VERSION, facts_enabled
+
+        if facts_enabled(settings):
+            values["facts_version"] = FACTS_VERSION
     # Preserve existing fingerprints when compact generation is disabled.
     if not scan_only and settings.RB_MODULE_DOC_TARGET_CHARS:
         from repobrain_engine.hub.agents import _COMPACT_MODULE_TEMPLATE
@@ -58,7 +111,7 @@ def generation_config(settings: Settings | None = None) -> dict[str, object]:
     # Only the fingerprint and generation kind are written: command templates
     # can themselves contain credentials, so do not persist the raw values.
     return {"schema_version": RECOVERY_SCHEMA_VERSION, "fingerprint": fingerprint,
-            "scan_only": scan_only, "grouping_version": GROUPING_VERSION}
+            "scan_only": scan_only, "grouping_version": grouping_version}
 
 
 def read_json_object(path: Path) -> dict[str, object] | None:
@@ -101,7 +154,6 @@ def load_baseline(
     check_fingerprint: bool = True,
 ) -> tuple[dict | None, dict | None]:
     """Distinguish absent/scan-only knowledge from a damaged active generation."""
-    from repobrain_engine.hub.incremental import _load_snapshot_from_root
 
     pointer = pointer if pointer is not None else read_current_pointer(workspace)
     pointer_path = control_root(workspace) / "current.json"
@@ -148,6 +200,11 @@ def load_baseline(
             return None, None
     if snapshot.get("grouping_version") != config["grouping_version"]:
         return None, None
+    if check_fingerprint and (health.stages.get("facts") == "success" or "facts_digest" in snapshot):
+        from .group_facts import validate_facts_index
+
+        if not validate_facts_index(root, snapshot):
+            raise RuntimeError("Knowledge facts index is damaged. Run `rb-refresh --full` to rebuild it.")
     if not config["scan_only"]:
         stages = status.get("stages", {})
         if (
@@ -181,7 +238,6 @@ def find_recovery(workspace: Path, *, target_head: str,
                   baseline_generation: str | None, config: dict[str, object]) -> tuple[Path, str] | None:
     """Find the newest safe task; old or corrupt journals are never reused."""
     from repobrain_engine.hub.contracts import ImpactPlan
-    from repobrain_engine.hub.incremental import _load_snapshot_from_root
 
     generations = control_root(workspace) / "generations"
     if not generations.is_dir():
@@ -215,7 +271,6 @@ def find_recovery(workspace: Path, *, target_head: str,
 
 def ensure_publishable(workspace: Path, root: Path, target_head: str) -> None:
     """Require a readable generation and unchanged sources before switching readers."""
-    from repobrain_engine.hub.incremental import ensure_clean_worktree, get_head_sha
 
     try:
         config = read_json_object(root / "refresh_config.json")
@@ -232,3 +287,47 @@ def ensure_publishable(workspace: Path, root: Path, target_head: str) -> None:
         record["invalidated"] = True
         atomic_write_json(root / "resume.json", record)
         raise
+
+
+def publish_candidate(
+    workspace: Path,
+    root: Path,
+    snapshot: dict,
+    status: RefreshStatus,
+    config: dict[str, object],
+) -> None:
+    """Validate and publish a prepared candidate, with the generation pinned."""
+    from .refresh_state import _write_refresh_status, fail_candidate
+
+    target = str(snapshot["head_sha"])
+    stage = "publication"
+    try:
+        if status.failures or status.overall_status != "success":
+            raise RuntimeError("Cannot publish incomplete refresh work.")
+        if not config["scan_only"]:
+            from .group_facts import facts_enabled, finalize_facts
+
+            if facts_enabled():
+                stage = "facts"
+                finalize_facts(workspace, root, snapshot, status)
+                save_snapshot(root, snapshot)
+                status.stages[stage] = "success"
+                stage = "publication"
+
+        atomic_write_json(root / "refresh_config.json", config)
+        _write_refresh_status(root, status)
+        ensure_publishable(workspace, root, target)
+        atomic_write_text(root / ".last_refresh_sha", target)
+        promote_generation(
+            workspace,
+            generation=root.name,
+            head_sha=target,
+            merkle_root=str(snapshot.get("merkle_root", "")),
+        )
+    except (Exception, asyncio.CancelledError) as exc:
+        # A maintenance or diagnostic error after the atomic pointer switch
+        # must not corrupt an already published generation.
+        if (read_current_pointer(workspace) or {}).get("generation") != root.name:
+            fail_candidate(root, status, stage, exc)
+        raise
+    (root / "resume.json").unlink(missing_ok=True)

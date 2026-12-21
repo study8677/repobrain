@@ -6,6 +6,7 @@ This file is a quick index, not a behavioral rulebook.
 - `AGENTS.md` is the single source of truth for agent behavior.
 
 ## Source Evidence
+- `rb-context "task description" --impact` reads published analysis and current source locally. Check coverage and limitations.
 - `rb-context --anchor "$symbol"` looks up a code identifier.
   Multiple anchors can share one query.
 - A workspace-local `.repobrain/project.json` or an explicitly trusted

@@ -97,15 +97,17 @@ async def test_provider_failover_is_task_scoped_and_does_not_mutate_env(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_generate_map_md_respects_api_concurrency_limit(tmp_path, monkeypatch) -> None:
-    import agents
+async def test_full_build_respects_api_concurrency_limit(tmp_path, monkeypatch, commit_workspace) -> None:
+    from agents import Runner
+    from repobrain_engine.config import use_workspace_settings
+    from repobrain_engine.hub import agents
+    from repobrain_engine.hub.storage import atomic_write_text, knowledge_root
 
-    agents_dir = tmp_path / ".repobrain" / "agents"
-    agents_dir.mkdir(parents=True)
     for i in range(6):
-        (agents_dir / f"mod{i}.md").write_text(f"# Mod {i}\n" + ("x" * 200), encoding="utf-8")
-
-    monkeypatch.setenv("RB_MAP_BATCH_CHARS", "250")
+        atomic_write_text(tmp_path / f"mod{i}/entry.py", "value = 42\n")
+    commit_workspace(tmp_path)
+    monkeypatch.setattr(agents, "create_model", lambda _: "test-model")
+    monkeypatch.setenv("RB_REFRESH_SCAN_ONLY", "0")
     monkeypatch.setenv("RB_API_CONCURRENCY", "2")
     monkeypatch.setenv("RB_REFRESH_RETRY_COUNT", "0")
 
@@ -118,12 +120,17 @@ async def test_generate_map_md_respects_api_concurrency_limit(tmp_path, monkeypa
         max_in_flight = max(max_in_flight, in_flight)
         await asyncio.sleep(0.02)
         in_flight -= 1
-        return SimpleNamespace(final_output="# Module Map\n\n## mod\nSummary\n")
+        if agent.name == "RefreshGitAgent":
+            atomic_write_text(knowledge_root(tmp_path) / "modules/_git_insights.md", "# Git")
+        assert agent.name != "MapAgent"
+        return SimpleNamespace(final_output="# Summary")
 
-    monkeypatch.setattr(agents.Runner, "run", fake_run)
-    result = await refresh_pipeline._generate_map_md(tmp_path, "test-model")
-    assert "## mod" in result
-    assert max_in_flight <= 2
+    monkeypatch.setattr(Runner, "run", fake_run)
+    with use_workspace_settings(tmp_path):
+        result = await refresh_pipeline.refresh_pipeline(tmp_path)
+    assert result.overall_status == "success"
+    assert (knowledge_root(tmp_path) / "map.md").read_text(encoding="utf-8").count("## mod") == 6
+    assert max_in_flight == 2
 
 
 def test_redact_secrets_handles_whitespace_env_secret(monkeypatch) -> None:

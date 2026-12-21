@@ -1,15 +1,21 @@
 """Refresh status, token usage, failure aggregation, and resume state helpers."""
 from __future__ import annotations
 
+import asyncio
 import json
+import time
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
 
 from repobrain_engine.hub.contracts import (
     FailureRecord,
     RefreshStatus,
     TokenUsage,
 )
-from repobrain_engine.hub.storage import atomic_write_text
+from repobrain_engine.hub.storage import atomic_write_json
+
+from ._utils import redact_secrets
 
 
 def _extract_result_usage(result: object) -> tuple[int, int, int, int]:
@@ -41,21 +47,17 @@ def _extract_result_usage(result: object) -> tuple[int, int, int, int]:
 def _record_stage_usage(status: RefreshStatus, stage: str, result: object) -> None:
     """Accumulate LLM token usage for *stage* and the overall refresh run."""
     requests, input_tokens, output_tokens, total_tokens = _extract_result_usage(result)
-    if requests == 0 and total_tokens == 0 and input_tokens == 0 and output_tokens == 0:
-        return
-    status.token_usage.add(
-        requests=requests,
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        total_tokens=total_tokens,
-    )
     stage_bucket = status.stage_token_usage.setdefault(stage, TokenUsage())
-    stage_bucket.add(
-        requests=requests,
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        total_tokens=total_tokens,
-    )
+    for usage in (stage_bucket, status.token_usage):
+        usage.attempts += 1
+        if total_tokens == 0:
+            usage.unmetered_attempts += 1
+        usage.add(
+            requests=requests,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            total_tokens=total_tokens,
+        )
 
 
 def _mark_stage_failure(
@@ -71,7 +73,7 @@ def _mark_stage_failure(
     status.failures.append(
         FailureRecord(
             stage=stage,
-            reason=reason,
+            reason=redact_secrets(reason),
         )
     )
 
@@ -91,7 +93,7 @@ def _mark_module_failure(
             stage="module_docs",
             module=module,
             group=group_name,
-            reason=reason,
+            reason=redact_secrets(reason),
         )
     )
 
@@ -140,10 +142,55 @@ def _aggregate_states(
 def _write_refresh_status(rb_dir: Path, status: RefreshStatus) -> None:
     """Persist refresh status to ``.repobrain/status.json``."""
     status_path = rb_dir / "status.json"
-    atomic_write_text(
-        status_path,
-        json.dumps(status.model_dump(mode="json"), ensure_ascii=False, indent=2),
-    )
+    for failure in status.failures:
+        failure.reason = redact_secrets(failure.reason)
+    status.warnings = [redact_secrets(warning) for warning in status.warnings]
+    atomic_write_json(status_path, status.model_dump(mode="json"))
+
+
+def failure_reason(error: BaseException) -> str:
+    """Include the failure type even when a timeout or cancellation has no message."""
+    detail = redact_secrets(error).strip()
+    return f"{type(error).__name__}: {detail}" if detail else type(error).__name__
+
+
+def fail_candidate(root: Path, status: RefreshStatus, stage: str, error: BaseException) -> None:
+    """Save the failure while retaining successful group and artifact checkpoints."""
+    status.overall_status = "failed"
+    if status.stages.get(stage) != "failed" or not status.failures:
+        _mark_stage_failure(status, stage, failure_reason(error), partial=False)
+    _write_refresh_status(root, status)
+
+
+@contextmanager
+def refresh_stage(
+    root: Path,
+    status: RefreshStatus,
+    stage: str,
+    *,
+    success: str = "success",
+    collect_failure: bool = False,
+) -> Iterator[None]:
+    """Record stage progress and timing, including raised errors and cancellations.
+
+    Only independent full-build stages collect failures to allow peers to
+    finish. Propagate cancellation and all errors from dependent stages.
+    """
+    started = time.monotonic()
+    status.stages[stage] = "partial"
+    try:
+        yield
+    except (Exception, asyncio.CancelledError) as exc:
+        status.overall_status = "failed"
+        _mark_stage_failure(status, stage, failure_reason(exc), partial=False)
+        if not collect_failure or isinstance(exc, asyncio.CancelledError):
+            raise
+    else:
+        if status.stages.get(stage) == "partial":
+            status.stages[stage] = success
+    finally:
+        status.stage_durations_seconds[stage] = round(time.monotonic() - started, 3)
+        _write_refresh_status(root, status)
 
 
 def _load_previous_refresh_status(rb_dir: Path) -> dict[str, object]:
@@ -151,7 +198,7 @@ def _load_previous_refresh_status(rb_dir: Path) -> dict[str, object]:
     status_path = rb_dir / "status.json"
     try:
         payload = json.loads(status_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, TypeError):
+    except (OSError, ValueError, TypeError):
         return {}
     if not isinstance(payload, dict):
         return {}
@@ -180,7 +227,7 @@ def _refresh_artifact_valid(path: Path, *, allow_empty: bool = False) -> bool:
 
 def _agent_md_path(agents_dir: Path, module: str, group_name: str, group_count: int) -> Path:
     """Keep document layout stable when only some groups need to resume."""
-    from repobrain_engine.hub.incremental import _artifact_path
+    from .generation_snapshot import _artifact_path
 
     return agents_dir.parent / _artifact_path(module, group_name, group_count)
 
@@ -239,6 +286,8 @@ def _filter_completed_groups_for_head(
     if not current_sha or not previous_status:
         return module_entries
 
+    from .group_facts import validate_group_document
+
     filtered_entries: list = []
     for module, group_entries in module_entries:
         remaining_groups: list = []
@@ -249,7 +298,7 @@ def _filter_completed_groups_for_head(
                 module,
                 group_name,
                 current_sha,
-            ) and _refresh_artifact_valid(_agent_md_path(agents_dir, module, group_name, len(group_entries))):
+            ) and validate_group_document(_agent_md_path(agents_dir, module, group_name, len(group_entries))):
                 skipped_groups += 1
                 _mark_group_completion(
                     refresh_status,

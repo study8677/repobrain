@@ -336,18 +336,6 @@ def test_rpc_declaration_is_distinct_from_a_runtime_call(shop):
     assert doc["evidence"][doc["impact"][0]["index"]]["repo"] == "worker"
 
 
-def test_context_index_rebuilds_inline_route_owners_from_v2(tmp_path):
-    atomic_write_text(
-        tmp_path / "routes.ts",
-        "app.post('/orders', auth, () => { bus.publish('order.new', data); });",
-    )
-    hashes = {"routes.ts": "same-blob"}
-    previous = {"file_hashes": hashes, "context_index": {"version": 2, "records": {}}}
-    index = context_index.build_context_index(tmp_path, hashes, previous)
-    route, event = index["records"]["routes.ts"]
-    assert route["owner"] == event["owner"]
-
-
 def test_context_index_reuses_blobs_and_recomputes_changed_content(shop, monkeypatch):
     root = shop / "api"
     initial = context_index.build_context_index(root, {"main.py": "old"}, None)

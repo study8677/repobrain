@@ -2,6 +2,32 @@
 
 La instalación, configuración del backend y plantillas de CLI locales (incluido Trae) están en [INSTALL.md](../../INSTALL.md). Esta página describe los comandos después de instalar.
 
+## Contexto local y análisis opcional
+
+En un repositorio, ejecuta `rb-refresh --facts` para analizar el código con
+el modelo configurado. Las reglas de negocio reciben una segunda revisión.
+Repite el comando para actualizar o reanudar. También puedes configurar
+`RB_CONTEXT_FACTS=1`. Cambiar de modo puede exigir una reconstrucción.
+Para un índice sin modelo usa solo `--scan-only`.
+
+```bash
+rb-refresh --project shop.json --facts
+rb-context "¿Quién recibe el evento de reembolso?" --project shop.json --impact
+```
+
+Una pregunta posicional activa `context.v2` localmente. Las consultas con
+opciones conservan `context.v1` salvo que indiques `--schema context.v2`.
+En MCP usa `get_context` con `schema="context.v2"`. Consulta `coverage`,
+`claims`, `checks`, `limitations` y las omisiones. Usa `--cursor` con el valor
+de `continuations` y el mismo alcance para obtener más datos. Las explicaciones
+del modelo requieren comprobación en el código.
+
+`rb-ask "pregunta" --project shop.json --repo api --repo worker` envía
+explícitamente la evidencia seleccionada al modelo del espacio de trabajo
+que invoca el comando. El host se inicia en un directorio vacío. Usa comandos
+de confianza disponibles en PATH o con ruta absoluta.
+Consulta [la guía de proyectos](../en/AGENT_CONTEXT.md).
+
 ## Actualizar y preguntar
 
 Ejecuta estos comandos en la raíz del proyecto:
@@ -96,7 +122,7 @@ Los hallazgos se escriben en `.repobrain/memory/reports.md` y las decisiones en 
 rb doctor --workspace /path/to/project
 ```
 
-Doctor comprueba la disponibilidad del Engine, configuración, conectividad del proveedor, estado del conocimiento y ubicación de logs. No genera conocimiento. Su cobertura para runners locales generic es limitada; comprueba también el login y la configuración del propio CLI. Consulta [Troubleshooting (inglés)](../en/TROUBLESHOOTING.md) para problemas de instalación y sesión.
+Doctor comprueba la instalación, la selección de backend y el conocimiento sin conexión. Usa `rb doctor --check-provider` para probar el backend de preguntas. La prueba de la API puede enviar la credencial configurada. Codex comprueba la sesión y los comandos genéricos no se ejecutan. Consulta [Troubleshooting](../en/TROUBLESHOOTING.md).
 
 ## Exponer RepoBrain como servidor MCP
 

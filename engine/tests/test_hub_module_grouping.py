@@ -16,10 +16,10 @@ from repobrain_engine.hub.scanner import detect_modules, resolve_module_path
 
 
 def test_module_doc_path_check_reports_colliding_groups(tmp_path: Path) -> None:
-    from repobrain_engine.hub.refresh_pipeline import _check_module_doc_paths
+    from repobrain_engine.hub.generation_snapshot import check_group_paths
 
     with pytest.raises(ValueError) as error:
-        _check_module_doc_paths(tmp_path / "agents", {"用户": ["users"], "订单": ["orders"]})
+        check_group_paths({"用户": ["users"], "订单": ["orders"]})
 
     message = str(error.value)
     assert "用户" in message and "users" in message
@@ -28,9 +28,9 @@ def test_module_doc_path_check_reports_colliding_groups(tmp_path: Path) -> None:
 
 
 def test_module_doc_path_check_accepts_distinct_paths(tmp_path: Path) -> None:
-    from repobrain_engine.hub.refresh_pipeline import _check_module_doc_paths
+    from repobrain_engine.hub.generation_snapshot import check_group_paths
 
-    _check_module_doc_paths(tmp_path / "agents", {"users": ["api"], "orders": ["api", "models"]})
+    check_group_paths({"users": ["api"], "orders": ["api", "models"]})
 
 
 @pytest.mark.parametrize(
@@ -213,7 +213,7 @@ def test_group_files_disambiguates_identical_directory_names(tmp_path: Path) -> 
     both chunked to a group named ``views``, so their document paths
     collided and the refresh preflight check stopped the whole refresh.
     """
-    from repobrain_engine.hub.refresh_pipeline import _check_module_doc_paths
+    from repobrain_engine.hub.generation_snapshot import check_group_paths
 
     for side in ("north", "south"):
         _write_text(
@@ -229,7 +229,7 @@ def test_group_files_disambiguates_identical_directory_names(tmp_path: Path) -> 
     assert "views" in names
     assert any(name.endswith("_views") for name in names)
     # The preflight guard stays in place and now passes.
-    _check_module_doc_paths(tmp_path / "agents", {"shop": names})
+    check_group_paths({"shop": names})
 
 
 def test_resolve_module_path_handles_underscore_parent_names(tmp_path: Path) -> None:

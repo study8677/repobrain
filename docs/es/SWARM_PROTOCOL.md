@@ -74,7 +74,7 @@ Cuando no hay API key configurada (`RB_HOST_RUNNER` establecido en `codex` o `ge
 
 **Importante:** El modo host-runner para refresh es de turno único solamente. No usa la cadena completa de handoff de tres agentes.
 
-## 💬 Ask Swarm: Enrutador de Módulos Dinámico
+## Respuestas anteriores de un solo repositorio
 
 Cuando ejecutas `rb-ask "pregunta"`, el Ask Swarm enruta tu pregunta al agente del módulo relevante y devuelve una respuesta con rutas de archivo y números de línea.
 
@@ -121,7 +121,7 @@ Cada módulo obtiene su propio agente con:
 - Herramientas para explorar código (read_file, search_code, etc.)
 - Capacidad de pasar el control a otros ModuleAgents para información entre módulos
 
-Los ModuleAgents se crean dinámicamente en el camino de swarm heredado (un agente por módulo detectado). Cuando existen artefactos estructurados, el pipeline ask usa `_ask_with_agent_md` en su lugar, que enruta directamente vía `map.md` sin construir el swarm completo.
+El flujo anterior crea un ModuleAgent por módulo. Las generaciones anteriores usan el mapa para elegir documentos.
 
 #### 📜 GitAgent
 **Responsabilidad:** Historial de Git y análisis de cambios
@@ -138,31 +138,17 @@ Maneja preguntas sobre:
 - **Pipeline:** `engine/repobrain_engine/hub/ask_pipeline.py`
 - **Conocimiento:** Lee del directorio de generación apuntado por `.repobrain/current.json`
 
-### Modo Host-Runner (Sin Enrutamiento Multi-Agente)
+### Evidencia y selección de documentos
 
-Cuando `RB_HOST_RUNNER` está configurado (`codex` o `generic`), Ask usa `_ask_with_host_runner` exclusivamente:
-- **Invocación CLI local única** con contexto del proyecto y pregunta
-- **No** construye Router/ModuleAgent/GitAgent ni realiza handoffs multi-agente
-- Devuelve respuesta directa del CLI local (sin orquestación de swarm)
+Cuando hay un índice de afirmaciones publicado, el host y la API utilizan
+la misma evidencia `context.v2`. Los datos obsoletos o ausentes se indican
+explícitamente. Una consulta de proyecto envía solo la evidencia seleccionada
+al modelo del espacio de trabajo que la inicia.
 
-Los usuarios del modo sin API key deben entender que reciben una respuesta local de turno único, no la colaboración completa Router-Worker.
-
-### Estrategia de Fallback
-
-El pipeline de ask implementa un mecanismo de fallback sensible al contexto:
-
-**Cuando `RB_HOST_RUNNER` está configurado** (codex o generic):
-- Usa `_ask_with_host_runner` exclusivamente
-- No construye Router/ModuleAgent/GitAgent
-- Invocación CLI local única sin enrutamiento multi-agente
-
-**Flujo ask estándar basado en API:**
-1. **`_ask_with_structured_facts`** (cuando `.repobrain/map.md` y `agents/*.md` existen):
-   - Primero intenta `_ask_with_agent_md` — Enruta vía map.md al conocimiento de agent.md
-   - Recurre a `_ask_with_legacy_facts` dentro de la misma llamada — Usa `*.facts.json` heredado si está disponible
-2. **`_ask_with_legacy_swarm`** — Fallback final cuando los artefactos estructurados no devuelven respuesta
-
-Esto asegura que la funcionalidad ask permanezca disponible incluso si la base de conocimiento está parcialmente generada o usa formatos antiguos.
+Las generaciones anteriores conservan la ruta del inventario de documentos
+y el mapa de módulos. Se informa de documentos ilegibles o recortados. Si
+no hay un documento relevante, se puede revisar el proyecto directamente.
+Los errores del modelo se comunican al usuario.
 
 Para preguntas entre módulos en la ruta `map.md` / `agents/*.md`, los Reader
 Agents trabajan en paralelo y un Synthesizer combina sus hallazgos. Si un lector
@@ -172,9 +158,7 @@ La respuesta explícita `(not relevant)` no cuenta como un fallo. Si la síntesi
 falla o devuelve una salida vacía, se devuelven todas las respuestas útiles en
 orden de enrutamiento y documento, con sus módulos y referencias originales,
 indicando que los hallazgos no se han conciliado. Este fallback no realiza otra
-llamada al modelo. Si ningún lector aporta resultados útiles, se mantiene la
-cadena de fallback existente. Repite la pregunta para recuperar las respuestas
-faltantes; esto es distinto de una base de conocimiento que necesita refrescarse.
+llamada al modelo. Si fallan todos los lectores, se devuelve un error. Si todos indican que el contenido no es pertinente, se puede revisar el código.
 
 ## 🔧 Configuración y Extensión
 

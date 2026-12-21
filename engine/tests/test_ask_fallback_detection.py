@@ -92,12 +92,6 @@ async def test_refresh_failed_group_does_not_write_fake_placeholder_doc(tmp_path
     monkeypatch.setattr(scanner, "render_knowledge_graph_markdown", lambda g: "# Graph\n")
     monkeypatch.setattr(scanner, "render_knowledge_graph_mermaid", lambda g: "graph TD\n")
     monkeypatch.setattr(refresh_mod, "_get_head_sha", lambda ws: "head-1")
-    monkeypatch.setattr(refresh_mod, "_build_module_registry_entries", lambda *args: [])
-
-    async def fake_map(*args, **kwargs):
-        return "# Module Map\n"
-
-    monkeypatch.setattr(refresh_mod, "_generate_map_md", fake_map)
 
     async def run(curr_agent, *args, **kwargs):
         if curr_agent.name == "RefreshModule_src_core":

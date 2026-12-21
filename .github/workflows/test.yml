@@ -31,6 +31,9 @@ jobs:
       - name: Run engine tests
         run: pytest engine/tests/
 
+      - name: Check offline evidence and scoring fixtures
+        run: pytest benchmarks/agent-context/test_benchmark.py benchmarks/context-scaling/test_scaling.py
+
       - name: Verify engine entrypoints
         run: |
           rb-context --help

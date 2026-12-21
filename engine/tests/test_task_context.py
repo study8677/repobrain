@@ -1,0 +1,372 @@
+"""Acceptance cases for task-driven, read-only context across independent histories."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from repobrain_engine.config import use_workspace_settings
+from repobrain_engine.hub.context_pipeline import query_context, _size
+from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
+from repobrain_engine.hub.storage import (
+    atomic_write_json,
+    atomic_write_text,
+    knowledge_root,
+    read_current_pointer,
+)
+
+
+QUESTION = "退款通过后谁负责入账？"
+
+
+def _claim(file, symbol, start, end, quote, statement, terms, kind="contract"):
+    return dict(
+        file=file,
+        symbol=symbol,
+        start_line=start,
+        end_line=end,
+        quote=quote,
+        statement=statement,
+        kind=kind,
+        terms=terms,
+    )
+
+
+async def _build(root, claims, monkeypatch):
+    from agents import Runner
+    from repobrain_engine.hub import agents
+
+    async def run(agent, *args, **kwargs):
+        result = "# conventions"
+        if agent.name.startswith("RefreshModule_"):
+            assert "start_line" in agent.instructions
+            result = json.dumps({"claims": claims}, ensure_ascii=False)
+        elif agent.name == "ClaimReviewer":
+            result = '{"supported":[0],"rejected":[]}'
+        elif agent.name == "RefreshGitAgent":
+            atomic_write_text(knowledge_root(root) / "modules/_git_insights.md", "# History")
+        return SimpleNamespace(final_output=result)
+
+    with monkeypatch.context() as m:
+        m.setenv("RB_CONTEXT_FACTS", "1")
+        m.setenv("RB_REFRESH_SCAN_ONLY", "0")
+        m.setenv("RB_HOST_RUNNER", "")
+        m.setenv("OPENAI_API_KEY", "local-test")
+        m.setenv("OPENAI_BASE_URL", "")
+        m.setattr(Runner, "run", run)
+        m.setattr(agents, "create_model", lambda _: "test-model")
+        with use_workspace_settings(root):
+            result = await refresh_pipeline(root)
+            assert result.overall_status == "success", result.failures
+            assert (await refresh_pipeline(root)).mode == "noop"
+
+
+def _query(workspace, **options):
+    return query_context(workspace, schema="context.v2", **options)
+
+
+@pytest.fixture
+def members(tmp_path, commit_workspace):
+    code = {
+        "web": (
+            "entry.ts",
+            "export function submitRefund() {\n return fetch('/v2/refund', {method:'POST'});\n}\n",
+        ),
+        "api": (
+            "main.py",
+            "@app.post('/v2/refund')\ndef issue_refund():\n    publish('refund.approved.v2', order)\n",
+        ),
+        "worker": (
+            "main.py",
+            "@bus.subscribe('refund.approved.v2')\ndef credit():\n    gateway.credit(order)\n",
+        ),
+        "legacy": ("main.py", "@bus.subscribe('refund.approved.v1')\ndef credit():\n    pass\n"),
+    }
+    for name, (file, text) in code.items():
+        atomic_write_text(tmp_path / name / file, text)
+        commit_workspace(tmp_path / name)
+    atomic_write_json(
+        tmp_path / ".repobrain/project.json",
+        {
+            "project": "shop",
+            "members": [{"id": name, "root": name} for name in code],
+        },
+    )
+    return tmp_path
+
+
+@pytest.mark.asyncio
+async def test_model_knowledge_routes_unhinted_business_question_and_respects_scope(
+    members, monkeypatch
+):
+    before = _query(members, task=QUESTION)
+    assert before["evidence"] == [] and before["coverage"]["analysis"]["absent"] == 4
+    await _build(
+        members / "api",
+        [
+            _claim(
+                "main.py",
+                "issue_refund",
+                1,
+                3,
+                "publish(",
+                "issue_refund publishes approval v2.",
+                ["退款通过", "发布事件"],
+            )
+        ],
+        monkeypatch,
+    )
+    await _build(
+        members / "worker",
+        [
+            _claim(
+                "main.py",
+                "credit",
+                1,
+                3,
+                "gateway.credit(order)",
+                "credit calls the gateway.",
+                ["退款入账", "入账", "退款通过"],
+            )
+        ],
+        monkeypatch,
+    )
+    await _build(
+        members / "legacy",
+        [
+            _claim(
+                "main.py",
+                "credit",
+                1,
+                3,
+                "credit()",
+                "credit is a placeholder for v1 only.",
+                ["旧版入账", "历史退款"],
+            )
+        ],
+        monkeypatch,
+    )
+    pointers = {d: read_current_pointer(members / d) for d in ("api", "worker", "legacy")}
+    from agents import Runner
+
+    monkeypatch.setattr(Runner, "run", lambda *a, **kw: pytest.fail("context called a model"))
+    doc = _query(members, task=QUESTION, impact=True)
+    assert doc["schema"] == "context.v2" and not doc["partial"]
+    assert _size(doc) <= 6000
+    assert {row["key"] for row in doc["links"]} == {"POST /v2/refund", "refund.approved.v2"}
+    assert all(row["confidence"] == "candidate" for row in doc["links"])
+    assert {doc["evidence"][x["index"]]["repo"] for x in doc["impact"]} == {"web", "worker"}
+    assert any(doc["evidence"][c["index"]]["repo"] == "worker" for c in doc["claims"])
+    assert all(c["support"] == "source_located" for c in doc["claims"])
+    assert "legacy" not in {doc["evidence"][c["index"]]["repo"] for c in doc["checks"]}
+    assert pointers == {d: read_current_pointer(members / d) for d in pointers}
+    restricted = _query(members, task=QUESTION, repos=["worker"])
+    assert {r["repo"] for r in restricted["evidence"]} == {"worker"}
+    assert "issue_refund" not in json.dumps(restricted)
+    assert not restricted["links"]
+
+    path = members / "worker/main.py"
+    atomic_write_text(path, path.read_text(encoding="utf-8").replace(".v2", ".v3"))
+    edited = _query(members, task=QUESTION, impact=True)
+    assert "refund.approved.v2" not in {row["key"] for row in edited["links"]}
+    assert "credit calls the gateway" not in json.dumps(edited)
+    assert edited["coverage"]["analysis"]["stale"] == 1
+    assert any("stale" in s.lower() for s in edited["limitations"])
+    assert not (members / "web/.repobrain").exists()
+
+
+@pytest.mark.asyncio
+async def test_single_repository_rule_carries_conditions_exceptions_and_fresh_lines(
+    tmp_path, commit_workspace, monkeypatch
+):
+    file = tmp_path / "policy.py"
+    atomic_write_text(file, "def allow(mode):\n    if mode == 'manual': return True\n    return False\n")
+    commit_workspace(tmp_path)
+    claim = _claim(
+        "policy.py",
+        "allow",
+        1,
+        3,
+        "mode == 'manual'",
+        "allow permits manual writes.",
+        ["手工修改", "写入策略"],
+        "rule",
+    )
+    claim.update(condition="mode == manual", exceptions=["automatic not covered"])
+    await _build(tmp_path, [claim], monkeypatch)
+    doc = _query(tmp_path, task="手工修改有什么限制？")
+    (rule,) = doc["claims"]
+    assert rule["condition"] == "mode == manual"
+    assert rule["exceptions"] == ["automatic not covered"]
+    assert rule["reviewed"] is True
+    assert doc["evidence"][rule["index"]]["lines"] == [1, 3]
+    assert doc["checks"] and all(c["kind"] != "test" for c in doc["checks"])
+    assert "verified" not in rule["support"]
+    root = knowledge_root(tmp_path)
+    original = (root / "facts.json").read_bytes()
+    atomic_write_text(file, "def allow(mode): return False\n")
+    stale = _query(tmp_path, task="手工修改有什么限制？")
+    assert not stale["claims"]
+    assert "manual writes" not in json.dumps(stale)
+    assert (root / "facts.json").read_bytes() == original
+    atomic_write_json(root / "facts.json", {"groups": {}})
+    broken = _query(tmp_path, anchors=["allow"])
+    assert broken["evidence"] and not broken["claims"]
+    assert broken["coverage"]["analysis"]["invalid"] == 1
+    assert broken["limitations"]
+
+
+def test_member_pagination_is_bounded_and_bound_to_query_and_versions(members):
+    doc = _query(members, anchors=["submitRefund"], budget=1800)
+    assert _size(doc) <= 1800
+    cursor = doc["continuations"]["repos"]
+    page = _query(members, anchors=["submitRefund"], budget=1800, cursor=cursor)
+    assert _size(page) <= 1800
+    assert {r["id"] for r in page["repos"]} == {"web", "api", "worker", "legacy"}
+    with pytest.raises(ValueError, match="continuation"):
+        _query(members, anchors=["submitRefund"], repos=["web"], cursor=cursor)
+    with pytest.raises(ValueError, match="continuation"):
+        _query(members, anchors=["different"], cursor=cursor)
+    atomic_write_text(members / "web/entry.ts", "// changed\n")
+    with pytest.raises(ValueError, match="continuation"):
+        _query(members, anchors=["submitRefund"], cursor=cursor)
+
+
+def test_frequent_literal_only_materializes_the_current_page(tmp_path, commit_workspace, monkeypatch):
+    from repobrain_engine.hub.context_index import Checkout
+
+    atomic_write_text(tmp_path / "many.py", "# recurring_name\n" * 6000)
+    commit_workspace(tmp_path)
+    calls = []
+    original = Checkout.reference
+
+    def record(self, path, start, end):
+        calls.append((start, end))
+        return original(self, path, start, end)
+
+    monkeypatch.setattr(Checkout, "reference", record)
+    opts = {"anchors": ["recurring_name"], "budget": 2200}
+    first = _query(tmp_path, **opts)
+    assert first["matches"] == 2000
+    assert len(calls) <= len(first["evidence"]) + 1
+    calls.clear()
+    second = _query(tmp_path, cursor=first["continuations"]["evidence"], **opts)
+    assert second["matches"] == 2000 and len(calls) <= len(second["evidence"]) + 1
+    assert first["evidence"][-1]["lines"][1] < second["evidence"][0]["lines"][0]
+
+
+def test_v2_scope_missing_checkout_and_limits_are_visible(members):
+    (members / "worker").rename(members / "offline")
+    doc = _query(members, task="issue_refund", impact=True)
+    assert doc["partial"] and doc["coverage"]["inspected"] == 3
+    assert any(r["id"] == "worker" and r["state"] == "unavailable" for r in doc["repos"])
+    assert any("worker" in item for item in doc["limitations"])
+    with pytest.raises(ValueError, match="Budget"):
+        _query(members, task="issue_refund", budget=512)
+
+
+@pytest.mark.asyncio
+async def test_unhinted_rule_also_finds_current_test_call_without_claiming_coverage(
+    tmp_path, commit_workspace, monkeypatch
+):
+    atomic_write_text(tmp_path / "policy.py", "def allow(mode):\n    return mode == 'manual'\n")
+    commit_workspace(tmp_path)
+    await _build(
+        tmp_path,
+        [
+            _claim(
+                "policy.py",
+                "allow",
+                1,
+                2,
+                "mode == 'manual'",
+                "allow checks the mode.",
+                ["准入规则"],
+                "rule",
+            )
+        ],
+        monkeypatch,
+    )
+    task = "准入规则"
+    before = _query(tmp_path, task=task)
+    assert before["coverage"]["test_locations"] == 0
+    atomic_write_text(
+        tmp_path / "tests/test_policy.py",
+        "from policy import allow\n\ndef test_manual():\n    assert allow('manual')\n",
+    )
+    atomic_write_text(tmp_path / "tests/test_other.py", "def test_label():\n    assert 'allow()'\n")
+    after = _query(tmp_path, task=task)
+    rows = [after["evidence"][c["index"]] for c in after["checks"] if c["kind"] == "test"]
+    assert [r["path"] for r in rows] == ["tests/test_policy.py"]
+    assert "assert allow" in rows[0]["text"]
+    assert after["coverage"]["test_locations"] == 1
+    (tmp_path / "tests/test_policy.py").unlink()
+    assert _query(tmp_path, task=task)["coverage"]["test_locations"] == 0
+
+
+def test_depth_continuation_exposes_third_hop(members, commit_workspace):
+    atomic_write_text(
+        members / "worker/main.py",
+        "@bus.subscribe('refund.approved.v2')\ndef credit():\n    publish('credit.done', order)\n",
+    )
+    atomic_write_text(members / "notify/main.py", "@bus.subscribe('credit.done')\ndef notify(): pass\n")
+    commit_workspace(members / "notify")
+    roots = [members / repo for repo in ("web", "api", "worker", "notify")]
+    doc = _query(roots, anchors=["submitRefund"])
+    assert len(doc["links"]) == 2 and doc["coverage"]["depth_limited"]
+    expanded = _query(roots, anchors=["submitRefund"], cursor=doc["continuations"]["depth"])
+    assert len(expanded["links"]) == 3 and not expanded["coverage"]["depth_limited"]
+    assert "credit.done" in {r["key"] for r in expanded["links"]}
+
+
+@pytest.mark.asyncio
+async def test_evidence_budget_prioritizes_connected_scoped_endpoints(
+    tmp_path, commit_workspace, monkeypatch
+):
+    roots = []
+    for repo, scope in (("decoy", "test"), ("pay", "live"), ("orders", "live")):
+        root = tmp_path / repo
+        roots.append(root)
+        subscriber = repo != "orders"
+        line = (
+            f"@bus.subscribe('settled.v2', namespace='{scope}')\ndef handle(): pass\n"
+            if subscriber
+            else f"def handle():\n    publish('settled.v2', item, namespace='{scope}')\n"
+        )
+        atomic_write_text(root / "service.py", line)
+        commit_workspace(root)
+        rows = [
+            _claim(
+                "service.py",
+                "handle",
+                1,
+                2,
+                "settled.v2",
+                f"handle uses the {scope} namespace for order settlement {i}." + "x" * 120,
+                ["订单结算", "结算流程", "订单"] if repo == "decoy" else ["结算"],
+            )
+            for i in range(5)
+        ]
+        await _build(root, rows, monkeypatch)
+    result = _query(roots, task="订单结算流程", impact=True, budget=3400)
+    assert result["omitted_claims"] > 0
+    assert {row.get("scope") for row in result["evidence"] if row["repo"] != "decoy"} == {"live"}
+    assert {result["evidence"][item["index"]]["repo"] for item in result["checks"]} == {"pay", "orders"}
+    assert {result["evidence"][claim["index"]]["repo"] for claim in result["claims"][:2]} == {
+        "pay",
+        "orders",
+    }
+    seen, covered = set(), set()
+    while True:
+        assert _size(result) <= 3400
+        for item in result["claims"]:
+            covered.add((result["evidence"][item["index"]]["repo"], item["statement"]))
+        cursor = result["continuations"].get("evidence")
+        if not cursor:
+            break
+        assert cursor not in seen and len(seen) < 15
+        seen.add(cursor)
+        result = _query(roots, task="订单结算流程", impact=True, budget=3400, cursor=cursor)
+    assert len(covered) == 15
