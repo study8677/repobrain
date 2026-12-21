@@ -29,7 +29,10 @@ import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Mapping
+from typing import TYPE_CHECKING, Any, Dict, Mapping
+
+if TYPE_CHECKING:
+    from repobrain_engine.config import Settings
 
 PROFILES_PATH_ENV = "RB_RUNNER_PROFILES"
 DEFAULT_PROFILES_PATH = Path("~/.config/repobrain/profiles.json")
@@ -200,25 +203,27 @@ def get_profile(
     raise RunnerProfileError(f"No runner profiles defined in {source}.")
 
 
-def apply_profile(profile: RunnerProfile, target: Any) -> list[str]:
-    """Apply a profile to a settings-like object for this invocation only.
+def settings_with_profile(
+    profile: RunnerProfile,
+    base: "Settings | None" = None,
+) -> "Settings":
+    """Return a copy of the current settings with the profile applied.
 
-    Fields the profile does not mention keep their configured values, so a call
-    without ``--profile`` (and every later refresh) reads the original
-    ``RB_HOST_*`` settings.
+    The copy is request-local: the cached CLI settings are never mutated, so a
+    profiled call cannot change the defaults read by a later call in the same
+    interpreter, by a concurrent call, or by ``rb-refresh``.
 
     Args:
         profile: Profile to apply.
-        target: Object exposing the ``RB_HOST_*`` attributes, normally
-            ``repobrain_engine.config.settings``.
+        base: Settings to copy; defaults to the current settings.
 
     Returns:
-        The settings attribute names that were changed.
+        A new :class:`repobrain_engine.config.Settings` carrying the profile's
+        overrides and the configured values for every other field.
     """
 
-    applied: list[str] = []
-    for field, value in profile.values.items():
-        attribute = PROFILE_FIELDS[field]
-        setattr(target, attribute, value)
-        applied.append(attribute)
-    return applied
+    from repobrain_engine.config import get_settings
+
+    source = base if base is not None else get_settings()
+    overrides = {PROFILE_FIELDS[field]: value for field, value in profile.values.items()}
+    return source.model_copy(update=overrides)
