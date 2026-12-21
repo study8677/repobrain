@@ -74,6 +74,8 @@ def test_explicit_project_answer_uses_only_selected_repositories_and_caller_sett
     response = json.loads(capsys.readouterr().out)
     assert response["answer"].endswith("- prose") and response["sources"] == ["one:app.py:1-1"]
     assert response["limitations"] == ["scope"]
+    # a complete project answer says so: partial is present and exactly false
+    assert response["partial"] is False
     assert len(seen) == 1
 
 
@@ -167,7 +169,8 @@ def test_partial_project_answer_reports_missing_coverage(tmp_path, project, monk
         assert current_working_context().prompt == "another workspace"
     assert error.value.code == 3
     result = json.loads(capsys.readouterr().out)
-    assert result["partial"] and any("two" in gap for gap in result["limitations"])
+    assert result["partial"] is True
+    assert any("two" in gap for gap in result["limitations"])
 
 
 def test_long_description_is_bounded_without_losing_query(tmp_path, project, capsys):
