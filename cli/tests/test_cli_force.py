@@ -1,11 +1,44 @@
 """Tests for rb init --force flag."""
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
+import rb_cli.cli as cli
 from rb_cli.cli import app
 
 runner = CliRunner()
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_init_reports_only_copied_templates(tmp_path: Path, monkeypatch, force: bool) -> None:
+    """The output must distinguish copied templates from preserved custom files."""
+    templates = tmp_path / "templates"
+    templates.mkdir()
+    (templates / "custom.txt").write_text("template content", encoding="utf-8")
+    (templates / "missing.txt").write_text("new template", encoding="utf-8")
+    target = tmp_path / "project"
+    target.mkdir()
+    (target / "custom.txt").write_text("my customization", encoding="utf-8")
+    monkeypatch.setattr(cli, "_get_templates_dir", lambda: templates)
+    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
+
+    args = ["init", str(target)]
+    if force:
+        args.append("--force")
+    result = runner.invoke(app, args)
+
+    assert result.exit_code == 0, result.output
+    assert (target / "missing.txt").read_text(encoding="utf-8") == "new template"
+    assert "missing.txt" in result.output
+    if force:
+        assert (target / "custom.txt").read_text(encoding="utf-8") == "template content"
+        assert "custom.txt" in result.output
+    else:
+        assert (target / "custom.txt").read_text(encoding="utf-8") == "my customization"
+        assert "custom.txt" not in result.output
+        assert "preserved" in result.output
+        assert "--force" in result.output
 
 
 def test_init_skips_existing_without_force(tmp_path: Path) -> None:
