@@ -47,7 +47,7 @@ export MSB_IMAGE=microsandbox/python
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SANDBOX_TYPE` | `local` | Runtime：`local` 或 `microsandbox` |
+| `SANDBOX_TYPE` | `local` | Runtime：`local` 或 `microsandbox`；其他值（包括 `e2b`）不受支持，会被拒绝 |
 | `SANDBOX_TIMEOUT_SEC` | `30` | 最大执行时间（秒） |
 | `SANDBOX_MAX_OUTPUT_KB` | `10` | stdout/stderr 截断前最大大小（KB） |
 

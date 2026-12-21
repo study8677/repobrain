@@ -50,7 +50,7 @@ selecciona mediante `SANDBOX_TYPE`.
 
 | Variable | Defecto | Descripción |
 |----------|---------|-------------|
-| `SANDBOX_TYPE` | `local` | Runtime: `local` o `microsandbox` |
+| `SANDBOX_TYPE` | `local` | Runtime: `local` o `microsandbox`; otros valores (incluido `e2b`) no están soportados y se rechazan |
 | `SANDBOX_TIMEOUT_SEC` | `30` | Tiempo máximo de ejecución (segundos) |
 | `SANDBOX_MAX_OUTPUT_KB` | `10` | Máximo stdout/stderr antes de truncar (KB) |
 
