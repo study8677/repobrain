@@ -211,6 +211,8 @@ def test_ask_main_json_emits_structured_envelope(
     assert payload["limitations"] == ["single-turn"]
     assert payload["question"] == "Where is auth?"
     assert payload["workspace"].endswith(".") is False  # resolved to abs path
+    # an ordinary answer leaves partial out, which is not the same as false
+    assert "partial" not in payload
 
 
 def test_ask_main_json_errors_are_json_on_stderr(
@@ -328,6 +330,7 @@ def test_ask_json_keeps_sources_after_workspace_edit(monkeypatch, capsys):
     assert payload["answer"] == answer.answer + WORKSPACE_CHANGE_SUFFIX
     assert payload["sources"] == answer.sources
     assert payload["limitations"] == answer.limitations
+    assert "partial" not in payload
 
 
 def test_sources_in_plain_prose_are_not_a_section():
