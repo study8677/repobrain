@@ -45,6 +45,22 @@ Run `/repobrain:rb-setup` in the project root. It writes `.env` with the provide
 
 `/repobrain:rb-init` is for scaffolding a new repository from this template; it is not a required step before refresh.
 
+## Reading `rb doctor` Output
+
+Run the default local check with:
+
+```bash
+rb doctor
+```
+
+| Check | Example status | Exit code | Next step |
+| --- | --- | :---: | --- |
+| Missing engine | `✗ Engine install: not found; install: ...` | `1` | Install the engine CLI with `pip install ./engine` or `pipx install "git+https://github.com/study8677/repobrain.git#subdirectory=engine"`. |
+| Missing configuration | `✗ process env config: missing RB_HOST_COMMAND ...` (or missing provider `.env` values) | `1` | Run `rb-setup` / `/repobrain:rb-setup` to configure `.env` or host-runner settings. |
+| Stale knowledge | `⚠ Knowledge base health: ... N commit(s) behind HEAD` | `0` | Refresh the knowledge base with `rb refresh` (or `/repobrain:rb-refresh`) when you want updated context. |
+
+A successful default `rb doctor` run (exit code `0`) only means no blocking setup error was found. It is **not** proof of knowledge freshness (stale knowledge reports a `⚠` warning with exit `0`) and does **not** check live provider connectivity unless you pass `--check-provider`.
+
 ## Optional MCP Diagnostic Log
 
 If you manually register `rb-mcp`, it writes startup and tool errors to:
