@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import subprocess
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -12,7 +16,6 @@ from repobrain_engine.hub.runner_profiles import (
     PROFILES_PATH_ENV,
     RunnerProfile,
     RunnerProfileError,
-    apply_profile,
     get_profile,
     load_runner_profiles,
     profiles_path,
@@ -117,23 +120,27 @@ def test_negative_timeout_is_rejected(tmp_path: Path) -> None:
     assert "timeout_seconds" in str(excinfo.value)
 
 
-def test_apply_profile_sets_only_mentioned_fields() -> None:
+def test_settings_with_profile_copies_without_mutating_the_source() -> None:
     from repobrain_engine.config import Settings
+    from repobrain_engine.hub.runner_profiles import settings_with_profile
 
-    target = Settings(PROJECT_ROOT="/tmp/profile-apply")
-    target.RB_HOST_RUNNER = "codex"
-    target.RB_HOST_MODEL = "keep-me"
-    target.RB_HOST_TIMEOUT_SECONDS = 600.0
+    base = Settings(PROJECT_ROOT="/tmp/profile-apply")
+    base.RB_HOST_RUNNER = "codex"
+    base.RB_HOST_MODEL = "keep-me"
+    base.RB_HOST_TIMEOUT_SECONDS = 600.0
 
-    applied = apply_profile(
+    resolved = settings_with_profile(
         RunnerProfile(name="agy", values={"runner": "generic", "timeout_seconds": 90.0}),
-        target,
+        base,
     )
 
-    assert applied == ["RB_HOST_RUNNER", "RB_HOST_TIMEOUT_SECONDS"]
-    assert target.RB_HOST_RUNNER == "generic"
-    assert target.RB_HOST_TIMEOUT_SECONDS == 90.0
-    assert target.RB_HOST_MODEL == "keep-me"
+    assert resolved is not base
+    assert resolved.RB_HOST_RUNNER == "generic"
+    assert resolved.RB_HOST_TIMEOUT_SECONDS == 90.0
+    assert resolved.RB_HOST_MODEL == "keep-me"
+    # The settings the refresh path reads are untouched.
+    assert base.RB_HOST_RUNNER == "codex"
+    assert base.RB_HOST_TIMEOUT_SECONDS == 600.0
 
 
 def _capture_ask_settings(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
@@ -144,14 +151,15 @@ def _capture_ask_settings(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, obj
 
     seen: list[dict[str, object]] = []
 
-    def _fake_pipeline(workspace: Path, question: str) -> str:
+    def _fake_pipeline(workspace: Path, question: str, runner_settings=None) -> str:
+        effective = runner_settings if runner_settings is not None else settings
         seen.append(
             {
-                "runner": settings.RB_HOST_RUNNER,
-                "model": settings.RB_HOST_MODEL,
-                "command": settings.RB_HOST_COMMAND,
-                "output_mode": settings.RB_HOST_OUTPUT_MODE,
-                "timeout": settings.RB_HOST_TIMEOUT_SECONDS,
+                "runner": effective.RB_HOST_RUNNER,
+                "model": effective.RB_HOST_MODEL,
+                "command": effective.RB_HOST_COMMAND,
+                "output_mode": effective.RB_HOST_OUTPUT_MODE,
+                "timeout": effective.RB_HOST_TIMEOUT_SECONDS,
             }
         )
         return "answer"
@@ -235,3 +243,214 @@ def test_ask_main_with_unknown_profile_exits_with_message(
 
     assert excinfo.value.code == 1
     assert "agy" in capsys.readouterr().err
+
+
+# --- Generation selection and isolation regressions -------------------------
+
+
+def _git(workspace: Path, *args: str) -> str:
+    return subprocess.check_output(["git", *args], cwd=workspace, text=True).strip()
+
+
+@pytest.fixture
+def ask_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, commit_workspace):
+    """A committed workspace whose host-runner settings come from the environment."""
+
+    from repobrain_engine.config import reset_settings
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "app.py").write_text("def value():\n    return 0\n")
+    commit_workspace(tmp_path)
+    _git(tmp_path, "config", "core.hooksPath", str(tmp_path / ".git" / "no-hooks"))
+    monkeypatch.setenv("WORKSPACE_PATH", str(tmp_path))
+    monkeypatch.setenv("OPENAI_API_KEY", "")
+    monkeypatch.setenv("OPENAI_BASE_URL", "")
+    monkeypatch.setenv("RB_HOST_RUNNER", "generic")
+    monkeypatch.setenv("RB_HOST_COMMAND", "test-runner {output_file}")
+    monkeypatch.setenv("RB_REFRESH_SCAN_ONLY", "0")
+    reset_settings()
+    yield tmp_path
+    reset_settings()
+
+
+@pytest.fixture
+def publish_generations(monkeypatch: pytest.MonkeyPatch):
+    """Replace the refresh worker so each refresh publishes a real generation."""
+
+    from repobrain_engine.hub import refresh_pipeline as refresh_mod
+    from repobrain_engine.hub.contracts import RefreshStatus
+    from repobrain_engine.hub.incremental import build_workspace_snapshot
+    from repobrain_engine.hub.storage import atomic_write_text, knowledge_root
+
+    async def build(workspace, *, resume=False):
+        head = _git(workspace, "rev-parse", "HEAD")
+        root = knowledge_root(workspace)
+        snapshot = build_workspace_snapshot(workspace, head)
+        for group in snapshot["groups"].values():
+            atomic_write_text(root / group["artifact_path"], f"# Knowledge for {head}\n")
+        atomic_write_text(root / "map.md", f"# Map for {head}\n")
+        return RefreshStatus(
+            refresh_run_id="fixture",
+            overall_status="success",
+            head_sha=head,
+            stages={"module_docs": "success"},
+        )
+
+    monkeypatch.setattr(refresh_mod, "_refresh_pipeline_into_generation", build)
+
+
+def _record_answered_generation(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record which published generation each ask answers from."""
+
+    from repobrain_engine.hub import ask_pipeline as ask_mod
+    from repobrain_engine.hub.storage import knowledge_root
+
+    seen: list[str] = []
+
+    async def answer(workspace, question):
+        seen.append(knowledge_root(workspace).name)
+        return "answer"
+
+    monkeypatch.setattr(ask_mod, "_ask_selected_generation", answer)
+    return seen
+
+
+def test_profiles_read_the_generation_published_with_workspace_settings(
+    ask_project: Path,
+    publish_generations: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex, AGY and the default all answer from the same published generation.
+
+    Two generations exist for one commit: the one the workspace settings
+    describe, and a later one built with a different runner command. The reader
+    prefers an exact settings match, so a profiled call must still select the
+    generation that matches the unchanged workspace settings.
+    """
+
+    from repobrain_engine import _cli_entry
+    from repobrain_engine.config import reset_settings
+    from repobrain_engine.hub import refresh_pipeline as refresh_mod
+    from repobrain_engine.hub.storage import read_current_pointer
+
+    asyncio.run(refresh_mod.refresh_pipeline(ask_project, full=True))
+    configured = read_current_pointer(ask_project)
+
+    monkeypatch.setenv("RB_HOST_COMMAND", "other-runner {output_file}")
+    reset_settings()
+    asyncio.run(refresh_mod.refresh_pipeline(ask_project, full=True))
+    later = read_current_pointer(ask_project)
+    assert later["generation"] != configured["generation"]
+
+    # The workspace settings are the ones the first generation was built with.
+    monkeypatch.setenv("RB_HOST_COMMAND", "test-runner {output_file}")
+    reset_settings()
+
+    profiles = _write_profiles(
+        ask_project,
+        {
+            "codex": {"runner": "codex", "model": "gpt-5.3-codex-spark"},
+            "agy": {
+                "runner": "generic",
+                "command": "agy exec --prompt {prompt_file}",
+                "output_mode": "stdout",
+            },
+        },
+    )
+    monkeypatch.setenv(PROFILES_PATH_ENV, str(profiles))
+    seen = _record_answered_generation(monkeypatch)
+
+    _cli_entry.ask_main(["Where is auth?", "--workspace", str(ask_project)])
+    _cli_entry.ask_main(
+        ["Where is auth?", "--profile", "codex", "--workspace", str(ask_project)]
+    )
+    _cli_entry.ask_main(
+        ["Where is auth?", "--profile", "agy", "--workspace", str(ask_project)]
+    )
+    _cli_entry.ask_main(["Where is auth?", "--workspace", str(ask_project)])
+
+    assert seen == [configured["generation"]] * 4
+
+
+def test_back_to_back_calls_keep_the_configured_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A profiled call must not leave its runner behind for the next call."""
+
+    from repobrain_engine import _cli_entry
+    from repobrain_engine.config import get_settings, settings
+
+    path = _write_profiles(
+        tmp_path,
+        {
+            "agy": {
+                "runner": "generic",
+                "command": "agy exec --prompt {prompt_file}",
+                "output_mode": "stdout",
+            }
+        },
+    )
+    monkeypatch.setenv(PROFILES_PATH_ENV, str(path))
+    settings.RB_HOST_RUNNER = "codex"
+    settings.RB_HOST_MODEL = "configured-model"
+    seen = _capture_ask_settings(monkeypatch)
+
+    _cli_entry.ask_main(["Where is auth?", "--workspace", str(tmp_path)])
+    _cli_entry.ask_main(
+        ["Where is auth?", "--profile", "agy", "--workspace", str(tmp_path)]
+    )
+    _cli_entry.ask_main(["Where is auth?", "--workspace", str(tmp_path)])
+
+    assert [entry["runner"] for entry in seen] == ["codex", "generic", "codex"]
+    assert [entry["output_mode"] for entry in seen] == ["file", "stdout", "file"]
+    assert get_settings().RB_HOST_RUNNER == "codex"
+
+
+def test_concurrent_profile_calls_keep_their_own_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two simultaneous calls resolve their own runner without sharing state."""
+
+    from repobrain_engine import _cli_entry
+    from repobrain_engine.config import get_settings, settings
+
+    path = _write_profiles(
+        tmp_path,
+        {
+            "codex": {"runner": "codex", "model": "gpt-5.3-codex-spark"},
+            "agy": {
+                "runner": "generic",
+                "command": "agy exec --prompt {prompt_file}",
+                "output_mode": "stdout",
+            },
+        },
+    )
+    monkeypatch.setenv(PROFILES_PATH_ENV, str(path))
+    settings.RB_HOST_RUNNER = "default-runner"
+
+    seen: list[tuple[str, str]] = []
+    barrier = threading.Barrier(2, timeout=10)
+
+    def fake_pipeline(workspace, question, runner_settings=None):
+        effective = runner_settings if runner_settings is not None else get_settings()
+        barrier.wait()
+        time.sleep(0.05)
+        seen.append((effective.RB_HOST_RUNNER, effective.RB_HOST_OUTPUT_MODE))
+        return "answer"
+
+    monkeypatch.setattr(_cli_entry, "_run_ask_pipeline", fake_pipeline)
+
+    threads = [
+        threading.Thread(
+            target=_cli_entry.ask_main,
+            args=(["Where is auth?", "--profile", name, "--workspace", str(tmp_path)],),
+        )
+        for name in ("codex", "agy")
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert sorted(seen) == [("codex", "file"), ("generic", "stdout")]
+    assert get_settings().RB_HOST_RUNNER == "default-runner"
