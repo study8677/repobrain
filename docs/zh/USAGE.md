@@ -87,10 +87,15 @@ rb-ask "认证逻辑在哪里？" --workspace /path/to/project --json
 
 ```bash
 rb init /path/to/project
-rb init /path/to/project --force
 ```
 
-第一个命令跳过已有文件；`--force` 会覆盖已有文件，提交前应检查生成结果。`AGENTS.md` 保存共享规则，IDE 专用文件引用这些规则。
+默认情况下，`rb init` 会保留并跳过已有文件。提交前应检查生成结果。`AGENTS.md` 保存共享规则，IDE 专用文件引用这些规则。
+
+> **警告：** `--force` 会覆盖目标目录中已有的受管模板文件。仅在你确实希望替换这些文件时运行：
+
+```bash
+rb init /path/to/project --force
+```
 
 斜杠命令 `rb-init` 的用途不同：调用 `agent-repo-init` skill，基于 RepoBrain 模板创建新仓库。它不是更新现有项目知识库的前置步骤。模板流程见 [零配置特性](ZERO_CONFIG.md)。
 

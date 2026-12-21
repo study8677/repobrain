@@ -88,10 +88,15 @@ Setup is needed only when the backend is not configured. There is no standalone 
 
 ```bash
 rb init /path/to/project
-rb init /path/to/project --force
 ```
 
-The first command skips existing files; `--force` overwrites them. Review generated files before committing. `AGENTS.md` supplies the shared rules, while IDE-specific files point to those rules.
+By default, `rb init` preserves existing files and skips them. Review generated files before committing. `AGENTS.md` supplies the shared rules, while IDE-specific files point to those rules.
+
+> **Warning:** `--force` overwrites existing managed template files in the target directory. Only run it when you intentionally want to replace them:
+
+```bash
+rb init /path/to/project --force
+```
 
 The slash command `rb-init` has a different purpose: it invokes the `agent-repo-init` skill to scaffold a new repository from the RepoBrain template. It is not a prerequisite for refreshing an existing project. See [Zero-Config Features](ZERO_CONFIG.md) for the template workflow.
 

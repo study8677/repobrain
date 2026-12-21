@@ -100,10 +100,15 @@ Setup solo es necesario cuando el backend no está configurado. No existe un eje
 
 ```bash
 rb init /path/to/project
-rb init /path/to/project --force
 ```
 
-El primer comando omite archivos existentes; `--force` los sobrescribe. Revisa los archivos generados antes de confirmarlos. `AGENTS.md` contiene las reglas compartidas y los archivos específicos de cada IDE remiten a ellas.
+Por defecto, `rb init` conserva y omite los archivos existentes. Revisa los archivos generados antes de confirmarlos. `AGENTS.md` contiene las reglas compartidas y los archivos específicos de cada IDE remiten a ellas.
+
+> **Advertencia:** `--force` sobrescribe los archivos de plantilla gestionados existentes en el directorio destino. Ejecútalo solo cuando quieras reemplazarlos intencionalmente:
+
+```bash
+rb init /path/to/project --force
+```
 
 El comando slash `rb-init` tiene otra función: invoca la skill `agent-repo-init` para crear un repositorio nuevo desde la plantilla de RepoBrain. No es un requisito para actualizar un proyecto existente. Consulta [Características Zero-Config](ZERO_CONFIG.md).
 
