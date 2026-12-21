@@ -47,8 +47,8 @@ def isolated_home(tmp_path_factory, tmp_path, monkeypatch):
     try:
         import tree_sitter_language_pack as ts_pack
 
-        if hasattr(ts_pack, "configure"):
-            ts_pack.configure(cache_dir=ts_cache)
+        if hasattr(ts_pack, "configure") and hasattr(ts_pack, "PackConfig"):
+            ts_pack.configure(ts_pack.PackConfig(cache_dir=ts_cache))
     except (ImportError, OSError):
         pass
     return home
