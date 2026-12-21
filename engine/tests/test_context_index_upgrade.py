@@ -48,3 +48,33 @@ def test_prior_index_reextracts_unchanged_wrapper_without_writing(tmp_path, comm
     rebuilt = context_index.build_context_index(ui, snapshot["file_hashes"], snapshot)
     assert rebuilt["version"] > 2
     assert rebuilt["records"]["books.ts"] == rows
+
+
+def test_context_index_rebuilds_inline_route_owners_from_v3(tmp_path, commit_workspace):
+    api, jobs = tmp_path / "api", tmp_path / "jobs"
+    atomic_write_text(
+        api / "routes.ts",
+        "app.post('/orders', auth, () => {\n  bus.publish('order.new', data);\n});\n",
+    )
+    atomic_write_text(jobs / "worker.ts", "queue.subscribe('order.new', save);\n")
+    commit_workspace(api)
+    commit_workspace(jobs)
+    assert not refresh_project([api, jobs], scan_only=True)["partial"]
+    path = knowledge_root(api) / "snapshot.json"
+    snapshot = json.loads(path.read_text(encoding="utf-8"))
+    cache = snapshot["context_index"]
+    cache["version"] = 3
+    # v3 found both contracts but did not associate the callback with its route.
+    for row in cache["records"]["routes.ts"]:
+        row.pop("owner", None)
+    atomic_write_json(path, snapshot)
+    before = path.read_bytes()
+
+    result = query_context([api, jobs], anchors=["/orders"], impact=True)
+    assert not result["partial"]
+    assert [result["evidence"][e["index"]]["contract"] for e in result["impact"]] == ["order.new"]
+    assert path.read_bytes() == before
+    rebuilt = context_index.build_context_index(api, snapshot["file_hashes"], snapshot)
+    assert rebuilt["version"] > 3
+    route, event = rebuilt["records"]["routes.ts"]
+    assert route["owner"] == event["owner"]
