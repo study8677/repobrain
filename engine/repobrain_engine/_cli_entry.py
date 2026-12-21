@@ -38,12 +38,12 @@ def _parse_args(
     return parser.parse_args(list(argv))
 
 
-def _run_ask_pipeline(workspace: Path, question: str) -> str:
+def _run_ask_pipeline(workspace: Path, question: str, runner_settings: object = None) -> str:
     """Run the ask pipeline for CLI entry points."""
     import asyncio
     from repobrain_engine.hub.pipeline import ask_pipeline
 
-    return asyncio.run(ask_pipeline(workspace, question))
+    return asyncio.run(ask_pipeline(workspace, question, runner_settings=runner_settings))
 
 
 def _split_answer_sections(answer_text: str) -> dict[str, object]:
@@ -220,12 +220,20 @@ def ask_main(argv: Sequence[str] | None = None) -> None:
     os.environ["WORKSPACE_PATH"] = str(workspace)
 
     try:
+        runner_settings = None
         if args.profile:
-            from repobrain_engine.config import settings
-            from repobrain_engine.hub.runner_profiles import apply_profile, get_profile
+            from repobrain_engine.hub.runner_profiles import (
+                get_profile,
+                settings_with_profile,
+            )
 
-            apply_profile(get_profile(args.profile), settings)
-        answer_text = _run_ask_pipeline(workspace, args.question)
+            runner_settings = settings_with_profile(get_profile(args.profile))
+        if runner_settings is not None:
+            answer_text = _run_ask_pipeline(
+                workspace, args.question, runner_settings=runner_settings
+            )
+        else:
+            answer_text = _run_ask_pipeline(workspace, args.question)
         if args.json:
             _emit_ask_json(workspace, args.question, answer_text)
         else:
