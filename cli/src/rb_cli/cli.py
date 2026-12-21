@@ -69,7 +69,7 @@ def _copy_tree(src: Path, dst: Path, force: bool = False) -> list[str]:
         dst: Destination directory to copy into.
         force: If True, overwrite existing files.
 
-    Returns a list of relative paths that were created.
+    Returns relative paths of copied files, excluding preserved existing files.
     """
     created: list[str] = []
     for item in sorted(src.rglob("*")):
@@ -83,7 +83,7 @@ def _copy_tree(src: Path, dst: Path, force: bool = False) -> list[str]:
             target.parent.mkdir(parents=True, exist_ok=True)
             if force or not target.exists():
                 shutil.copy2(item, target)
-            created.append(str(relative))
+                created.append(str(relative))
     return created
 
 
@@ -395,6 +395,8 @@ def init_cmd(
     artifacts_node.add("[dim]logs/[/dim]")
 
     console.print()
+    if not force:
+        console.print("[dim]Existing template files are preserved; use --force to overwrite them.[/dim]")
     console.print(tree)
     console.print()
 
