@@ -120,7 +120,7 @@ Use this route for a client that consumes MCP tools. If you only need local code
 claude mcp add repobrain rb-mcp -- --workspace /path/to/project
 ```
 
-Then ask the client for evidence with an exact code anchor, for example `get_context` with `{"anchors": ["get_origin"], "files": ["api:app.py"]}`. See the [evidence guide](AGENT_CONTEXT.md) for anchors, budgets and expanding returned references.
+Then ask the client for evidence with an exact code anchor, for example `get_context` with `{"anchors": ["get_origin"], "files": ["app.py"]}`. See the [evidence guide](AGENT_CONTEXT.md) for anchors, budgets and expanding returned references.
 
 For model-backed Q&A, build the knowledge base first, then register the same server:
 
