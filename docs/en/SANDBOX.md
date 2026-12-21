@@ -6,7 +6,7 @@ The sandbox module provides configurable code execution environments for agent-g
 
 - `local` (default): zero-config subprocess execution.
 - `microsandbox` (opt-in): execution via Microsandbox server.
-- `e2b` (future): placeholder runtime.
+- Any other value, including `e2b`, is unsupported.
 
 The default posture is developer convenience in a trusted local workspace. The
 local sandbox is not a boundary for untrusted code.
@@ -46,7 +46,7 @@ export MSB_IMAGE=microsandbox/python
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SANDBOX_TYPE` | `local` | Runtime: `local`, `microsandbox`, `e2b` (future) |
+| `SANDBOX_TYPE` | `local` | Runtime: `local` or `microsandbox` |
 | `SANDBOX_TIMEOUT_SEC` | `30` | Maximum execution time (seconds) |
 | `SANDBOX_MAX_OUTPUT_KB` | `10` | Max stdout/stderr before truncation (KB) |
 
@@ -78,10 +78,16 @@ These are only used when `SANDBOX_TYPE=microsandbox`.
 - Supports stronger isolation boundaries than local subprocess mode.
 - Requires Microsandbox server availability.
 
-If `SANDBOX_TYPE=microsandbox` or `SANDBOX_TYPE=e2b` is requested but the runtime
-is unavailable, the engine prints a warning and falls back to local execution so
-developer workflows do not fail silently. Treat that fallback as trusted-local
-execution.
+The engine never falls back to local execution. The two failure cases look
+different:
+
+- **Unsupported value.** `get_sandbox()` raises `ValueError` for any
+  `SANDBOX_TYPE` other than `local` or `microsandbox` (case and surrounding
+  whitespace are ignored), including `e2b` and an empty value.
+- **Microsandbox cannot start.** If the server is unreachable or rejects the
+  start request, `execute()` returns a result with `exit_code` 1, and `stderr`
+  holds the server error followed by
+  `Start the server with: msb server start --dev`. The code is not run.
 
 ## Using the Sandbox in Code
 
@@ -99,7 +105,7 @@ print(result.meta)
 
 ## Troubleshooting
 
-### "Microsandbox server unavailable"
+### "Failed to connect to Microsandbox server"
 
 **Problem:** `SANDBOX_TYPE=microsandbox` is set, but server is not reachable.
 

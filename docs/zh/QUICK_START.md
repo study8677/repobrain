@@ -81,8 +81,9 @@ graph 前会被脱敏，但片段仍可能包含仓库内容，因此不要在�
 中开启高保真检索日志。
 
 默认 sandbox 是本地开发便利边界，不是执行不可信代码的隔离边界。
-`SANDBOX_TYPE=microsandbox` 是显式 opt-in；如果运行时不可用，engine 会输出
-warning 并降级到本地执行。
+`SANDBOX_TYPE=microsandbox` 是显式 opt-in。不支持的 `SANDBOX_TYPE` 值（包括
+`e2b`）会直接报错；如果 Microsandbox 无法启动 sandbox，本次执行以 exit code 1
+失败，代码不会改在本地执行。
 
 ### 记忆管理
 记忆由以下 Markdown 文件自动管理：

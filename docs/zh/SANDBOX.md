@@ -6,7 +6,7 @@ sandbox 模块为 Agent 生成的 Python 代码提供可配置执行环境。
 
 - `local`（默认）：零配置 subprocess 执行。
 - `microsandbox`（显式 opt-in）：通过 Microsandbox server 执行。
-- `e2b`（未来）：占位 runtime。
+- 其他值（包括 `e2b`）均不支持。
 
 默认口径是服务可信本地 workspace 的开发便利。local sandbox 不是执行不可信代码的隔离边界。
 
@@ -47,7 +47,7 @@ export MSB_IMAGE=microsandbox/python
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SANDBOX_TYPE` | `local` | Runtime：`local`、`microsandbox`、`e2b`（未来） |
+| `SANDBOX_TYPE` | `local` | Runtime：`local` 或 `microsandbox` |
 | `SANDBOX_TIMEOUT_SEC` | `30` | 最大执行时间（秒） |
 | `SANDBOX_MAX_OUTPUT_KB` | `10` | stdout/stderr 截断前最大大小（KB） |
 
@@ -79,8 +79,13 @@ export MSB_IMAGE=microsandbox/python
 - 比本地 subprocess 提供更强边界。
 - 需要 Microsandbox server 可用。
 
-如果请求 `SANDBOX_TYPE=microsandbox` 或 `SANDBOX_TYPE=e2b`，但对应 runtime
-不可用，engine 会输出 warning 并降级到本地执行，避免开发流程直接失败。这个降级仍应视为可信本地执行。
+engine 不会降级到本地执行。两类失败的表现不同：
+
+- **不支持的值**：`SANDBOX_TYPE` 不是 `local` 或 `microsandbox` 时（忽略大小写和首尾空白），
+  包括 `e2b` 和空值，`get_sandbox()` 会抛出 `ValueError`。
+- **Microsandbox 无法启动**：server 不可达或拒绝启动请求时，`execute()` 返回
+  `exit_code` 为 1 的结果，`stderr` 中是 server 错误和
+  `Start the server with: msb server start --dev`。代码不会执行。
 
 ## 代码使用
 
@@ -98,7 +103,7 @@ print(result.meta)
 
 ## 故障排查
 
-### "Microsandbox server unavailable"
+### "Failed to connect to Microsandbox server"
 
 ```bash
 msb server start --dev

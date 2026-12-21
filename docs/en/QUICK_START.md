@@ -88,8 +88,10 @@ repository content, so do not enable rich retrieval logging for untrusted or
 shared workspaces.
 
 The default sandbox is local developer convenience, not an untrusted-code
-isolation boundary. `SANDBOX_TYPE=microsandbox` is opt-in; if the runtime is not
-available, the engine warns and falls back to local execution.
+isolation boundary. `SANDBOX_TYPE=microsandbox` is opt-in. An unsupported
+`SANDBOX_TYPE` value, including `e2b`, raises an error. If Microsandbox cannot
+start a sandbox, the execution fails with exit code 1; the code is not run
+locally instead.
 
 ### Memory Management
 The agent automatically manages memory via markdown files:
