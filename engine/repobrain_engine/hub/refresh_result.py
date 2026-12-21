@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from repobrain_engine.hub.contracts import RefreshStatus
 
+from ._utils import redact_secrets
+
 
 def format_refresh_result(status: RefreshStatus) -> str:
     """Describe the actual outcome without claiming incomplete work was published."""
@@ -22,6 +24,8 @@ def format_refresh_result(status: RefreshStatus) -> str:
                 f"{status.token_usage.total_tokens:,} tokens "
                 f"(in={status.token_usage.input_tokens:,}, out={status.token_usage.output_tokens:,})"
             )
+        if status.token_usage.unmetered_attempts:
+            metrics.append(f"token usage unavailable for {status.token_usage.unmetered_attempts} attempt(s)")
         if metrics:
             return f"{summary} ({', '.join(metrics)})"
         return summary
@@ -32,8 +36,8 @@ def format_refresh_result(status: RefreshStatus) -> str:
         message = "Knowledge-base refresh is incomplete; active generation was preserved."
     else:
         message = "Knowledge-base refresh failed; active generation was preserved."
-    details = [f"{failure.stage}: {failure.reason}" for failure in status.failures]
+    details = [f"{failure.stage}: {redact_secrets(failure.reason)}" for failure in status.failures]
     if status.impact_plan_path:
-        details.append(f"Plan: {status.impact_plan_path}")
+        details.append(f"Plan: {redact_secrets(status.impact_plan_path)}")
     details.append("Run `rb-refresh` to retry or continue.")
     return "\n".join([message, *details])

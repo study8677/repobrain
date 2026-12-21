@@ -74,7 +74,7 @@ graph LR
 
 **重要：** Host-runner 模式的 refresh 仅为单轮。不使用完整的三 Agent handoff 链。
 
-## 💬 Ask Swarm：动态模块路由
+## 旧版单仓问答
 
 当你运行 `rb-ask "问题"` 时，Ask Swarm 会将问题路由到相关模块的 Agent 并返回带有文件路径和行号的答案。
 
@@ -121,7 +121,7 @@ graph TD
 - 探索代码的工具（read_file、search_code 等）
 - 可以移交给其他 ModuleAgent 以获取跨模块信息
 
-ModuleAgent 在旧版 swarm 路径中动态创建（每个检测到的模块一个 Agent）。当结构化工件存在时，ask pipeline 使用 `_ask_with_agent_md`，通过 `map.md` 直接路由，而不构建完整的 swarm。
+旧版工作区分析按模块动态创建 ModuleAgent。旧版文档路径通过 `map.md` 选择已有知识。
 
 #### 📜 GitAgent
 **职责：** Git 历史和变更分析
@@ -138,31 +138,11 @@ ModuleAgent 在旧版 swarm 路径中动态创建（每个检测到的模块一�
 - **管道：** `engine/repobrain_engine/hub/ask_pipeline.py`
 - **知识库：** 从 `.repobrain/current.json` 指向的生成目录读取
 
-### Host-Runner 模式（无多 Agent 路由）
+### 证据与文档路由
 
-当设置 `RB_HOST_RUNNER`（`codex` 或 `generic`）时，Ask 仅使用 `_ask_with_host_runner`：
-- **单次本地 CLI 调用**，包含项目上下文和问题
-- **不**构建 Router/ModuleAgent/GitAgent 或执行多 Agent handoff
-- 从本地 host CLI 直接返回答案（无 swarm 编排）
+已发布结构化知识时，宿主和 API 问答都使用同一份 `context.v2` 证据。缺失和过期的分析会明确标出，空结果不会触发读取旧 Markdown 再回答。显式项目问答仅提交选定仓库的证据，使用调用工作区的模型。
 
-使用无 API key 路径的用户必须理解，他们得到的是单轮本地答案，而非完整的 Router-Worker 协作。
-
-### 回退策略
-
-Ask pipeline 实现了上下文感知的回退机制：
-
-**当设置 `RB_HOST_RUNNER`（codex 或 generic）时：**
-- 仅使用 `_ask_with_host_runner`
-- 不构建 Router/ModuleAgent/GitAgent
-- 单次本地 CLI 调用，无多 Agent 路由
-
-**标准 API-based ask 流程：**
-1. **`_ask_with_structured_facts`**（当 `.repobrain/map.md` 和 `agents/*.md` 存在时）：
-   - 首先尝试 `_ask_with_agent_md` — 通过 map.md 路由到 agent.md 知识
-   - 在同一调用中回退到 `_ask_with_legacy_facts` — 如可用则使用旧版 `*.facts.json`
-2. **`_ask_with_legacy_swarm`** — 当结构化工件未返回答案时的最终回退
-
-这确保了即使知识库部分生成或使用旧格式，ask 功能仍然可用。
+旧知识库仍可使用文档目录。宿主可以选文档，API 可按模块地图路由，两者都会标出选中文档的读取失败和截断。没有匹配文档时可直接分析工作区，模型调用失败时明确报错。
 
 在 `map.md` / `agents/*.md` 路径中，跨模块问题由多个 Reader Agent 并行回答，
 再由 Synthesizer 汇总。如果某个 Reader 重试后仍失败或返回空白，系统会保留
@@ -170,8 +150,7 @@ Ask pipeline 实现了上下文感知的回退机制：
 明确回答 `(not relevant)` 的 Reader 不计为失败。
 如果汇总失败或返回空白，系统会按路由和文档顺序返回全部有效回答，保留模块标识
 和原始代码引用，并提示这些结果尚未经统一汇总，可能存在未解决的矛盾。
-该回退不增加模型调用；如果所有 Reader 都没有有效结果，仍沿用原有的旧版回退链。
-重新提问可重试获取缺失的回答；这与需要刷新知识库的知识不完整提示是两种情况。
+如果所有选中的模块都读取失败，系统会明确报错。所有模块明确不相关时，可以进入源码审查。
 
 ## 🔧 配置与扩展
 

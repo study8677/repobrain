@@ -8,8 +8,10 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Sequence
+from typing import Iterable, Iterator, Sequence
 
 from repobrain_engine.hub._constants import SKIP_DIRS
 
@@ -28,6 +30,27 @@ def env_int(name: str, default: int, *, minimum: int) -> int:
     except ValueError:
         return default
     return max(minimum, value)
+
+
+def concurrency_limit(name: str, default: int) -> int:
+    """Honor process overrides and the active workspace's validated settings."""
+    from repobrain_engine.config import get_settings
+
+    raw = os.environ.get(name)
+    if raw is None:
+        return getattr(get_settings(), name, default)
+    try:
+        count = int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a positive integer.") from None
+    if count < 1:
+        raise ValueError(f"{name} must be a positive integer.")
+    return count
+
+
+def api_concurrency() -> int:
+    """Reject invalid concurrency before a task can wait on an empty semaphore."""
+    return concurrency_limit("RB_API_CONCURRENCY", 5)
 
 
 def env_float(name: str, default: float, *, minimum: float) -> float:
@@ -58,6 +81,25 @@ def is_safe_path(workspace: Path, target: Path) -> bool:
 def should_skip_dir(name: str) -> bool:
     """Return True if a directory name matches the global skip list."""
     return name in SKIP_DIRS or name.endswith(".egg-info")
+
+
+_refresh_inputs: ContextVar[frozenset[Path] | None] = ContextVar("rb_refresh_inputs", default=None)
+
+
+@contextmanager
+def committed_inputs(root: Path, names: Iterable[str]) -> Iterator[None]:
+    """Pin the allowed filenames for scan, grouping and model preparation together."""
+    token = _refresh_inputs.set(frozenset(root / name for name in names))
+    try:
+        yield
+    finally:
+        _refresh_inputs.reset(token)
+
+
+def scan_file_allowed(path: Path) -> bool:
+    """Ad hoc scans can read ordinary files. A refresh uses only its selected tree."""
+    allowed = _refresh_inputs.get()
+    return (allowed is None or path in allowed) and not path.is_symlink()
 
 
 # ---------------------------------------------------------------------------
@@ -138,7 +180,12 @@ _ENV_SECRET_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD")
 
 def redact_secrets(value: object) -> str:
     """Redact known secret environment values first, then common credential patterns."""
+    from repobrain_engine.config import loaded_api_key
+    from ._providers import current_provider_override
+
     text = str(value)
+    override = current_provider_override()
+    credentials = {loaded_api_key(), override.api_key if override else ""}
     env_secrets = sorted(
         {
             env_val
@@ -146,7 +193,7 @@ def redact_secrets(value: object) -> str:
             if env_val
             and len(env_val) >= 4
             and any(marker in key.upper() for marker in _ENV_SECRET_MARKERS)
-        },
+        } | {secret for secret in credentials if secret},
         key=len,
         reverse=True,
     )

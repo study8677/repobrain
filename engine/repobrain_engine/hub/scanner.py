@@ -28,7 +28,7 @@ from repobrain_engine.hub._constants import (
     SOURCE_CODE_EXTS,
     WORKSPACE_ROOT_MODULE_ID,
 )
-from repobrain_engine.hub._utils import env_float, env_int, is_safe_path, run_git
+from repobrain_engine.hub._utils import env_float, env_int, is_safe_path, run_git, scan_file_allowed
 
 # ---------------------------------------------------------------------------
 # Re-exports for backward compatibility
@@ -268,7 +268,7 @@ def _finalize_scan_report(report: ScanReport, root: Path, venv_dirs: set[str]) -
 
     for name in ("README.md", "readme.md", "README.rst", "README"):
         readme = root / name
-        if readme.exists():
+        if readme.exists() and scan_file_allowed(readme):
             try:
                 lines = readme.read_text(encoding="utf-8").splitlines()[:10]
                 report.readme_snippet = "\n".join(lines)
@@ -326,6 +326,8 @@ def _read_file_head(path: Path, max_lines: int) -> str | None:
     Returns:
         The truncated content, or None if the file cannot be read.
     """
+    if not scan_file_allowed(path):
+        return None
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[:max_lines]
         return "\n".join(lines)
@@ -527,6 +529,7 @@ def full_scan(root: Path) -> ScanReport:
         ]
 
         dirpath = Path(dirpath_str)
+        filenames = [name for name in filenames if scan_file_allowed(dirpath / name)]
 
         # Detect test directories and pytest markers during the walk
         dir_name = dirpath.name
@@ -591,7 +594,7 @@ def list_root_module_files(root: Path) -> list[Path]:
     files: list[Path] = []
     try:
         for item in sorted(root.iterdir()):
-            if not item.is_file():
+            if not item.is_file() or not scan_file_allowed(item):
                 continue
             if item.name.startswith("."):
                 continue
@@ -611,7 +614,7 @@ def _dir_has_code(directory: Path, venv_dirs: set[str]) -> bool:
             if d not in skip and not d.startswith(".") and not d.endswith(".egg-info")
         ]
         for fname in filenames:
-            if Path(fname).suffix.lower() in _CODE_EXTS:
+            if Path(fname).suffix.lower() in _CODE_EXTS and scan_file_allowed(Path(dirpath_str) / fname):
                 return True
     return False
 
@@ -648,7 +651,7 @@ def detect_modules(root: Path) -> list[str]:
     modules: list[str] = []
     try:
         for item in sorted(root.iterdir()):
-            if not item.is_dir():
+            if not item.is_dir() or item.is_symlink():
                 continue
             if item.name.startswith(".") or item.name in skip:
                 continue

@@ -14,10 +14,13 @@ import os
 import re
 import sys
 import traceback
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Sequence
 
 from repobrain_engine._answer_format import WORKSPACE_CHANGE_SUFFIX
+from repobrain_engine.hub._utils import redact_secrets
+from repobrain_engine.hub.ask_result import AnswerResult
 
 
 def _parse_args(
@@ -38,12 +41,14 @@ def _parse_args(
     return parser.parse_args(list(argv))
 
 
-def _run_ask_pipeline(workspace: Path, question: str, runner_settings: object = None) -> str:
+def _run_ask_pipeline(
+    workspace: Path, question: str, runner_settings: object = None
+) -> AnswerResult:
     """Run the ask pipeline for CLI entry points."""
     import asyncio
-    from repobrain_engine.hub.pipeline import ask_pipeline
+    from repobrain_engine.hub.ask_pipeline import ask_result
 
-    return asyncio.run(ask_pipeline(workspace, question, runner_settings=runner_settings))
+    return asyncio.run(ask_result(workspace, question, runner_settings=runner_settings))
 
 
 def _split_answer_sections(answer_text: str) -> dict[str, object]:
@@ -95,7 +100,9 @@ def _split_answer_sections(answer_text: str) -> dict[str, object]:
     }
 
 
-def _emit_ask_json(workspace: Path, question: str, answer_text: str) -> None:
+def _emit_ask_json(
+    workspace: Path, question: str, answer_text: str | AnswerResult, *, partial: bool | None = None,
+) -> None:
     """Print the ask result as a stable JSON envelope on stdout.
 
     Guarantees a machine-parseable object so LLM tool wrappers never have to
@@ -104,9 +111,11 @@ def _emit_ask_json(workspace: Path, question: str, answer_text: str) -> None:
         {"answer": ..., "sources": [...], "limitations": [...],
          "workspace": ..., "question": ...}
     """
-    payload = _split_answer_sections(answer_text)
+    payload = answer_text.as_dict() if isinstance(answer_text, AnswerResult) else _split_answer_sections(answer_text)
     payload["workspace"] = str(workspace)
-    payload["question"] = question
+    if partial is not None:
+        payload["partial"] = partial
+    payload["question"] = redact_secrets(question)
     print(json.dumps(payload, ensure_ascii=False, indent=2))
 
 
@@ -153,7 +162,7 @@ def _debug_mode_enabled() -> bool:
 
 def _one_line_message(exc: BaseException) -> str:
     """Return an exception message without embedded newlines."""
-    message = str(exc).replace("\n", " ").replace("\r", " ").strip()
+    message = redact_secrets(exc).replace("\n", " ").replace("\r", " ").strip()
     return message or exc.__class__.__name__
 
 
@@ -180,8 +189,33 @@ def _handle_unexpected_cli_exception(exc: Exception) -> None:
         file=sys.stderr,
     )
     if _debug_mode_enabled():
-        traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
+        detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        print(redact_secrets(detail), file=sys.stderr, end="")
     sys.exit(1)
+
+
+@contextmanager
+def _workspace_command(workspace: Path, *, as_json: bool = False):
+    """Keep request-local redaction active while formatting any failure."""
+    from repobrain_engine.config import use_workspace_settings
+
+    with ExitStack() as scope:
+        try:
+            scope.enter_context(use_workspace_settings(workspace))
+            yield
+        except KeyboardInterrupt:
+            sys.exit(130)
+        except Exception as exc:
+            if as_json:
+                message = _one_line_message(exc)
+                if not isinstance(exc, ValueError):
+                    message = f"{type(exc).__name__}: {message}"
+                print(json.dumps({"error": message}, ensure_ascii=False), file=sys.stderr)
+            elif isinstance(exc, ValueError):
+                print(f"Error: {_one_line_message(exc)}", file=sys.stderr)
+            else:
+                _handle_unexpected_cli_exception(exc)
+            sys.exit(1)
 
 
 def ask_main(argv: Sequence[str] | None = None) -> None:
@@ -197,6 +231,8 @@ def ask_main(argv: Sequence[str] | None = None) -> None:
     )
     parser.add_argument("question", help="Natural language question about the project")
     parser.add_argument("--workspace", default=".", help="Project root (default: cwd)")
+    parser.add_argument("--project", help="Explicitly send selected project evidence to the workspace's model.")
+    parser.add_argument("--repo", action="append", dest="repos", help="Limit a project answer to selected members.")
     parser.add_argument(
         "--json",
         action="store_true",
@@ -216,10 +252,12 @@ def ask_main(argv: Sequence[str] | None = None) -> None:
     )
     args = _parse_args(parser, argv)
 
-    workspace = Path(args.workspace).resolve()
-    os.environ["WORKSPACE_PATH"] = str(workspace)
-
-    try:
+    if args.repos and not args.project:
+        if args.json:
+            _json_failure(ValueError("--repo requires --project for explicit model answers"))
+        parser.error("--repo requires --project for explicit model answers")
+    workspace = Path(args.workspace).expanduser().resolve()
+    with _workspace_command(workspace, as_json=args.json):
         runner_settings = None
         if args.profile:
             from repobrain_engine.hub.runner_profiles import (
@@ -228,38 +266,23 @@ def ask_main(argv: Sequence[str] | None = None) -> None:
             )
 
             runner_settings = settings_with_profile(get_profile(args.profile))
-        if runner_settings is not None:
+        partial = None
+        if args.project:
+            from repobrain_engine.hub.task_context import project_answer
+
+            answer_text, partial = project_answer(workspace, args.question, args.project, args.repos)
+        elif runner_settings is not None:
             answer_text = _run_ask_pipeline(
                 workspace, args.question, runner_settings=runner_settings
             )
         else:
             answer_text = _run_ask_pipeline(workspace, args.question)
         if args.json:
-            _emit_ask_json(workspace, args.question, answer_text)
+            _emit_ask_json(workspace, args.question, answer_text, partial=partial)
         else:
             print(answer_text)
-    except KeyboardInterrupt:
-        sys.exit(130)
-    except ValueError as exc:
-        if args.json:
-            print(
-                json.dumps({"error": str(exc)}, ensure_ascii=False),
-                file=sys.stderr,
-            )
-        else:
-            print(f"Error: {exc}", file=sys.stderr)
-        sys.exit(1)
-    except Exception as exc:  # noqa: BLE001 - CLI boundary formats unknown failures
-        if args.json:
-            print(
-                json.dumps(
-                    {"error": f"{exc.__class__.__name__}: {_one_line_message(exc)}"},
-                    ensure_ascii=False,
-                ),
-                file=sys.stderr,
-            )
-            sys.exit(1)
-        _handle_unexpected_cli_exception(exc)
+        if partial:
+            sys.exit(3)
 
 
 def _workspace_arg(values: list[str] | None) -> Path | list[Path]:
@@ -280,9 +303,7 @@ def _report(payload: dict) -> None:
 
 
 def _json_failure(exc: Exception) -> None:
-    from repobrain_engine.hub._utils import redact_secrets
-
-    message = redact_secrets(_one_line_message(exc))
+    message = _one_line_message(exc)
     print(json.dumps({"error": message}, ensure_ascii=False), file=sys.stderr)
     sys.exit(1)
 
@@ -291,20 +312,27 @@ def context_main(argv: Sequence[str] | None = None) -> None:
     """Return scoped local evidence. Never invoke a model or refresh a checkout."""
     parser = argparse.ArgumentParser(prog="rb-context", description=context_main.__doc__)
     _scope_options(parser)
+    parser.add_argument("question", nargs="?", help="Task description (uses context.v2 by default)")
     parser.add_argument("--task", default="", help="Task text to tokenize when no exact anchors are given")
     parser.add_argument("--anchor", dest="anchors", action="append", help="Literal symbol, route, event or error (repeatable)")
     parser.add_argument("--file", dest="files", action="append", help="Seed file, repo:path for a project (repeatable)")
     parser.add_argument("--expand", action="append", help="Expand a current evidence ref (repeatable)")
     parser.add_argument("--impact", action="store_true", help="Trace potential contract consumers")
+    parser.add_argument("--schema", choices=("context.v1", "context.v2"),
+                        help="Select context.v2 for published AI analysis, coverage and continuations.")
+    parser.add_argument("--cursor", help="Resume a context.v2 query with the original inputs.")
     parser.add_argument("--budget", type=int, default=6000, help="Total JSON character budget (512–100000)")
     parser.add_argument("--json", action="store_true", help="JSON is the default and only format")
     args = _parse_args(parser, argv)
+    if args.question is not None and args.task:
+        parser.error("Use a positional question or --task, not both.")
+    schema = args.schema or ("context.v2" if args.question is not None else "context.v1")
     try:
         from repobrain_engine.hub.context_pipeline import query_context
         _report(query_context(
-            _workspace_arg(args.workspace), task=args.task, anchors=args.anchors, files=args.files,
+            _workspace_arg(args.workspace), task=args.question or args.task, anchors=args.anchors, files=args.files,
             project=args.project, repos=args.repos, expand=args.expand,
-            impact=args.impact, budget=args.budget,
+            impact=args.impact, budget=args.budget, schema=schema, cursor=args.cursor,
         ))
     except KeyboardInterrupt:
         sys.exit(130)
@@ -325,7 +353,9 @@ def refresh_main(argv: Sequence[str] | None = None) -> None:
     )
     _scope_options(parser)
     parser.add_argument("--jobs", type=int, help="Concurrent project refreshes (default: 2)")
-    parser.add_argument("--scan-only", action="store_true", help="Build static indexes without a model")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--scan-only", action="store_true", help="Build static indexes without a model")
+    mode.add_argument("--facts", action="store_true", help="Build searchable AI analysis with source citations")
     parser.add_argument("--status", action="store_true", help="Report Git and knowledge versions without refreshing")
     parser.add_argument(
         "--full",
@@ -335,10 +365,10 @@ def refresh_main(argv: Sequence[str] | None = None) -> None:
     args = _parse_args(parser, argv)
 
     workspace = _workspace_arg(args.workspace)
-    if args.status and (args.full or args.scan_only or args.jobs is not None):
-        parser.error("--status cannot be combined with --full, --scan-only or --jobs")
+    if args.status and (args.full or args.scan_only or args.facts or args.jobs is not None):
+        parser.error("--status cannot be combined with --full, --scan-only, --facts or --jobs")
     if (isinstance(workspace, list) or args.status or args.project is not None
-            or args.repos or args.scan_only or args.jobs is not None):
+            or args.repos or args.scan_only or args.facts or args.jobs is not None):
         from repobrain_engine.hub.project_pipeline import project_status, refresh_project
         try:
             if args.status:
@@ -346,16 +376,14 @@ def refresh_main(argv: Sequence[str] | None = None) -> None:
             else:
                 _report(refresh_project(
                     workspace, project=args.project, repos=args.repos, full=args.full,
-                    scan_only=args.scan_only, jobs=args.jobs if args.jobs is not None else 2,
+                    scan_only=args.scan_only, facts=args.facts, jobs=args.jobs if args.jobs is not None else 2,
                 ))
             return
         except KeyboardInterrupt:
             sys.exit(130)
         except Exception as exc:  # CLI boundary
             _json_failure(exc)
-    os.environ["WORKSPACE_PATH"] = str(workspace)
-
-    try:
+    with _workspace_command(workspace):
         status = _run_refresh_pipeline(
             workspace=workspace,
             full=args.full,
@@ -365,13 +393,6 @@ def refresh_main(argv: Sequence[str] | None = None) -> None:
         print(format_refresh_result(status))
         if getattr(status, "exit_code", 0) != 0:
             sys.exit(int(status.exit_code))
-    except KeyboardInterrupt:
-        sys.exit(130)
-    except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        sys.exit(1)
-    except Exception as exc:  # noqa: BLE001 - CLI boundary formats unknown failures
-        _handle_unexpected_cli_exception(exc)
 
 
 def mcp_main(argv: Sequence[str] | None = None) -> None:

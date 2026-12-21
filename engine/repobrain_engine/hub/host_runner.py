@@ -17,9 +17,12 @@ import shlex
 import shutil
 import subprocess
 import tempfile
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from ._utils import redact_secrets as _redact_secrets
+from .ask_result import AnswerResult as HostRunnerAnswer
+from .storage import atomic_write_json, atomic_write_text
 
 
 DEFAULT_HOST_TIMEOUT_SECONDS = 600.0
@@ -44,29 +47,6 @@ class HostRunnerError(ValueError):
     """Raised when a local host runner cannot produce an answer."""
 
 
-@dataclass(frozen=True)
-class HostRunnerAnswer:
-    """Structured answer returned by a local host runner."""
-
-    answer: str
-    sources: list[str]
-    limitations: list[str]
-
-    def to_markdown(self) -> str:
-        """Render the structured payload as user-facing Markdown."""
-        parts = [self.answer.strip()]
-        if self.sources:
-            parts.append(
-                "Sources:\n" + "\n".join(f"- {source}" for source in self.sources)
-            )
-        if self.limitations:
-            parts.append(
-                "Limitations:\n"
-                + "\n".join(f"- {limitation}" for limitation in self.limitations)
-            )
-        return "\n\n".join(part for part in parts if part.strip())
-
-
 def normalize_host_runner_name(value: str | None) -> str:
     """Normalize a host runner name from env/settings."""
     return (value or "").strip().lower()
@@ -75,6 +55,17 @@ def normalize_host_runner_name(value: str | None) -> str:
 def is_host_runner_enabled(value: str | None) -> bool:
     """Return whether a supported local host runner was requested."""
     return normalize_host_runner_name(value) in SUPPORTED_HOST_RUNNERS
+
+
+def configured_host_runner(value: str | None) -> str:
+    """Reject unknown configured runners before selecting an answer backend."""
+    runner = normalize_host_runner_name(value)
+    if runner and runner not in SUPPORTED_HOST_RUNNERS:
+        raise HostRunnerError(
+            f"Unsupported RB_HOST_RUNNER={_redact_secrets(value)!r}. "
+            f"Supported values: {', '.join(sorted(SUPPORTED_HOST_RUNNERS))}."
+        )
+    return runner
 
 
 def is_host_runner_model(model: object) -> bool:
@@ -100,8 +91,9 @@ async def run_host_runner(
     output_mode: str | None = None,
     timeout_seconds: float | None = None,
     max_context_chars: int | None = None,
-) -> str:
-    """Run the configured local host runner and return Markdown output."""
+    structured: bool = False,
+) -> str | HostRunnerAnswer:
+    """Return structured data for the engine, or Markdown to direct callers."""
     runner_name = normalize_host_runner_name(runner)
     if runner_name not in SUPPORTED_HOST_RUNNERS:
         supported = ", ".join(sorted(SUPPORTED_HOST_RUNNERS))
@@ -133,7 +125,7 @@ async def run_host_runner(
             timeout_seconds=timeout_seconds,
             max_context_chars=max_context_chars,
         )
-    return answer.to_markdown()
+    return answer if structured else answer.to_markdown()
 
 
 async def run_codex_host_runner(
@@ -228,10 +220,7 @@ def _run_codex_host_runner_sync(
         tmp_path = Path(tmp_dir)
         schema_path = tmp_path / "codex_host_answer.schema.json"
         output_path = tmp_path / "codex_host_answer.json"
-        schema_path.write_text(
-            json.dumps(_host_answer_schema(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        atomic_write_json(schema_path, _host_answer_schema())
         cmd = build_codex_command(
             workspace=workspace,
             model=model_name,
@@ -378,11 +367,8 @@ def _run_generic_host_runner_sync(
         schema_path = tmp_path / "generic_host_answer.schema.json"
         output_path = tmp_path / "generic_host_answer.json"
         prompt_path = tmp_path / "generic_host_prompt.txt"
-        schema_path.write_text(
-            json.dumps(_host_answer_schema(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        prompt_path.write_text(prompt, encoding="utf-8")
+        atomic_write_json(schema_path, _host_answer_schema())
+        atomic_write_text(prompt_path, prompt)
 
         argv, uses_prompt_file = build_generic_command(
             template=template,
@@ -432,6 +418,8 @@ def _run_host_subprocess(
             cmd,
             cwd=str(workspace),
             text=True,
+            encoding="utf-8",
+            errors="replace",
             input=stdin_text,
             capture_output=True,
             timeout=timeout if timeout > 0 else None,
@@ -472,13 +460,13 @@ def _read_host_answer(
 def parse_host_runner_answer(raw_output: str) -> HostRunnerAnswer:
     """Parse a host runner JSON answer payload."""
     payload = _parse_json_object(raw_output)
-    answer = str(payload.get("answer") or "").strip()
-    if not answer:
+    answer = payload.get("answer")
+    if not isinstance(answer, str) or not answer.strip():
         raise HostRunnerError("Host runner returned JSON without a non-empty answer.")
     return HostRunnerAnswer(
-        answer=answer,
-        sources=_coerce_string_list(payload.get("sources")),
-        limitations=_coerce_string_list(payload.get("limitations")),
+        answer=_redact_secrets(answer.strip()),
+        sources=[_redact_secrets(item) for item in _coerce_string_list(payload.get("sources"))],
+        limitations=[_redact_secrets(item) for item in _coerce_string_list(payload.get("limitations"))],
     )
 
 
@@ -504,14 +492,14 @@ def _parse_json_object(raw_output: str) -> dict[str, Any]:
             if start == -1 or end == -1 or end < start:
                 raise HostRunnerError(
                     "Host runner returned non-JSON output. "
-                    f"Preview: {_redact_secrets(text[:400])}"
+                    f"Preview: {_redact_secrets(text)[:400]}"
                 )
             try:
                 payload = json.loads(text[start : end + 1])
             except json.JSONDecodeError as exc:
                 raise HostRunnerError(
                     "Host runner returned malformed JSON. "
-                    f"Preview: {_redact_secrets(text[:400])}"
+                    f"Preview: {_redact_secrets(text)[:400]}"
                 ) from exc
 
     if not isinstance(payload, dict):
@@ -533,8 +521,9 @@ def _build_host_prompt(
             "You are RepoBrain's local host runner for read-only codebase Q&A.\n"
             "You may inspect files in the workspace, but you must not modify files, run "
             "formatters, create commits, or perform network or write-side effects.\n"
-            "Use the supplied RepoBrain context first, then verify with source files "
-            "when needed. Cite concrete file paths and line numbers when possible.\n"
+            "Respect RepoBrain's scope. A scoped evidence request permits only its "
+            "provided evidence and citation IDs. For ordinary workspace questions, "
+            "verify with source files when needed and cite paths and lines.\n"
             "Return only JSON matching the provided output schema with keys: "
             "answer, sources, limitations."
         ),
@@ -548,7 +537,7 @@ def _build_host_prompt(
     if graph_context and graph_context.strip():
         sections.append("Graph context:\n" + graph_context.strip())
 
-    prompt = "\n\n".join(sections)
+    prompt = _redact_secrets("\n\n".join(sections))
     if max_context_chars > 0 and len(prompt) > max_context_chars:
         overflow_note = (
             "\n\n[RepoBrain note: context was truncated to fit "
@@ -634,9 +623,6 @@ def _resolve_max_context_chars(max_context_chars: int | None) -> int:
     )
 
 
-from repobrain_engine.hub._utils import redact_secrets as _redact_secrets
-
-
 # ---------------------------------------------------------------------------
 # Free-form text generation (used by rb-refresh via HostRunnerModel)
 #
@@ -689,6 +675,7 @@ def run_host_text_generation(
     This is the synchronous core shared by both the ``codex`` and ``generic``
     runners when driving ``rb-refresh`` through :class:`HostRunnerModel`.
     """
+    prompt = _redact_secrets(prompt)
     runner_name = normalize_host_runner_name(runner)
     if runner_name not in SUPPORTED_HOST_RUNNERS:
         supported = ", ".join(sorted(SUPPORTED_HOST_RUNNERS))
@@ -731,11 +718,8 @@ def run_host_text_generation(
         prompt_path = tmp_path / "generic_host_prompt.txt"
         # Schema is unused for text mode but kept so the same template works for
         # both ask (JSON) and refresh (text); the CLI may ignore {schema_file}.
-        schema_path.write_text(
-            json.dumps(_host_answer_schema(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        prompt_path.write_text(prompt, encoding="utf-8")
+        atomic_write_json(schema_path, _host_answer_schema())
+        atomic_write_text(prompt_path, prompt)
 
         argv, uses_prompt_file = build_generic_command(
             template=template,

@@ -147,6 +147,12 @@ class Settings(BaseSettings):
         ge=0,
         description="Advisory character target for concise module documents. Zero keeps the original prompt.",
     )
+    RB_CONTEXT_FACTS: bool = Field(
+        default=False,
+        description="Generate source-linked claims and a searchable domain vocabulary during refresh.",
+    )
+    RB_API_CONCURRENCY: int = Field(default=5, ge=1)
+    RB_REFRESH_CONCURRENCY: int = Field(default=8, ge=1)
     RB_REFRESH_SCAN_ONLY: bool = Field(
         default=False,
         description="Run refresh without LLM analysis and write scan artifacts only.",
@@ -203,6 +209,7 @@ class Settings(BaseSettings):
             ) / ".env"
         ),
         env_file_encoding="utf-8",
+        hide_input_in_errors=True,
         extra="ignore",
     )
 
@@ -267,7 +274,7 @@ def active_workspace_root() -> Path:
 
 @contextmanager
 def use_workspace_settings(workspace: Path) -> Iterator[None]:
-    """Bind a single MCP request to its workspace, including nested tool calls."""
+    """Bind one operation to its workspace, including nested tool calls."""
     root = workspace.resolve()
     scoped = Settings(PROJECT_ROOT=str(root), _env_file=str(root / ".env"))
     token = _request_settings.set(scoped)
@@ -306,6 +313,12 @@ def get_settings() -> Settings:
         env_path = Path(os.environ.get("WORKSPACE_PATH", str(Path.cwd()))) / ".env"
         _settings = Settings(_env_file=str(env_path))
     return _settings
+
+
+def loaded_api_key() -> str:
+    """Return the in-scope credential for redaction without opening an env file."""
+    current = _request_settings.get() or _settings
+    return current.OPENAI_API_KEY if current is not None else ""
 
 
 def reset_settings() -> None:

@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -228,6 +229,8 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
         expand: list[str] | None = None,
         impact: bool = False,
         budget: int = 6000,
+        schema: str = "context.v1",
+        cursor: str | None = None,
     ) -> dict[str, Any]:
         """Retrieve source evidence locally without calling a model or refreshing.
 
@@ -236,6 +239,9 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
         repo:path when searching multiple repositories. Use repos to narrow
         the configured scope and impact to trace dependents. The result budget
         accepts 512 to 100000 JSON characters (default 6000).
+        Select schema="context.v2" to reuse published model knowledge without
+        a new model call. Pass a returned cursor with unchanged inputs for
+        additional repository details, evidence or deeper relationships.
 
         Search: {"anchors": ["get_origin"], "files": ["api:app.py"]}
         Expand: {"expand": ["<returned ref>"], "repos": ["api"]}
@@ -252,7 +258,7 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
             return await asyncio.to_thread(
                 query_context, target, task=task, anchors=anchors, files=files,
                 project=project, repos=repos, expand=expand, impact=impact,
-                budget=budget, discover=False,
+                budget=budget, discover=False, schema=schema, cursor=cursor,
             )
         except Exception as exc:  # MCP errors must not expose private diagnostics.
             raise ValueError(_format_tool_error("get_context", exc)) from None
@@ -275,11 +281,12 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
         from repobrain_engine.hub.pipeline import ask_pipeline
 
         target = await resolve(ctx)
-        try:
-            with use_workspace_settings(target):
+        with ExitStack() as scope:
+            try:
+                scope.enter_context(use_workspace_settings(target))
                 return await ask_pipeline(target, question)
-        except Exception as exc:  # noqa: BLE001
-            return _format_tool_error("ask_project", exc)
+            except Exception as exc:  # noqa: BLE001
+                return _format_tool_error("ask_project", exc)
 
     async def refresh_project(full: bool = False, ctx: Context = None) -> str:
         """Automatically build, update or resume the project knowledge base.
@@ -297,24 +304,25 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
         from repobrain_engine.hub.pipeline import refresh_pipeline
 
         target = await resolve(ctx)
-        try:
-            with use_workspace_settings(target):
+        with ExitStack() as scope:
+            try:
+                scope.enter_context(use_workspace_settings(target))
                 status = await refresh_pipeline(target, full=full)
-            from repobrain_engine.hub.refresh_result import format_refresh_result
+                from repobrain_engine.hub.refresh_result import format_refresh_result
 
-            summary = format_refresh_result(status)
-            if status.overall_status != "success" or status.mode == "noop":
-                return summary
-            from repobrain_engine.hub.storage import knowledge_root
+                summary = format_refresh_result(status)
+                if status.overall_status != "success" or status.mode == "noop":
+                    return summary
+                from repobrain_engine.hub.storage import knowledge_root
 
-            rb_dir = knowledge_root(target)
-            return (
-                f"{summary}\n"
-                f"  {rb_dir / 'conventions.md'}\n"
-                f"  {rb_dir / 'structure.md'}"
-            )
-        except Exception as exc:  # noqa: BLE001
-            return _format_tool_error("refresh_project", exc)
+                rb_dir = knowledge_root(target)
+                return (
+                    f"{summary}\n"
+                    f"  {rb_dir / 'conventions.md'}\n"
+                    f"  {rb_dir / 'structure.md'}"
+                )
+            except Exception as exc:  # noqa: BLE001
+                return _format_tool_error("refresh_project", exc)
 
     if project is None:
         mcp.tool()(ask_project)

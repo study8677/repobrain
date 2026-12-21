@@ -123,7 +123,7 @@ A: The Knowledge Hub (`rb-ask`, `rb-refresh`, `rb report`, `rb log-decision`) ma
 A: Python, TypeScript/JavaScript, Go, Rust, Java, Kotlin, Swift, C/C++, and C#. The scanner uses a unified extension list to detect modules across all supported languages.
 
 **Q: What are structured facts?**
-A: Since April 2026, `rb-refresh` produces structured JSON claims with source evidence (file path + line range) per module. `rb-ask` verifies these claims against live source before answering, reducing hallucination and improving traceability.
+A: `rb-refresh --facts` creates versioned claims with source citations. Local `context.v2` queries recheck the inputs. A model explanation can still be wrong. See [agent context](AGENT_CONTEXT.md).
 
 ## 🤝 Contributing
 

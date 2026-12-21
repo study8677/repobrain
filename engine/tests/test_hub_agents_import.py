@@ -25,6 +25,31 @@ def test_build_ask_swarm_import_error():
             build_ask_swarm("test-model")
 
 
+def test_required_tools_cannot_silently_disappear():
+    from repobrain_engine.hub.agents import _wrap_tools
+
+    with patch.dict(sys.modules, {"agents": None}):
+        with pytest.raises(ImportError, match="Agent SDK"):
+            _wrap_tools({"inspect": lambda: None})
+
+
+def test_direct_reviewer_sanitizes_inventoried_knowledge_and_rejects_damaged_notes(tmp_path):
+    from repobrain_engine.hub.agents import build_ask_swarm
+    from repobrain_engine.hub.storage import atomic_write_text
+
+    atomic_write_text(tmp_path / "src/app.py", "def demo(): pass")
+    root = tmp_path / ".repobrain"
+    for name in ("map.md", "agents/src/main.md","modules/_git_insights.md","structure.md"):
+        atomic_write_text(root / name, "Source note Authorization: Bearer synthetic-credential")
+    router = build_ask_swarm("test-model", workspace=tmp_path)
+    assert "synthetic-credential" not in router.instructions
+    assert all("synthetic-credential" not in agent.instructions for agent in router.handoffs)
+    assert any("Source note" in agent.instructions for agent in router.handoffs)
+    (root / "structure.md").write_bytes(b"\xffbroken")
+    with pytest.raises(ValueError, match="structure.md"):
+        build_ask_swarm("test-model", workspace=tmp_path)
+
+
 def test_reasoning_effort_is_passed_through_model_settings_extra_body(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

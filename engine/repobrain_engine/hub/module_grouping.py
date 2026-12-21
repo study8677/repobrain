@@ -13,15 +13,14 @@ All file contents are pre-loaded into agent context — no tool calls needed.
 """
 from __future__ import annotations
 
-import json
 import os
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Sequence
 
 from repobrain_engine.hub._constants import SOURCE_CODE_EXTS
+from repobrain_engine.hub._utils import scan_file_allowed
 from repobrain_engine.hub.language_adapters import FileSemantics
 from repobrain_engine.hub.semantic_index import analyze_source_file
 
@@ -148,7 +147,7 @@ def load_module_files(module_path: Path, workspace: Path) -> list[SourceFile]:
         candidates = sorted(module_path.rglob("*"))
 
     for fpath in candidates:
-        if not fpath.is_file():
+        if not fpath.is_file() or not scan_file_allowed(fpath):
             continue
         if module_path == workspace and fpath.parent != workspace:
             continue

@@ -61,13 +61,6 @@ async def test_refresh_runs_independent_stages_in_parallel_and_records_telemetry
     monkeypatch.setattr(scanner, "render_knowledge_graph_markdown", lambda g: "# Graph\n")
     monkeypatch.setattr(scanner, "render_knowledge_graph_mermaid", lambda g: "graph TD\n")
     monkeypatch.setattr(refresh_mod, "_get_head_sha", lambda ws: "head-telemetry")
-    monkeypatch.setattr(refresh_mod, "_build_module_registry_entries", lambda *args: [])
-
-    async def fake_map(*args, **kwargs):
-        return "# Map\n"
-
-    monkeypatch.setattr(refresh_mod, "_generate_map_md", fake_map)
-
     active_stage_agents: set[str] = set()
     saw_module_and_git_overlap = False
 
@@ -98,7 +91,9 @@ async def test_refresh_runs_independent_stages_in_parallel_and_records_telemetry
     assert status.overall_status == "success"
     assert saw_module_and_git_overlap is True
     assert status.duration_seconds > 0
-    assert {"scan", "conventions", "structure", "knowledge_graph", "indexes", "module_docs", "git_insights", "module_registry"} <= set(status.stage_durations_seconds)
+    assert {"scan", "conventions", "structure", "knowledge_graph", "indexes", "module_docs", "git_insights"} <= set(status.stage_durations_seconds)
+    # The registry is derived once, after snapshot creation in the finalizer.
+    assert "module_registry" not in status.stage_durations_seconds
     assert status.token_usage.input_tokens == 330
     assert status.token_usage.output_tokens == 150
     assert status.token_usage.total_tokens == 480

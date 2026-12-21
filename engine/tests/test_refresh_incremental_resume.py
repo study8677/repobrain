@@ -72,14 +72,6 @@ def _patch_common_refresh(
     monkeypatch.setattr(scanner, "render_knowledge_graph_mermaid", lambda graph: "graph TD\n")
     monkeypatch.setattr(refresh_mod, "_get_head_sha", lambda workspace: "head-current")
 
-    monkeypatch.setattr(refresh_mod, "_build_module_registry_entries", lambda *args: [])
-
-    async def _fake_map(*args, **kwargs):
-        return "# Module Map\n"
-
-    monkeypatch.setattr(refresh_mod, "_generate_map_md", _fake_map)
-
-
 @pytest.mark.asyncio
 async def test_refresh_resume_skips_groups_completed_at_same_head(
     tmp_path: Path,
@@ -275,12 +267,14 @@ async def test_failed_document_write_is_not_checkpointed_as_success(tmp_path, mo
     from repobrain_engine.hub import refresh_pipeline as refresh_mod
     entries = [("src", [("group_a", _Group("group_a", ["src/a.py"]), _Agent("RefreshModule_src_group_a"))])]
     _patch_common_refresh(tmp_path, monkeypatch, report=ScanReport(root=tmp_path), module_entries=entries)
-    original_write = refresh_mod.atomic_write_text
+    from repobrain_engine.hub import group_facts
+
+    original_write = group_facts.atomic_write_text
     def fail_document(path, content):
         if path.name == "src.md":
             raise OSError("disk unavailable")
         return original_write(path, content)
-    monkeypatch.setattr(refresh_mod, "atomic_write_text", fail_document)
+    monkeypatch.setattr(group_facts, "atomic_write_text", fail_document)
     runner = AsyncMock(return_value=types.SimpleNamespace(final_output="# Fresh doc\n"))
     with patch.dict("sys.modules", {"agents": _mock_agents_module(runner)}):
         status = await refresh_mod._refresh_pipeline_into_generation(tmp_path)

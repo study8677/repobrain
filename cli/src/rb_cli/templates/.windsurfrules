@@ -9,6 +9,7 @@ Before acting:
 ## Locate code across modules and repositories
 
 When tracing behavior or assessing a change with unclear scope, prefer
-`rb-context` with one or more `--anchor` values. Check partial results and
-verify relevant files directly. Local edits in known files can proceed
+`rb-context "task description" --impact` for local, source-linked evidence.
+Use `--anchor` for exact symbols. Check coverage, limitations and current
+files before relying on model interpretations. Local edits in known files can proceed
 without a query. See `AGENTS.md` for project scope and optional model Q&A.

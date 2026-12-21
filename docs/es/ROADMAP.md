@@ -32,7 +32,7 @@ código y expone la misma capa mediante plugins, CLI y MCP.
 
 ### Fase 10: Knowledge Hub ✅
 - **Almacenamiento generativo**: base de conocimiento modular en directorio `.repobrain/`
-- **Evidencia estructurada**: claims JSON + verificación de fuente (ruta de archivo + rango de líneas)
+- **Evidencia estructurada** disponible con `rb-refresh --facts`. La ubicación de la fuente y la revisión de reglas se registran por separado.
 - **Soporte multi-lenguaje**: Python, TypeScript/JavaScript, Go, Rust, Java, Kotlin, Swift, C/C++, C#
 - **Host-runner**: backend CLI local (RB_HOST_RUNNER), sin necesidad de API key
 - **Refresh incremental**: `rb-refresh` solo actualiza agent-groups afectados

@@ -12,6 +12,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from repobrain_engine.hub._constants import LANG_MAP
+from repobrain_engine.hub._utils import scan_file_allowed
 
 
 # ---------------------------------------------------------------------------
@@ -51,7 +52,7 @@ def extract_structure(root: Path) -> str:
     # Collect all source files grouped by directory.
     dir_files: dict[str, list[Path]] = {}
     for item in sorted(root.rglob("*")):
-        if not item.is_file():
+        if not item.is_file() or not scan_file_allowed(item):
             continue
         try:
             rel = item.relative_to(root)
@@ -119,7 +120,7 @@ def generate_module_context(root: Path, module_name: str) -> str:
 
     dir_files: dict[str, list[Path]] = {}
     for item in sorted(module_path.rglob("*")):
-        if not item.is_file():
+        if not item.is_file() or not scan_file_allowed(item):
             continue
         try:
             rel = item.relative_to(root)
