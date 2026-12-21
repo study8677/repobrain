@@ -88,8 +88,10 @@ secretos comunes se redactan antes de escribir archivos del retrieval graph, per
 los fragmentos aún pueden incluir contenido del repositorio.
 
 El sandbox por defecto es una comodidad de desarrollo local, no una frontera para
-código no confiable. `SANDBOX_TYPE=microsandbox` es opt-in; si el runtime no está
-disponible, el engine muestra un warning y vuelve a ejecución local.
+código no confiable. `SANDBOX_TYPE=microsandbox` es opt-in. Un valor de
+`SANDBOX_TYPE` no soportado, incluido `e2b`, produce un error. Si Microsandbox no
+puede iniciar el sandbox, la ejecución falla con exit code 1 y el código no se
+ejecuta localmente en su lugar.
 
 ### Gestión de Memoria
 El agente gestiona la memoria con archivos markdown:

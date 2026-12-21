@@ -7,7 +7,7 @@ generado por agentes.
 
 - `local` (por defecto): ejecución por subprocess, sin configuración.
 - `microsandbox` (opt-in): ejecución mediante un servidor Microsandbox.
-- `e2b` (futuro): runtime placeholder.
+- Cualquier otro valor, incluido `e2b`, no está soportado.
 
 La postura por defecto prioriza comodidad de desarrollo en un workspace local
 confiable. El sandbox local no es una frontera para ejecutar código no confiable.
@@ -50,7 +50,7 @@ selecciona mediante `SANDBOX_TYPE`.
 
 | Variable | Defecto | Descripción |
 |----------|---------|-------------|
-| `SANDBOX_TYPE` | `local` | Runtime: `local`, `microsandbox`, `e2b` (futuro) |
+| `SANDBOX_TYPE` | `local` | Runtime: `local` o `microsandbox` |
 | `SANDBOX_TIMEOUT_SEC` | `30` | Tiempo máximo de ejecución (segundos) |
 | `SANDBOX_MAX_OUTPUT_KB` | `10` | Máximo stdout/stderr antes de truncar (KB) |
 
@@ -82,9 +82,16 @@ Solo se usan cuando `SANDBOX_TYPE=microsandbox`.
 - Proporciona fronteras más fuertes que un subprocess local.
 - Requiere disponibilidad del servidor Microsandbox.
 
-Si se solicita `SANDBOX_TYPE=microsandbox` o `SANDBOX_TYPE=e2b` y el runtime no
-está disponible, el engine muestra un warning y vuelve a ejecución local para no
-bloquear flujos de desarrollo. Trata esa caída como ejecución local confiable.
+El engine nunca vuelve a ejecución local. Los dos casos de fallo se ven
+distintos:
+
+- **Valor no soportado.** `get_sandbox()` lanza `ValueError` para cualquier
+  `SANDBOX_TYPE` distinto de `local` o `microsandbox` (se ignoran mayúsculas y
+  espacios alrededor), incluidos `e2b` y un valor vacío.
+- **Microsandbox no puede iniciar.** Si el servidor no responde o rechaza la
+  solicitud de inicio, `execute()` devuelve un resultado con `exit_code` 1, y
+  `stderr` contiene el error del servidor seguido de
+  `Start the server with: msb server start --dev`. El código no se ejecuta.
 
 ## Uso desde Código
 
@@ -102,7 +109,7 @@ print(result.meta)
 
 ## Solución de Problemas
 
-### "Microsandbox server unavailable"
+### "Failed to connect to Microsandbox server"
 
 ```bash
 msb server start --dev
