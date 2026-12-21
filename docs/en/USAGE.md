@@ -114,13 +114,21 @@ Doctor checks installation, backend selection and knowledge health offline. Use 
 
 ## Exposing RepoBrain as an MCP server
 
-Use this route for a client that consumes MCP tools. Build the knowledge base, then register the stdio server, for example in Claude Code:
+Use this route for a client that consumes MCP tools. If you only need local code evidence, register the stdio server and call `get_context` — it retrieves source evidence locally, without calling a model and without a prior model-backed refresh:
+
+```bash
+claude mcp add repobrain rb-mcp -- --workspace /path/to/project
+```
+
+Then ask the client for evidence with an exact code anchor, for example `get_context` with `{"anchors": ["get_origin"], "files": ["api:app.py"]}`. See the [evidence guide](AGENT_CONTEXT.md) for anchors, budgets and expanding returned references.
+
+For model-backed Q&A, build the knowledge base first, then register the same server:
 
 ```bash
 rb-refresh --workspace /path/to/project
 claude mcp add repobrain rb-mcp -- --workspace /path/to/project
 ```
 
-For other clients, use the [example MCP configuration](../examples/repobrain.mcp.json), replacing the project path and ensuring `rb-mcp` is on the client's PATH. The server exposes `ask_project(question)` and `refresh_project(full=False)`. Asking is read-only; refreshing updates the knowledge base, with `full=True` forcing a new complete build.
+For other clients, use the [example MCP configuration](../examples/repobrain.mcp.json), replacing the project path and ensuring `rb-mcp` is on the client's PATH. This single-checkout server exposes `get_context(...)`, `ask_project(question)` and `refresh_project(full=False)`. Asking is read-only; refreshing updates the knowledge base, with `full=True` forcing a new complete build. The explicit project-manifest server (`rb-mcp --project /path/to/project.json`) exposes only the read-only `get_context` tool.
 
 This server integration is separate from RepoBrain consuming external MCP servers such as databases or GitHub. See [MCP Integration](MCP_INTEGRATION.md) for external tools, [Sandbox Execution](SANDBOX.md) for execution boundaries, and [Swarm Protocol](SWARM_PROTOCOL.md) for internal routing and generation details.
