@@ -42,3 +42,46 @@ def test_log_decision_creates_file(tmp_path: Path) -> None:
     content = log.read_text(encoding="utf-8")
     assert "Use PostgreSQL" in content
     assert "Team has deep expertise" in content
+
+
+def test_log_decision_repeated_entries_across_workspaces(tmp_path: Path) -> None:
+    """Repeated log-decision calls append in order and isolate workspaces."""
+    ws_a = tmp_path / "workspace_a"
+    ws_b = tmp_path / "workspace_b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+
+    a_first = ("Use SQLite WAL", "Low overhead — preserves UTF-8 café & naïve entries ✓")
+    a_second = ("Pin lockfile hashes", "Deterministic CI builds across hosts")
+    b_only = ("Adopt Redis queue", "Decouple background workers in workspace B")
+
+    for decision, rationale, ws in [
+        (*a_first, ws_a),
+        (*a_second, ws_a),
+        (*b_only, ws_b),
+    ]:
+        res = runner.invoke(
+            app,
+            ["log-decision", decision, rationale, "--workspace", str(ws)],
+        )
+        assert res.exit_code == 0
+        assert "Logged decision" in res.output
+
+    log_a = ws_a / ".repobrain" / "decisions" / "log.md"
+    log_b = ws_b / ".repobrain" / "decisions" / "log.md"
+    assert log_a.exists()
+    assert log_b.exists()
+
+    content_a = log_a.read_text(encoding="utf-8")
+    content_b = log_b.read_text(encoding="utf-8")
+
+    for text in (*a_first, *a_second):
+        assert content_a.count(text) == 1
+        assert text not in content_b
+
+    assert content_a.index(a_first[0]) < content_a.index(a_second[0])
+    assert content_a.index(a_first[1]) < content_a.index(a_second[1])
+
+    for text in b_only:
+        assert content_b.count(text) == 1
+        assert text not in content_a
