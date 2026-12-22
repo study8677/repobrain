@@ -177,3 +177,14 @@ def test_context_wrapper_forwards_task_as_joined_option(tmp_path):
             "--budget",
             "6000",
         )
+
+
+def test_context_wrapper_rejects_question_and_task_together(tmp_path):
+    with patch("rb_cli.cli._run_hub", return_value=0) as run:
+        result = CliRunner().invoke(
+            app,
+            ["context", "positional question", "--task", "task question"],
+        )
+        assert result.exit_code == 2
+        assert "Use either a question or --task." in result.output
+        run.assert_not_called()
