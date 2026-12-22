@@ -216,15 +216,29 @@ def _git_commit_lag(workspace: Path, *, root: Path | None = None) -> str:
     if not re.fullmatch(r"[0-9a-fA-F]{4,64}", last_sha):
         return ".last_refresh_sha invalid"
     try:
-        result = _doctor_git(workspace, "rev-list", "--count", f"{last_sha}..HEAD")
+        result = _doctor_git(workspace, "rev-list", "--left-right", "--count", f"{last_sha}...HEAD")
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"git freshness unavailable ({type(exc).__name__})"
     if result.returncode:
         return f"git freshness unavailable (git rev-list exited {result.returncode})"
-    count = result.stdout.strip()
-    if not count.isdecimal():
+    counts = result.stdout.strip().split()
+    if len(counts) != 2 or not all(count.isdecimal() for count in counts):
         return "git freshness unavailable (invalid count)"
-    return f"{count} commit(s) behind HEAD"
+    ahead, behind = (int(count) for count in counts)
+    if ahead == 0 and behind == 0:
+        return "0 commit(s) behind HEAD"
+    if ahead == 0:
+        return f"{behind} commit(s) behind HEAD"
+    if behind == 0:
+        return (
+            f"knowledge from newer commit {last_sha[:12]} "
+            f"({ahead} commit(s) ahead of HEAD); run rb-refresh to update knowledge"
+        )
+    return (
+        f"knowledge from divergent commit {last_sha[:12]} "
+        f"({ahead} commit(s) ahead, {behind} commit(s) behind HEAD); "
+        "run rb-refresh to update knowledge"
+    )
 
 
 def _active_knowledge_root(workspace: Path) -> Path:
