@@ -83,6 +83,42 @@ def test_go_adapter_extracts_package_imports_symbols_entrypoints_and_tests(
     assert test_semantics.test_targets == ["example.com/app/internal/service"]
 
 
+def test_go_adapter_keeps_each_signature_to_its_own_declaration(tmp_path: Path) -> None:
+    """A signature must not swallow the declarations that follow it."""
+    path = tmp_path / "store.go"
+    _write_text(
+        path,
+        (
+            "package store\n\n"
+            "type ID int\n\n"
+            "type Handler func(id ID) error\n\n"
+            "type Empty struct{}\n\n"
+            "type Store struct {\n\titems map[ID]string\n}\n\n"
+            "func (s *Store) Len() int { return len(s.items) }\n\n"
+            "func (s *Store) init() {}\n\n"
+            "func Open(\n\tpath string,\n) (\n\t*Store, error,\n) {\n"
+            "\ttype row struct {\n\t\tid ID\n\t}\n"
+            "\treturn nil, nil\n}\n\n"
+            "func init() {}\n"
+        ),
+    )
+
+    semantics = analyze_source_file(tmp_path, path)
+
+    assert [(symbol.name, symbol.signature) for symbol in semantics.symbols] == [
+        ("ID", "type ID int"),
+        ("Handler", "type Handler func(id ID) error"),
+        ("Empty", "type Empty struct{}"),
+        ("Store", "type Store struct {"),
+        ("Len", "func (s *Store) Len() int { return len(s.items) }"),
+        ("init", "func (s *Store) init() {}"),
+        ("Open", "func Open(\n\tpath string,\n) (\n\t*Store, error,\n) {"),
+        ("init", "func init() {}"),
+    ]
+    # Only the package-level init runs at startup, not the method.
+    assert semantics.entrypoints == ["init"]
+
+
 def test_typescript_adapter_extracts_imports_symbols_and_tests(tmp_path: Path) -> None:
     """TS/JS adapter should capture imports, exported symbols, and test metadata."""
     _write_text(
