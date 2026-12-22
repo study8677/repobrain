@@ -12,6 +12,27 @@
 
 The first refresh creates the project-local `.repobrain/` knowledge directory automatically.
 
+## Interpreting `rb doctor`
+
+Run the local diagnostic check from the project root:
+
+```bash
+rb doctor
+```
+
+By default, `rb doctor` runs offline: it checks that the engine is installed, that configuration is present and valid, and reports local `.repobrain/` knowledge health and the `rb-mcp` diagnostic log path.
+
+| Condition | Output prefix | Exit code | Next step |
+| --- | --- | --- | --- |
+| Missing engine (`Engine install: not found`) | `✗` | `1` (blocking) | Install the engine CLI with `pipx install "git+https://github.com/study8677/repobrain.git#subdirectory=engine"` (or ensure `rb-ask` / `repobrain_engine` is available). |
+| Missing or invalid configuration (unreadable `.env`, missing required `OPENAI_*` / `RB_HOST_*` values, or missing `.env` with no valid process environment config) | `✗` | `1` (blocking) | In Claude Code, run `/repobrain:rb-setup` in the project root. From a shell, create or fix `.env` or export the required `OPENAI_*` / `RB_HOST_*` variables (see [INSTALL.md](../../INSTALL.md)). |
+| Stale or missing knowledge (`Knowledge base health`: e.g., `N commit(s) behind HEAD`, missing `.repobrain/`, or degraded) | `⚠` | `0` (warning) | Run `rb refresh` (or `/repobrain:rb-refresh`) to build or update `.repobrain/` for the current `HEAD`. |
+
+Note that a missing `.env` file alone is **not** blocking when valid provider configuration is present in the process environment (`✓ process env config:`). Conversely, a zero exit code from plain `rb doctor` **does not** prove that the knowledge base is up to date or that your LLM provider is reachable:
+
+- Stale or missing knowledge is reported as a `⚠` warning and still exits `0`.
+- Provider reachability is skipped in the default offline run. Run `rb doctor --check-provider` when you want to probe the configured `ask` provider using its saved credentials.
+
 ## CLI Command Not Found
 
 Symptom:

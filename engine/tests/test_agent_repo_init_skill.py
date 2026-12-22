@@ -9,6 +9,11 @@ from types import ModuleType
 
 import pytest
 
+from repobrain_engine.skills.agent_repo_init_core import (
+    RepoInitOptions,
+    initialize_agent_repo,
+)
+
 
 def _load_skill_module() -> ModuleType:
     """Load the skill tools module from its filesystem path.
@@ -123,6 +128,28 @@ def test_init_agent_repo_rejects_destination_inside_template_repo() -> None:
         module.init_agent_repo("nested-project", str(template_root))
 
 
+def test_init_agent_repo_rejected_destination_creates_no_directories(
+    tmp_path: Path,
+) -> None:
+    """Leave the template untouched when a nested destination is rejected.
+
+    Args:
+        tmp_path: Temporary directory managed by pytest.
+    """
+
+    template_root = tmp_path / "template"
+    template_root.mkdir()
+
+    options = RepoInitOptions(
+        project_name="demo",
+        destination_root=str(template_root / "unused" / "out"),
+    )
+    with pytest.raises(ValueError, match="outside the current template repository"):
+        initialize_agent_repo(options, template_root=template_root)
+
+    assert list(template_root.iterdir()) == []
+
+
 def test_portable_script_runs_with_template_override(tmp_path: Path) -> None:
     """Run portable init script against a synthetic template root.
 
@@ -177,3 +204,42 @@ def test_portable_script_runs_with_template_override(tmp_path: Path) -> None:
     assert "run /rb-setup (or configure OPENAI_* in .env)" in payload["next_steps"]
     assert "rb-refresh --workspace ." in payload["next_steps"]
     assert "run /rb-setup (or configure OPENAI_* in .env)" in payload["next_steps"]
+
+
+def test_portable_script_rejected_destination_creates_no_directories(
+    tmp_path: Path,
+) -> None:
+    """Reject a nested destination without creating its missing parents.
+
+    Args:
+        tmp_path: Temporary directory managed by pytest.
+    """
+
+    template_root = tmp_path / "template"
+    template_root.mkdir()
+
+    script_path = (
+        Path(__file__).resolve().parents[2]
+        / "skills"
+        / "agent-repo-init"
+        / "scripts"
+        / "init_project.py"
+    )
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--project-name",
+            "demo",
+            "--destination-root",
+            str(template_root / "unused" / "out"),
+            "--template-root",
+            str(template_root),
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+    assert completed.returncode != 0
+    assert "outside the current template repository" in completed.stderr
+    assert list(template_root.iterdir()) == []

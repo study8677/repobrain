@@ -45,6 +45,11 @@ app = typer.Typer(
 )
 console = Console()
 
+_CONFIG_HINT: Final = (
+    "configure .env (see INSTALL.md), or run /repobrain:rb-setup (Claude Code) "
+    "or /rb-setup (Codex CLI)"
+)
+
 
 # ── Helpers ─────────────────────────────────────────────────────────
 
@@ -577,11 +582,11 @@ def doctor_cmd(
         routes = provider_routes(values)
         source = configuration_source(env_exists, values, user_applied)
         if routes.problem:
-            _doctor_print(f"✗ {source} config: {routes.problem}; run rb-setup")
+            _doctor_print(f"✗ {source} config: {routes.problem}; {_CONFIG_HINT}")
             blocking = True
         elif routes.ask == "unconfigured":
             reason = ".env missing" if not env_exists else "missing API or host configuration"
-            _doctor_print(f"✗ .env config: {reason}; run rb-setup")
+            _doctor_print(f"✗ .env config: {reason}; {_CONFIG_HINT}")
             blocking = True
         else:
             fields = []
@@ -618,7 +623,7 @@ def report_cmd(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
 ) -> None:
     """Log a report to .repobrain/memory/reports.md (no LLM needed)."""
-    workspace_path = Path(workspace).resolve()
+    workspace_path = Path(workspace).expanduser().resolve()
     target = append_to_memory(workspace_path, "reports.md", message)
     console.print(f"[green]Logged report to {target.relative_to(workspace_path)}[/green]")
 
@@ -630,7 +635,7 @@ def log_decision_cmd(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
 ) -> None:
     """Log an architectural decision to .repobrain/decisions/log.md (no LLM needed)."""
-    workspace_path = Path(workspace).resolve()
+    workspace_path = Path(workspace).expanduser().resolve()
     target = append_decision(workspace_path, decision, rationale)
     console.print(f"[green]Logged decision to {target.relative_to(workspace_path)}[/green]")
 

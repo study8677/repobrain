@@ -31,6 +31,11 @@ def _context(build: object) -> str | None:
     return None
 
 
+def _escape_cell(value: object) -> str:
+    text = str(value).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    return text.replace("|", "\\|").strip()
+
+
 def _aliases(service: dict) -> set[str]:
     names = set()
     networks = service.get("networks")
@@ -136,8 +141,8 @@ def main(argv: list[str] | None = None) -> int:
     print("| --- | --- | --- | --- |")
     for row in rows.values():
         print(
-            f"| {row['service']} | {row['repo'] or 'unresolved'} | "
-            f"{row['context'] or '-'} | {row['reason']} |"
+            f"| {_escape_cell(row['service'])} | {_escape_cell(row['repo'] or 'unresolved')} | "
+            f"{_escape_cell(row['context'] or '-')} | {_escape_cell(row['reason'])} |"
         )
     for host in args.host:
         print(json.dumps(owners_for_host(host, compose, rows)))
