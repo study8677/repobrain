@@ -308,6 +308,8 @@ def test_adapter_examples(path, text, role, key):
         ("client.js", "fetch(`/items/${id}`)"),
         ("client.ts", "fetch('/x', opts)"),
         ("client.ts", "fetch('/x', {method: verb})"),
+        ("client.ts", "fetch('/x', {[k]: 'POST'})"),
+        ("client.ts", "fetch('/x', {method: 'POST', [k]: 'GET'})"),
         ("client.go", 'http.Get("/orders/" + suffix)'),
         ("api.py", 'topic = "refund"\npublish(topic, payload)'),
         ("api.py", 'publish("refund." + version, payload)'),
@@ -326,6 +328,11 @@ const example = "fetch('/example')";""",
 )
 def test_never_guess_dynamic_or_comment_calls(path, text):
     assert extract_relations(path, text) == []
+
+
+def test_fetch_literal_computed_method_key():
+    [row] = extract_relations("client.ts", "fetch('/x', {['method']: 'POST'})")
+    assert row["key"] == "POST /x"
 
 
 def test_rpc_qualified_paths_prevent_collisions_and_disclose_declarations():
