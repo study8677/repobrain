@@ -110,6 +110,11 @@ def verify_pages(
             raise RuntimeError("Invalid or repeated repository cursor.")
         visited.add(cursor)
         page = query_context(workspace, **request, cursor=cursor)
+        if page.get("schema") != request["schema"] or page.get("page") != "repos":
+            raise RuntimeError(
+                f"Continuation page must declare schema={request['schema']!r} and page='repos' "
+                f"(got schema={page.get('schema')!r}, page={page.get('page')!r})."
+            )
         _size(page, request["budget"])
         _check_counts(page, len(names), missing)
         rows = _states(page, dirty=dirty, missing=missing)
