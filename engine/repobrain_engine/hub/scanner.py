@@ -423,6 +423,7 @@ def _read_entry_points(root: Path, config_contents: dict[str, str]) -> dict[str,
     candidates.extend(_COMMON_ENTRY_FILES)
 
     entry_points: dict[str, str] = {}
+    seen_paths: set[Path] = set()
     for rel in candidates:
         if not isinstance(rel, str) or not rel:
             continue
@@ -434,11 +435,12 @@ def _read_entry_points(root: Path, config_contents: dict[str, str]) -> dict[str,
             continue
         if not path.is_file():
             continue
-        if rel in entry_points:
+        if path in seen_paths:
             continue
         text = _read_file_head(path, _ENTRY_POINT_LINE_LIMIT)
         if text is not None:
             entry_points[rel] = text
+            seen_paths.add(path)
         if len(entry_points) >= 5:
             break
 

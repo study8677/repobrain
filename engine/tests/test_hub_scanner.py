@@ -3,6 +3,8 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from repobrain_engine.hub._constants import WORKSPACE_ROOT_MODULE_ID
 from repobrain_engine.hub.scanner import (
     ScanReport,
@@ -374,6 +376,17 @@ def test_full_scan_detects_valid_package_json_main(tmp_path: Path) -> None:
 
     assert "src/index.js" in report.entry_points
     assert "export const ok = true;" in report.entry_points["src/index.js"]
+
+
+@pytest.mark.parametrize("main", ["index.js", "./index.js"])
+def test_full_scan_counts_each_resolved_entry_once(tmp_path: Path, main: str) -> None:
+    (tmp_path / "package.json").write_text(json.dumps({"main": main}), encoding="utf-8")
+    for name in ("index.js", "main.py", "app.py", "manage.py", "main.go"):
+        (tmp_path / name).write_text(name, encoding="utf-8")
+
+    report = full_scan(tmp_path)
+
+    assert list(report.entry_points) == [main, "main.py", "app.py", "manage.py", "main.go"]
 
 
 def test_full_scan_blocks_relative_traversal_in_package_json_main(tmp_path: Path) -> None:
