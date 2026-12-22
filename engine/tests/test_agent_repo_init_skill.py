@@ -123,6 +123,45 @@ def test_init_agent_repo_rejects_destination_inside_template_repo() -> None:
         module.init_agent_repo("nested-project", str(template_root))
 
 
+def test_portable_script_rejects_nested_destination_without_creating_dirs(
+    tmp_path: Path,
+) -> None:
+    """Reject a nested destination inside the template without creating parents.
+
+    Args:
+        tmp_path: Temporary directory managed by pytest.
+    """
+
+    template_root = tmp_path / "template"
+    template_root.mkdir()
+    missing_parent = template_root / "unused"
+    script_path = (
+        Path(__file__).resolve().parents[2]
+        / "skills"
+        / "agent-repo-init"
+        / "scripts"
+        / "init_project.py"
+    )
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--project-name",
+            "demo",
+            "--destination-root",
+            str(missing_parent / "out"),
+            "--template-root",
+            str(template_root),
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+    assert completed.returncode != 0
+    assert "outside the current template repository" in completed.stderr
+    assert not missing_parent.exists()
+
+
 def test_portable_script_runs_with_template_override(tmp_path: Path) -> None:
     """Run portable init script against a synthetic template root.
 
