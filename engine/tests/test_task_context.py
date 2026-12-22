@@ -8,7 +8,9 @@ from types import SimpleNamespace
 import pytest
 
 from repobrain_engine.config import use_workspace_settings
+from repobrain_engine.hub.context_evidence import EvidenceSet
 from repobrain_engine.hub.context_pipeline import query_context, _size
+from repobrain_engine.hub.context_response import Page, pack_task
 from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
 from repobrain_engine.hub.storage import (
     atomic_write_json,
@@ -319,6 +321,36 @@ def test_depth_continuation_exposes_third_hop(members, commit_workspace):
     expanded = _query(roots, anchors=["submitRefund"], cursor=doc["continuations"]["depth"])
     assert len(expanded["links"]) == 3 and not expanded["coverage"]["depth_limited"]
     assert "credit.done" in {r["key"] for r in expanded["links"]}
+
+
+@pytest.mark.parametrize("budget, page_lengths", [(1100, [1, 1, 1]), (2500, [3])])
+def test_evidence_continuation_notice_matches_remaining_pages(budget, page_lengths):
+    states = [{"id": "demo", "state": "available", "skipped": 1}]
+    items = [
+        {"repo": "demo", "path": f"module_{i}.py", "kind": "source", "text": "x" * 300}
+        for i in range(3)
+    ]
+    evidence = EvidenceSet(items=items)
+    warning = "Some source files were skipped."
+    notice = "Evidence page is incomplete. Use the continuation or increase --budget."
+    cursor = None
+    seen = []
+    for length in page_lengths:
+        page = Page.for_query({}, {}, (), cursor)
+        result = pack_task(states, evidence, budget=budget, page=page)
+        assert _size(result) <= budget
+        assert result["matches"] == len(items)
+        assert len(result["evidence"]) == length
+        assert result["omitted"] == len(items) - length
+        seen.extend(result["evidence"])
+        cursor = result["continuations"].get("evidence")
+        if len(seen) < len(items):
+            assert cursor is not None
+            assert result["limitations"] == [warning, notice]
+        else:
+            assert cursor is None
+            assert result["limitations"] == [warning]
+    assert seen == items
 
 
 @pytest.mark.asyncio
