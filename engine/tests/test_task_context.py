@@ -257,6 +257,25 @@ def test_frequent_literal_only_materializes_the_current_page(tmp_path, commit_wo
     assert first["evidence"][-1]["lines"][1] < second["evidence"][0]["lines"][0]
 
 
+def test_final_evidence_page_drops_incomplete_notice(tmp_path, commit_workspace):
+    atomic_write_text(tmp_path / "many.py", "# recurring_name\n" * 6000)
+    commit_workspace(tmp_path)
+    notice = "Evidence page is incomplete. Use the continuation or increase --budget."
+    opts = {"anchors": ["recurring_name"], "budget": 2200}
+    page = _query(tmp_path, **opts)
+    assert notice in page["limitations"] and "evidence" in page["continuations"]
+    pages = 1
+    while "evidence" in page["continuations"]:
+        page = _query(tmp_path, cursor=page["continuations"]["evidence"], **opts)
+        pages += 1
+        assert _size(page) <= 2200
+        if "evidence" in page["continuations"]:
+            assert notice in page["limitations"]
+    assert pages > 2
+    assert notice not in page["limitations"]
+    assert "Evidence" not in " ".join(page["limitations"])
+
+
 def test_v2_scope_missing_checkout_and_limits_are_visible(members):
     (members / "worker").rename(members / "offline")
     doc = _query(members, task="issue_refund", impact=True)
