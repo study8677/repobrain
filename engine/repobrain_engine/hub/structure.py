@@ -60,8 +60,6 @@ def extract_structure(root: Path) -> str:
     from repobrain_engine.hub.scanner import _find_venv_dirs, _should_skip
 
     venv_dirs = _find_venv_dirs(root)
-    sections: list[str] = []
-    total_chars = len(_STRUCTURE_HEADER)
 
     # Collect all source files grouped by directory.
     dir_files: dict[str, list[Path]] = {}
@@ -80,6 +78,8 @@ def extract_structure(root: Path) -> str:
         parent = str(rel.parent) if str(rel.parent) != "." else "."
         dir_files.setdefault(parent, []).append(item)
 
+    dir_sections: list[tuple[str, list[str], int]] = []
+    full_parts: list[str] = []
     for dir_path in sorted(dir_files):
         dir_lines: list[str] = []
         display_dir = dir_path if dir_path != "." else "(root)"
@@ -99,22 +99,42 @@ def extract_structure(root: Path) -> str:
 
         header = f"## {display_dir}/  ({file_count} files, {total_lines} lines)"
         section = header + ("\n" + "\n".join(dir_lines) if dir_lines else "")
+        dir_sections.append((header, dir_lines, file_count))
+        full_parts.append(section)
 
+    full_output = _STRUCTURE_HEADER + _SECTION_SEPARATOR.join(full_parts)
+    if len(full_output) <= _STRUCTURE_LIMIT:
+        return full_output
+
+    total_files = sum(file_count for _, _, file_count in dir_sections)
+    # Reserve room for an omission marker so later entries are never dropped
+    # silently when an earlier directory fits almost exactly.
+    marker_reserve = len(_SECTION_SEPARATOR) + len(_truncation_marker(total_files))
+
+    sections: list[str] = []
+    total_chars = len(_STRUCTURE_HEADER)
+    files_before = 0
+    for index, (header, dir_lines, file_count) in enumerate(dir_sections):
+        section = full_parts[index]
         separator_len = len(_SECTION_SEPARATOR) if sections else 0
         remaining = _STRUCTURE_LIMIT - total_chars - separator_len
-        if len(section) <= remaining:
+        is_last = index == len(dir_sections) - 1
+        reserve = 0 if is_last else marker_reserve
+        if len(section) <= remaining - reserve:
             sections.append(section)
             total_chars += separator_len + len(section)
+            files_before += file_count
             continue
 
-        # Directory exceeds the remaining budget: keep the longest deterministic
-        # prefix of complete file rows that fits alongside a truncation marker.
+        # Directory exceeds the remaining budget: keep the longest prefix of
+        # complete file rows that fits alongside a truncation marker.
+        later_files = total_files - files_before - file_count
         best_prefix = -1
         rows_len = 0
         for prefix in range(file_count + 1):
             if prefix:
                 rows_len += len(dir_lines[prefix - 1]) + (1 if prefix > 1 else 0)
-            marker = _truncation_marker(file_count - prefix)
+            marker = _truncation_marker(later_files + file_count - prefix)
             candidate_len = len(header) + 1 + len(marker)
             if prefix:
                 candidate_len += rows_len + 1
@@ -123,7 +143,7 @@ def extract_structure(root: Path) -> str:
             best_prefix = prefix
 
         if best_prefix >= 0:
-            marker = _truncation_marker(file_count - best_prefix)
+            marker = _truncation_marker(later_files + file_count - best_prefix)
             if best_prefix:
                 partial = (
                     header + "\n" + "\n".join(dir_lines[:best_prefix]) + "\n" + marker
@@ -132,6 +152,11 @@ def extract_structure(root: Path) -> str:
                 partial = header + "\n" + marker
             sections.append(partial)
             total_chars += separator_len + len(partial)
+        else:
+            marker = _truncation_marker(total_files - files_before)
+            if len(marker) <= remaining:
+                sections.append(marker)
+                total_chars += separator_len + len(marker)
         break
 
     return _STRUCTURE_HEADER + _SECTION_SEPARATOR.join(sections)

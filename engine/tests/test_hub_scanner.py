@@ -704,7 +704,7 @@ def test_extract_structure_oversized_first_directory_keeps_prefix(
         for index in range(len(rows))
     ]
     assert rows == expected_rows
-    omitted = total_files - len(rows)
+    omitted = total_files + 1 - len(rows)
     marker = (
         f"(truncated — {omitted} more file entries omitted, "
         "50000 char limit reached)"
@@ -736,3 +736,31 @@ def test_extract_structure_partial_section_fits_small_budget(
         f"(truncated — {100 - len(rows)} more file entries omitted, "
         "800 char limit reached)"
     )
+
+
+def test_extract_structure_almost_full_directory_marks_later_entries_omitted(
+    tmp_path: Path,
+) -> None:
+    """A near-budget first directory still leaves room for an omission marker."""
+    aaa = tmp_path / "aaa"
+    aaa.mkdir()
+    total_files = 1247
+    for index in range(total_files):
+        (aaa / f"file_{index:04d}.py").write_text("x = 1\n", encoding="utf-8")
+    zzz = tmp_path / "zzz"
+    zzz.mkdir()
+    (zzz / "test.py").write_text("y = 2\n", encoding="utf-8")
+
+    result = extract_structure(tmp_path)
+
+    assert len(result) <= 50_000
+    rows = [line for line in result.splitlines() if line.startswith("- `")]
+    assert 0 < len(rows) < total_files
+    assert "- `zzz/test.py`" not in result
+    omitted = total_files + 1 - len(rows)
+    marker = (
+        f"(truncated — {omitted} more file entries omitted, "
+        "50000 char limit reached)"
+    )
+    assert marker in result
+    assert result == extract_structure(tmp_path)
