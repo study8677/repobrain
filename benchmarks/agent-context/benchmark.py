@@ -8,6 +8,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 from fixtures import SOURCES
@@ -221,6 +222,8 @@ def _read_submission(path: Path) -> dict:
 
 def report(root: Path) -> dict:
     """Include every planned task and keep unavailable measurements explicit."""
+    if not root.exists():
+        raise FileNotFoundError(f"Results path does not exist: {root}")
     archive = json.loads(_read(root)) if root.is_file() else None
     if root.is_file() and (
         not isinstance(archive, dict) or any(not isinstance(v, dict) for v in archive.values())
@@ -292,7 +295,11 @@ def main() -> None:
         if not result["passed"]:
             raise SystemExit(1)
     else:
-        print(json.dumps(report(args.root), indent=2))
+        try:
+            print(json.dumps(report(args.root), indent=2))
+        except FileNotFoundError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 
 import pytest
 
@@ -170,6 +171,26 @@ def test_report_counts_missing_and_failed_attempts_and_preserves_unknowns(tmp_pa
     assert rows["multi", "static"]["status"] == "invalid_output"
     assert rows["single", "ai"]["status"] == "missing"
     assert rows["single", "ai"]["metrics"]["total_tokens"] is None
+
+
+def test_report_rejects_nonexistent_results_path_and_allows_empty_dir(
+    tmp_path, monkeypatch, capsys
+):
+    missing = tmp_path / "does-not-exist"
+    with pytest.raises(FileNotFoundError, match=r"does-not-exist"):
+        bench.report(missing)
+
+    monkeypatch.setattr(sys, "argv", ["benchmark.py", "report", str(missing)])
+    with pytest.raises(SystemExit) as stopped:
+        bench.main()
+    assert stopped.value.code == 1
+    assert "does-not-exist" in capsys.readouterr().err
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    result = bench.report(empty)
+    assert len(result["rows"]) == 10
+    assert all(row["status"] == "missing" for row in result["rows"])
 
 
 @pytest.mark.parametrize("run", ["pilot", "reviewed"])
