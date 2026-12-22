@@ -477,7 +477,7 @@ def context_cmd(
     workspace: list[str] | None = typer.Option(None, "--workspace", "-w", help="Repeat for independent Git roots."),
     project: str | None = typer.Option(None, "--project"),
     repo: list[str] | None = typer.Option(None, "--repo"),
-    task: str = typer.Option("", "--task"),
+    task: str = typer.Option("", "--task", help="Business task to look up. Use either the positional question or --task, not both."),
     anchor: list[str] | None = typer.Option(None, "--anchor"),
     file: list[str] | None = typer.Option(None, "--file"),
     expand: list[str] | None = typer.Option(None, "--expand"),

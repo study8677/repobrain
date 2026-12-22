@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 from unittest.mock import patch
 
 from typer.testing import CliRunner
@@ -177,3 +178,15 @@ def test_context_wrapper_forwards_task_as_joined_option(tmp_path):
             "--budget",
             "6000",
         )
+
+
+def test_context_wrapper_rejects_question_and_task_together(tmp_path):
+    with patch("rb_cli.cli._run_hub", return_value=0) as run:
+        result = CliRunner().invoke(
+            app,
+            ["context", "positional question", "--task", "task question"],
+        )
+        assert result.exit_code == 2
+        # Rich inserts ANSI styling into captured output under CI.
+        assert "Use either a question or --task." in re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+        run.assert_not_called()
