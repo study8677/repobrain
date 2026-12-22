@@ -1,9 +1,10 @@
-"""Tests for home-relative workspace expansion in report and log-decision commands."""
+"""Tests for home-relative workspace expansion in report, log-decision and clean commands."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from rb_cli.cli import app
@@ -66,3 +67,35 @@ def test_log_decision_expands_home_and_preserves_existing_unicode_entries(tmp_pa
     assert "Poprzednia decyzja 中文" in content
     assert "**Decision:** Use SQLite" in content
     assert "**Rationale:** Prostszy deployment zażółć" in content
+
+
+@pytest.mark.parametrize("target", ["home", "relative", "absolute"])
+def test_clean_removes_logs_only_from_the_requested_workspace(
+    tmp_path: Path, monkeypatch, target: str
+) -> None:
+    fake_home = tmp_path / "home"
+    fake_cwd = tmp_path / "cwd"
+    fake_home.mkdir(exist_ok=True)
+    fake_cwd.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.chdir(fake_cwd)
+
+    absolute = tmp_path / "abs-proj"
+    arguments = {"home": "~/demo", "relative": "rel-proj", "absolute": str(absolute)}
+    logs = {
+        "home": fake_home / "demo" / "artifacts" / "logs" / "run.log",
+        "relative": fake_cwd / "rel-proj" / "artifacts" / "logs" / "run.log",
+        "absolute": absolute / "artifacts" / "logs" / "run.log",
+        # The directory an unexpanded "~/demo" would have pointed at.
+        "literal": fake_cwd / "~" / "demo" / "artifacts" / "logs" / "run.log",
+    }
+    for log in logs.values():
+        log.parent.mkdir(parents=True)
+        log.write_text("temporary", encoding="utf-8")
+
+    result = runner.invoke(app, ["clean", "--workspace", arguments[target], "--force"])
+
+    assert result.exit_code == 0, result.output
+    assert "Cleaned 1" in result.output
+    assert {name for name, log in logs.items() if not log.exists()} == {target}
