@@ -15,7 +15,7 @@ _FUNC_RE = re.compile(
     r"^func\s*(?:\((?P<receiver>[^)]+)\)\s*)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*[\[(]",
 )
 _TYPE_RE = re.compile(
-    r"^type\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?:\[.*\]\s+|\s)(?P<kind>struct|interface)\b",
+    r"^type\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s+(?P<kind>struct|interface)\b",
 )
 _TYPE_FALLBACK_RE = re.compile(r"^type\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\b")
 
@@ -157,7 +157,7 @@ class GoLanguageAdapter:
                 )
                 continue
 
-            type_match = _TYPE_RE.match(self._normalize_spaces(line))
+            type_match = _TYPE_RE.match(self._type_header(lines, index))
             if type_match:
                 symbols.append(
                     SymbolDef(
@@ -259,6 +259,26 @@ class GoLanguageAdapter:
             if paren_depth <= 0 and line.strip().endswith("{"):
                 break
         return "\n".join(collected)
+
+    def _type_header(self, lines: list[str], start_index: int) -> str:
+        """Return a type declaration's first line without comments and type parameters."""
+        header = ""
+        for line in lines[start_index:]:
+            header += line.split("//", 1)[0] + " "
+            if header.count("[") <= header.count("]"):
+                break
+        header = self._normalize_spaces(header)
+
+        start = header.find("[")
+        # Type parameters follow the name directly: "Stack[T any]", not "Grid [3]int".
+        if start < 0 or not re.fullmatch(r"type\s+\w+", header[:start]):
+            return header
+        depth = 0
+        for end in range(start, len(header)):
+            depth += {"[": 1, "]": -1}.get(header[end], 0)
+            if depth == 0:
+                return header[:start] + header[end + 1 :]
+        return header
 
     def _receiver_type(self, receiver: str) -> str:
         """Extract the receiver type name from a Go method receiver."""

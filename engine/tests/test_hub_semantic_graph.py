@@ -172,6 +172,10 @@ def test_go_adapter_extracts_generic_declarations(tmp_path: Path) -> None:
             "type Cache[K comparable, V any] struct {\n\titems map[K]V\n}\n\n"
             "type Set[S ~[]E, E comparable] interface {\n\tHas(E) bool\n}\n\n"
             "type Grid [3]struct {\n\tX int\n}\n\n"
+            "type Table[\n\tK comparable, // key, not a slice []\n\tV []int,\n] struct {\n"
+            "\trows map[K]V\n}\n\n"
+            "type Items[T any] []T // holds [T] struct items\n\n"
+            "type Index[K comparable] map[K] struct{}\n\n"
             "func Map[T, U any](in []T, f func(T) U) []U {\n\treturn nil\n}\n\n"
             "func (c *Cache[K, V]) Get(key K) V {\n\treturn c.items[key]\n}\n\n"
             "func (Cache[K, V]) Len() int {\n\treturn 0\n}\n"
@@ -184,6 +188,9 @@ def test_go_adapter_extracts_generic_declarations(tmp_path: Path) -> None:
         ("struct", "Cache"),
         ("interface", "Set"),
         ("type", "Grid"),
+        ("struct", "Table"),
+        ("type", "Items"),
+        ("type", "Index"),
         ("function", "Map"),
         ("method", "Cache.Get"),
         ("method", "Cache.Len"),
