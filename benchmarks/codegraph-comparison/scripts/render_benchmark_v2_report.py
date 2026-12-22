@@ -34,7 +34,8 @@ def summarize(results: list[dict]) -> dict:
         "success": len(successful),
         "found": sum(result.get("score", {}).get("found", 0) for result in present),
         "total": sum(result.get("score", {}).get("total", 0) for result in present),
-        "total_seconds": sum(seconds),
+        "timed": len(seconds),
+        "total_seconds": sum(seconds) if seconds else None,
         "mean": statistics.mean(seconds) if seconds else None,
         "median": statistics.median(seconds) if seconds else None,
         "usage_available": len(usage),
@@ -50,6 +51,17 @@ def fmt_accuracy(found: int, total: int) -> str:
     if not total:
         return "-"
     return f"{found}/{total}（{found / total:.1%}）"
+
+
+def fmt_total_seconds(summary: dict) -> str:
+    timed = summary["timed"]
+    attempted = summary["attempted"]
+    if not timed:
+        return f"unavailable（0/{attempted}）"
+    total = fmt_seconds(summary["total_seconds"])
+    if timed < attempted:
+        return f"{total}（{timed}/{attempted} 可得）"
+    return total
 
 
 def fmt_usage(summary: dict) -> str:
@@ -169,7 +181,7 @@ def main() -> int:
         lines.append(
             f"| {product} | {summary['success']}/{summary['attempted']} | "
             f"{fmt_accuracy(summary['found'], summary['total'])} | "
-            f"{fmt_seconds(summary['total_seconds'])} | {fmt_usage(summary)} | "
+            f"{fmt_total_seconds(summary)} | {fmt_usage(summary)} | "
             f"{fmt_cost(summary)} |"
         )
     lines.extend([
@@ -197,7 +209,7 @@ def main() -> int:
             lines.append(
                 f"| {repository} | {product} | {summary['success']}/{summary['attempted']} | "
                 f"{fmt_accuracy(summary['found'], summary['total'])} | "
-                f"{fmt_seconds(summary['total_seconds'])} | "
+                f"{fmt_total_seconds(summary)} | "
                 f"{fmt_usage(summary)} | {fmt_cost(summary)} |"
             )
 
