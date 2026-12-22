@@ -457,3 +457,92 @@ def test_concurrent_profile_calls_keep_their_own_settings(
 
     assert sorted(seen) == [("codex", "file"), ("generic", "stdout")]
     assert get_settings().RB_HOST_RUNNER == "default-runner"
+
+
+def _record_backends(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record any dispatch to the host-runner or the provider backend."""
+
+    from repobrain_engine.hub import ask_pipeline as ask_mod
+    from repobrain_engine.hub.ask_result import as_answer
+
+    calls: list[str] = []
+
+    async def host_runner(workspace, question, settings):
+        calls.append("host")
+        return as_answer("host answer")
+
+    async def provider(workspace, question):
+        calls.append("api")
+        return as_answer("api answer")
+
+    monkeypatch.setattr(ask_mod, "_ask_with_host_runner", host_runner)
+    monkeypatch.setattr(ask_mod, "_ask_pipeline_once", provider)
+    return calls
+
+
+def test_generic_profile_without_command_is_rejected() -> None:
+    from repobrain_engine.config import Settings
+    from repobrain_engine.hub.runner_profiles import (
+        settings_with_profile,
+        validate_profile_settings,
+    )
+
+    base = Settings(PROJECT_ROOT="/tmp/profile-validate")
+    base.RB_HOST_RUNNER = ""
+    base.RB_HOST_COMMAND = ""
+    resolved = settings_with_profile(RunnerProfile(name="agy", values={"runner": "generic"}), base)
+
+    with pytest.raises(RunnerProfileError) as excinfo:
+        validate_profile_settings(RunnerProfile(name="agy", values={"runner": "generic"}), resolved)
+
+    assert "agy" in str(excinfo.value)
+    assert "command" in str(excinfo.value)
+
+
+def test_incomplete_profile_returns_an_error_without_calling_a_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An explicitly selected profile never falls through to the API backend."""
+
+    from repobrain_engine import _cli_entry
+    from repobrain_engine.config import reset_settings
+
+    path = _write_profiles(tmp_path, {"codex": {"model": "gpt-5.3-codex-spark"}})
+    monkeypatch.setenv(PROFILES_PATH_ENV, str(path))
+    monkeypatch.setenv("RB_HOST_RUNNER", "")
+    monkeypatch.setenv("RB_HOST_COMMAND", "")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-not-used")
+    monkeypatch.setenv("OPENAI_BASE_URL", "")
+    reset_settings()
+    calls = _record_backends(monkeypatch)
+
+    with pytest.raises(SystemExit) as excinfo:
+        _cli_entry.ask_main(
+            ["Where is auth?", "--profile", "codex", "--workspace", str(tmp_path)]
+        )
+
+    assert excinfo.value.code == 1
+    assert calls == []
+    message = capsys.readouterr().err
+    assert "codex" in message
+    assert "runner" in message
+
+
+def test_unprofiled_call_still_uses_the_configured_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The validation only applies to an explicitly selected profile."""
+
+    from repobrain_engine import _cli_entry
+    from repobrain_engine.config import reset_settings
+
+    monkeypatch.setenv("RB_HOST_RUNNER", "")
+    monkeypatch.setenv("RB_HOST_COMMAND", "")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-not-used")
+    monkeypatch.setenv("OPENAI_BASE_URL", "")
+    reset_settings()
+    calls = _record_backends(monkeypatch)
+
+    _cli_entry.ask_main(["Where is auth?", "--workspace", str(tmp_path)])
+
+    assert calls == ["api"]
