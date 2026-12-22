@@ -18,6 +18,10 @@ from rb_cli.cli import app
 
 runner = CliRunner()
 _ORIGINAL_IMPORT = builtins.__import__
+_CONFIG_HINT = (
+    "configure .env (see INSTALL.md), or run /repobrain:rb-setup (Claude Code) "
+    "or /rb-setup (Codex CLI)"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -79,6 +83,7 @@ def test_doctor_bad_host_does_not_report_api_success(tmp_path):
         result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
     assert result.exit_code == 1
     assert "unsupported RB_HOST_RUNNER" in result.output
+    assert _CONFIG_HINT in result.output
     assert "refresh=api" in result.output
     provider.assert_not_called()
 
@@ -316,7 +321,7 @@ def test_doctor_missing_env_is_blocking(tmp_path: Path, monkeypatch) -> None:
             result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
 
     assert result.exit_code == 1
-    assert "✗ .env config: .env missing; run rb-setup" in result.output
+    assert f"✗ .env config: .env missing; {_CONFIG_HINT}" in result.output
     assert "⚠ Provider reachability:" in result.output
 
 
@@ -373,7 +378,7 @@ def test_doctor_generic_host_runner_requires_non_empty_command(
 
     assert result.exit_code == 1
     assert (
-        "✗ process env config: missing RB_HOST_COMMAND for RB_HOST_RUNNER=generic; run rb-setup"
+        f"✗ process env config: missing RB_HOST_COMMAND for RB_HOST_RUNNER=generic; {_CONFIG_HINT}"
         in result.output
     )
     assert (
@@ -682,7 +687,7 @@ def test_doctor_user_default_generic_still_requires_command(
 
     assert result.exit_code == 1
     assert (
-        "✗ user config: missing RB_HOST_COMMAND for RB_HOST_RUNNER=generic; run rb-setup"
+        f"✗ user config: missing RB_HOST_COMMAND for RB_HOST_RUNNER=generic; {_CONFIG_HINT}"
         in result.output
     )
 
@@ -703,7 +708,7 @@ def test_doctor_user_file_scope_is_runner_keys_only(
             result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
 
     assert result.exit_code == 1
-    assert "✗ .env config: .env missing; run rb-setup" in result.output
+    assert f"✗ .env config: .env missing; {_CONFIG_HINT}" in result.output
     assert "sk-hush" not in result.output
 
 
