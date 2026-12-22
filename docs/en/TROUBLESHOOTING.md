@@ -56,7 +56,7 @@ rb doctor
 | Check | Example status | Exit code | Next step |
 | --- | --- | :---: | --- |
 | Missing engine | `✗ Engine install: not found; install: ...` | `1` | Install the engine CLI with `pip install ./engine` or `pipx install "git+https://github.com/study8677/repobrain.git#subdirectory=engine"`. |
-| Missing configuration | `✗ process env config: missing RB_HOST_COMMAND ...` (or missing provider `.env` values) | `1` | Run `rb-setup` / `/repobrain:rb-setup` to configure `.env` or host-runner settings. |
+| Missing configuration | `✗ process env config: missing RB_HOST_COMMAND ...` (or missing provider `.env` values) | `1` | Run `/repobrain:rb-setup` (Claude Code) or `/rb-setup` (Codex CLI). Shell users should configure `.env` directly via [INSTALL.md](../../INSTALL.md) (there is no standalone `rb-setup` shell command). |
 | Stale knowledge | `⚠ Knowledge base health: ... N commit(s) behind HEAD` | `0` | Refresh the knowledge base with `rb refresh` (or `/repobrain:rb-refresh`) when you want updated context. |
 
 A successful default `rb doctor` run (exit code `0`) only means no blocking setup error was found. It is **not** proof of knowledge freshness (stale knowledge reports a `⚠` warning with exit `0`) and does **not** check live provider connectivity unless you pass `--check-provider`.
