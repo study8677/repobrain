@@ -557,6 +557,13 @@ def refresh_cmd(
     raise typer.Exit(code=code)
 
 
+# rb-setup is a host slash command, not a shell executable (see issue #309).
+_SETUP_HINT = (
+    "set up .env or environment variables (shell: see INSTALL.md; "
+    "Claude Code: /repobrain:rb-setup; Codex CLI: /rb-setup)"
+)
+
+
 @app.command("doctor")
 def doctor_cmd(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
@@ -577,11 +584,11 @@ def doctor_cmd(
         routes = provider_routes(values)
         source = configuration_source(env_exists, values, user_applied)
         if routes.problem:
-            _doctor_print(f"✗ {source} config: {routes.problem}; run rb-setup")
+            _doctor_print(f"✗ {source} config: {routes.problem}; {_SETUP_HINT}")
             blocking = True
         elif routes.ask == "unconfigured":
             reason = ".env missing" if not env_exists else "missing API or host configuration"
-            _doctor_print(f"✗ .env config: {reason}; run rb-setup")
+            _doctor_print(f"✗ .env config: {reason}; {_SETUP_HINT}")
             blocking = True
         else:
             fields = []

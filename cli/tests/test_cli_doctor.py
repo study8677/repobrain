@@ -316,7 +316,7 @@ def test_doctor_missing_env_is_blocking(tmp_path: Path, monkeypatch) -> None:
             result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
 
     assert result.exit_code == 1
-    assert "✗ .env config: .env missing; run rb-setup" in result.output
+    assert "✗ .env config: .env missing; set up .env or environment variables (shell: see INSTALL.md; Claude Code: /repobrain:rb-setup; Codex CLI: /rb-setup)" in result.output
     assert "⚠ Provider reachability:" in result.output
 
 
@@ -373,7 +373,7 @@ def test_doctor_generic_host_runner_requires_non_empty_command(
 
     assert result.exit_code == 1
     assert (
-        "✗ process env config: missing RB_HOST_COMMAND for RB_HOST_RUNNER=generic; run rb-setup"
+        "✗ process env config: missing RB_HOST_COMMAND for RB_HOST_RUNNER=generic; set up .env or environment variables (shell: see INSTALL.md; Claude Code: /repobrain:rb-setup; Codex CLI: /rb-setup)"
         in result.output
     )
     assert (
@@ -682,7 +682,7 @@ def test_doctor_user_default_generic_still_requires_command(
 
     assert result.exit_code == 1
     assert (
-        "✗ user config: missing RB_HOST_COMMAND for RB_HOST_RUNNER=generic; run rb-setup"
+        "✗ user config: missing RB_HOST_COMMAND for RB_HOST_RUNNER=generic; set up .env or environment variables (shell: see INSTALL.md; Claude Code: /repobrain:rb-setup; Codex CLI: /rb-setup)"
         in result.output
     )
 
@@ -703,7 +703,7 @@ def test_doctor_user_file_scope_is_runner_keys_only(
             result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
 
     assert result.exit_code == 1
-    assert "✗ .env config: .env missing; run rb-setup" in result.output
+    assert "✗ .env config: .env missing; set up .env or environment variables (shell: see INSTALL.md; Claude Code: /repobrain:rb-setup; Codex CLI: /rb-setup)" in result.output
     assert "sk-hush" not in result.output
 
 
