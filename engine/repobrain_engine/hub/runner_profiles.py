@@ -203,6 +203,49 @@ def get_profile(
     raise RunnerProfileError(f"No runner profiles defined in {source}.")
 
 
+def validate_profile_settings(profile: RunnerProfile, resolved: "Settings") -> None:
+    """Reject a selected profile that cannot answer through a host runner.
+
+    A profile is an explicit request to answer with a named local runner. If the
+    resolved settings name no supported runner, or name the generic runner with
+    no command, the ask would silently fall through to the configured API
+    backend instead. This check runs before any backend is invoked.
+
+    Args:
+        profile: Profile selected on the command line.
+        resolved: Settings returned by :func:`settings_with_profile`.
+
+    Raises:
+        RunnerProfileError: If the resolved settings cannot drive a host runner.
+    """
+
+    from repobrain_engine.hub.host_runner import (
+        SUPPORTED_HOST_RUNNERS,
+        normalize_host_runner_name,
+    )
+
+    supported = ", ".join(sorted(SUPPORTED_HOST_RUNNERS))
+    runner = normalize_host_runner_name(getattr(resolved, "RB_HOST_RUNNER", ""))
+    if not runner:
+        raise RunnerProfileError(
+            f"Runner profile {profile.name!r} does not select a host runner, and the "
+            f"configured settings do not set one. Add \"runner\" to the profile "
+            f"(supported: {supported}), or run rb-ask without --profile."
+        )
+    if runner not in SUPPORTED_HOST_RUNNERS:
+        raise RunnerProfileError(
+            f"Runner profile {profile.name!r} resolves to the unsupported runner "
+            f"{runner!r}. Supported values: {supported}."
+        )
+    command = str(getattr(resolved, "RB_HOST_COMMAND", "") or "").strip()
+    if runner == "generic" and not command:
+        raise RunnerProfileError(
+            f"Runner profile {profile.name!r} uses the generic runner but sets no "
+            f"command. Add \"command\" to the profile, for example "
+            f"\"agy exec --prompt {{prompt_file}}\"."
+        )
+
+
 def settings_with_profile(
     profile: RunnerProfile,
     base: "Settings | None" = None,
