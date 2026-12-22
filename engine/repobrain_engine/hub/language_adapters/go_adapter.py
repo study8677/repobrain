@@ -20,6 +20,12 @@ _TYPE_RE = re.compile(
 )
 _TYPE_FALLBACK_RE = re.compile(r"^type\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\b")
 
+# Comments and literals, whose brackets do not count, or one bracket.
+_GO_TOKEN_RE = re.compile(
+    r"""//[^\n]*|/\*.*?(?:\*/|\Z)|`[^`]*(?:`|\Z)|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[()\[\]{}]""",
+    re.DOTALL,
+)
+
 
 class GoLanguageAdapter:
     """Analyze Go files with a lightweight repo-friendly parser."""
@@ -124,14 +130,13 @@ class GoLanguageAdapter:
         symbols: list[SymbolDef] = []
         lines = content.splitlines()
 
+        top_level = self._top_level_lines(content)
         for index, line in enumerate(lines):
-            # gofmt puts top-level declarations in the first column, so an indented
-            # one is local to a function.
-            if not line.startswith(("func ", "type ")):
+            if index not in top_level or not line.lstrip().startswith(("func ", "type ")):
                 continue
 
             declaration = self._collect_declaration(lines, index)
-            if declaration.startswith("func "):
+            if declaration.lstrip().startswith("func "):
                 func_match = _FUNC_RE.match(self._normalize_spaces(declaration))
                 if not func_match:
                     continue
@@ -240,6 +245,39 @@ class GoLanguageAdapter:
                 lines.append(f"- {value}")
 
         return "\n".join(lines)
+
+    def _top_level_lines(self, content: str) -> set[int]:
+        """Return the indexes of the lines that start outside every bracket, string and comment."""
+        starts: dict[int, int] = {}
+        position = 0
+        for index, line in enumerate(content.splitlines(keepends=True)):
+            starts[position] = index
+            position += len(line)
+        top_level = set(starts.values())
+        depth = 0
+        nested_from = 0
+        for match in _GO_TOKEN_RE.finditer(content):
+            token = match.group()
+            if token in ("(", "[", "{"):
+                if depth == 0:
+                    nested_from = match.end()
+                depth += 1
+                continue
+            if token in (")", "]", "}"):
+                depth = max(0, depth - 1)
+                if depth:
+                    continue
+                span = range(nested_from, match.end())
+            elif depth == 0:
+                span = range(match.start() + 1, match.end())
+            else:
+                continue
+            top_level.difference_update(starts[at] for at in span if at in starts)
+        if depth:
+            top_level.difference_update(
+                starts[at] for at in range(nested_from, len(content)) if at in starts
+            )
+        return top_level
 
     def _collect_declaration(self, lines: list[str], start_index: int) -> str:
         """Collect a Go declaration up to its opening body brace or its last line."""

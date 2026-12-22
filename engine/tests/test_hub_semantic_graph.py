@@ -121,6 +121,39 @@ def test_go_adapter_keeps_each_signature_to_its_own_declaration(tmp_path: Path) 
     assert semantics.entrypoints == ["init"]
 
 
+def test_go_adapter_keeps_indented_top_level_declarations(tmp_path: Path) -> None:
+    """Indentation does not make a declaration local; an enclosing bracket does."""
+    path = tmp_path / "receipt.go"
+    _write_text(
+        path,
+        (
+            "package shop\n\n"
+            "  type Receipt struct{}\n"
+            "\ttype Money int\n"
+            "  func (r Receipt) Total() Money {\n"
+            "type local struct{}\n"
+            '\ts, c, t := "}", \'}\', `\n}\ntype text struct{}\n`\n'
+            "\t// }\n"
+            "\t/* }\ntype comment struct{} */\n"
+            "\ttype row struct{}\n"
+            "\treturn 0\n"
+            "  }\n"
+            "/*\ntype hidden struct{}\n*/\n"
+            "var help = `\ntype example struct{}\n`\n"
+            "  func Print() {}\n"
+        ),
+    )
+
+    semantics = analyze_source_file(tmp_path, path)
+
+    assert [(symbol.qualified_name, symbol.signature) for symbol in semantics.symbols] == [
+        ("Receipt", "type Receipt struct{}"),
+        ("Money", "type Money int"),
+        ("Receipt.Total", "func (r Receipt) Total() Money {"),
+        ("Print", "func Print() {}"),
+    ]
+
+
 @pytest.mark.parametrize(
     ("opening", "closing"),
     [
