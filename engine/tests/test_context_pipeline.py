@@ -283,6 +283,38 @@ def test_budget_counts_whole_rows_and_preserves_endpoint_indices(shop):
         assert row["text"] == "\n".join(src[start - 1 : end])
 
 
+def test_budget_keeps_first_evidence_row_that_fits_exactly():
+    row = dict(text="x" * 402)
+    doc = _pack(dict(matches=1), [row], [], [], 512)
+    assert (doc["evidence"], doc["omitted"], _size(doc)) == ([row], 0, 512)
+    doc = _pack(dict(matches=1), [row], [], [], 511)
+    assert (doc["evidence"], doc["omitted"]) == ([], 1)
+    assert _size(doc) <= 511
+
+
+@pytest.mark.parametrize(
+    ("field", "keys"), [("links", ("source", "target")), ("impact", ("via", "index"))]
+)
+def test_budget_keeps_first_relation_that_fits_exactly(field, keys):
+    # The first row never fits, so the relation has to be remapped from 1, 2 to 0, 1.
+    items = [dict(text="x" * 1000), dict(text="A"), dict(text="B")]
+    rows = dict(links=[], impact=[])
+    rows[field] = [dict(zip(keys, (1, 2)))]
+
+    def pack(budget):
+        return _pack(dict(matches=3), items, rows["links"], rows["impact"], budget)
+
+    full = pack(900)
+    assert full["evidence"] == items[1:]
+    assert full[field] == [dict(zip(keys, (0, 1)))]
+    assert (full["omitted"], full["omitted_" + field]) == (1, 0)
+    assert pack(_size(full)) == full
+    clipped = pack(_size(full) - 1)
+    assert clipped["evidence"] == items[1:]
+    assert (clipped[field], clipped["omitted_" + field]) == ([], 1)
+    assert _size(clipped) < _size(full)
+
+
 def test_empty_file_seeds_do_not_create_evidence(tmp_path, commit_workspace):
     atomic_write_text(tmp_path / "empty.py", "")
     atomic_write_text(tmp_path / "main.py", "def run(): return 1")

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep the first evidence, link or impact row in a `context.v1` response when it
+  fits the budget exactly, instead of charging it for a separator (#381).
 - Recognize trailing line comments on Go import-block delimiters without
   dropping imports or treating later quoted strings as imports (#362).
 - Ignore JavaScript/TypeScript entry-point guards that only appear in comments
