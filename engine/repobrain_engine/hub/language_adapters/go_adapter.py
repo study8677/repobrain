@@ -12,10 +12,10 @@ _PACKAGE_RE = re.compile(r"^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)\s*$", re.MULTI
 _IMPORT_SINGLE_RE = re.compile(r'^\s*import\s+(?:[A-Za-z_][A-Za-z0-9_]*\s+)?(?:"([^"]+)")', re.MULTILINE)
 _IMPORT_BLOCK_START_RE = re.compile(r"^\s*import\s*\(\s*$")
 _FUNC_RE = re.compile(
-    r"^func\s*(?:\((?P<receiver>[^)]+)\)\s*)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\(",
+    r"^func\s*(?:\((?P<receiver>[^)]+)\)\s*)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*[\[(]",
 )
 _TYPE_RE = re.compile(
-    r"^type\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s+(?P<kind>struct|interface)\b",
+    r"^type\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?:\[.*\]\s+|\s)(?P<kind>struct|interface)\b",
 )
 _TYPE_FALLBACK_RE = re.compile(r"^type\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\b")
 
@@ -157,7 +157,7 @@ class GoLanguageAdapter:
                 )
                 continue
 
-            type_match = _TYPE_RE.match(self._normalize_spaces(declaration))
+            type_match = _TYPE_RE.match(self._normalize_spaces(line))
             if type_match:
                 symbols.append(
                     SymbolDef(
@@ -262,10 +262,10 @@ class GoLanguageAdapter:
 
     def _receiver_type(self, receiver: str) -> str:
         """Extract the receiver type name from a Go method receiver."""
-        pieces = receiver.split()
+        # Cut the type parameters first: they can contain spaces, as in "c *Cache[K, V]".
+        pieces = receiver.split("[", 1)[0].split()
         type_part = pieces[-1] if pieces else receiver
-        normalized = type_part.lstrip("*")
-        return normalized.split("[", 1)[0]
+        return type_part.lstrip("*")
 
     def _package_identity(self, workspace: Path, abs_path: Path, rel_path: str) -> str:
         """Resolve the import-style package identity for a Go file."""

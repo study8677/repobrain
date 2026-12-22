@@ -162,6 +162,35 @@ def test_typescript_adapter_extracts_imports_symbols_and_tests(tmp_path: Path) -
     assert test_semantics.test_targets == ["src/components/widget"]
 
 
+def test_go_adapter_extracts_generic_declarations(tmp_path: Path) -> None:
+    """Type parameters must not hide functions or change type and receiver names."""
+    path = tmp_path / "cache.go"
+    _write_text(
+        path,
+        (
+            "package cache\n\n"
+            "type Cache[K comparable, V any] struct {\n\titems map[K]V\n}\n\n"
+            "type Set[S ~[]E, E comparable] interface {\n\tHas(E) bool\n}\n\n"
+            "type Grid [3]struct {\n\tX int\n}\n\n"
+            "func Map[T, U any](in []T, f func(T) U) []U {\n\treturn nil\n}\n\n"
+            "func (c *Cache[K, V]) Get(key K) V {\n\treturn c.items[key]\n}\n\n"
+            "func (Cache[K, V]) Len() int {\n\treturn 0\n}\n"
+        ),
+    )
+
+    semantics = analyze_source_file(tmp_path, path)
+
+    assert [(symbol.kind, symbol.qualified_name) for symbol in semantics.symbols] == [
+        ("struct", "Cache"),
+        ("interface", "Set"),
+        ("type", "Grid"),
+        ("function", "Map"),
+        ("method", "Cache.Get"),
+        ("method", "Cache.Len"),
+    ]
+    assert "- func Map[T, U any](in []T, f func(T) U) []U {" in semantics.signature_summary
+
+
 def test_javascript_adapter_extracts_commonjs_and_export_symbols(tmp_path: Path) -> None:
     """JS files should use the TS/JS adapter instead of generic fallback."""
     _write_text(
