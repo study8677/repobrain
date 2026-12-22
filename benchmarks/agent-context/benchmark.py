@@ -229,6 +229,14 @@ def report(root: Path) -> dict:
         not isinstance(archive, dict) or any(not isinstance(v, dict) for v in archive.values())
     ):
         raise ValueError("Expected a JSON object keyed by case and arm.")
+    if archive is not None:
+        unknown_cases = sorted(archive.keys() - SOURCES.keys())
+        if unknown_cases:
+            raise ValueError(f"Unknown archive case key: {unknown_cases[0]!r}.")
+        for case, trials in archive.items():
+            unknown_arms = sorted(trials.keys() - set(ARMS))
+            if unknown_arms:
+                raise ValueError(f"Unknown archive arm key for {case!r}: {unknown_arms[0]!r}.")
     rows, arms = [], {}
     for arm in ARMS:
         for case, sources in SOURCES.items():
