@@ -108,6 +108,8 @@ rb log-decision "使用 PostgreSQL" "团队有相关运维经验"
 
 发现写入 `.repobrain/memory/reports.md`，决策写入 `.repobrain/decisions/log.md`。两条命令都支持 `--workspace /path/to/project`。
 
+> **清理提示：** `rb clean` 会删除 `.repobrain/memory/`（包括 `reports.md`）、`artifacts/logs/` 以及旧版 `memory/` 目录中的内容，但不会删除 `.repobrain/decisions/` 中的决策历史。默认会先请求确认；`--force` 会跳过确认。运行前请先检查或备份需要保留的本地文件。
+
 ## 排查问题
 
 ```bash
