@@ -169,7 +169,7 @@ def load_module_files(module_path: Path, workspace: Path) -> list[SourceFile]:
         if raw_tokens > _MAX_FILE_TOKENS:
             continue
         semantics = analyze_source_file(workspace, fpath, rel_path=rel, content=content)
-        category = _classify_file(fpath, content, semantics)
+        category = _classify_file(relative, content, semantics)
         weight = CATEGORY_WEIGHTS.get(category, 1.0)
         effective_tokens = int(raw_tokens * weight)
         prefix = _extract_prefix(fpath.stem)

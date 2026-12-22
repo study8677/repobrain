@@ -464,7 +464,7 @@ def ask_cmd(
     ),
 ) -> None:
     """Ask a question about the project (requires LLM)."""
-    workspace_path = Path(workspace).resolve()
+    workspace_path = Path(workspace).expanduser().resolve()
     args = ["ask", question, *_scope_args(project, repo)]
     if json_output:
         args.append("--json")
@@ -656,7 +656,7 @@ def clean_cmd(
     force: bool = typer.Option(False, "--force", "-f", help="Force clean without prompting."),
 ) -> None:
     """Clean agent memory and logs to restore a pristine environment."""
-    workspace_path = Path(workspace).resolve()
+    workspace_path = Path(workspace).expanduser().resolve()
 
     if not force:
         if not typer.confirm(f"Are you sure you want to clean logs and memory in {workspace_path}?"):

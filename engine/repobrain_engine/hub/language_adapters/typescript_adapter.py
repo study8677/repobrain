@@ -138,9 +138,10 @@ class TypeScriptLanguageAdapter:
         """Extract top-level TS/JS declarations without a full parser."""
         symbols: list[SymbolDef] = []
         lines = content.splitlines()
-        masked_lines = self._mask_non_code(content).splitlines()
+        masked_content = self._mask_non_code(content)
+        masked_lines = masked_content.splitlines()
         brace_depth = 0
-        has_main_guard = self._has_main_guard(content)
+        has_main_guard = self._has_main_guard(masked_content)
 
         for index, masked_line in enumerate(masked_lines):
             original = lines[index] if index < len(lines) else ""
@@ -415,7 +416,7 @@ class TypeScriptLanguageAdapter:
         if "__tests__" in normalized.split("/"):
             parts = normalized.split("/")
             test_index = parts.index("__tests__")
-            target_dir = "/".join(parts[:test_index])
+            target_dir = "/".join(parts[:test_index] + parts[test_index + 1 : -1])
             raw_name = match.group("name") if match else self._strip_module_suffix(basename)
             return posixpath.normpath(posixpath.join(target_dir, raw_name))
         if match:
@@ -484,15 +485,34 @@ class TypeScriptLanguageAdapter:
         rest = heritage.lstrip()
         if rest.startswith("<"):
             rest = rest[self._type_parameters_end(rest) :]
-        header = rest.split("{", 1)[0]
-        if not re.match(r"\s*(?:extends|implements)\b", header):
+        if not re.match(r"\s*(?:extends|implements)\b", rest):
             return []
-        return [
-            base
-            for item in self._split_top_level_commas(header)
-            for base in re.split(r"(?:^|\s+)(?:extends|implements)\s+", item.strip())
-            if base.strip()
-        ]
+        bases: list[str] = []
+        start = depth = opened = 0
+        end = len(rest)
+        # Only a comma, a keyword or a brace outside brackets ends a base: type
+        # arguments may hold object types and conditional types.
+        for match in re.finditer(
+            r"=>|[(\[{<)\]}>,]|(?<![\w$.])(?:extends|implements)(?![\w$])", rest
+        ):
+            token = match.group()
+            if token == "=>":
+                continue
+            if token == "{" and depth == 0:
+                end = match.start()
+                break
+            if token in "([{<":
+                if depth == 0:
+                    opened = match.start()
+                depth += 1
+            elif token in ")]}>":
+                depth = max(0, depth - 1)
+            elif depth == 0:
+                bases.append(rest[start : match.start()])
+                start = match.end()
+        # The signature can stop inside type arguments that span lines.
+        bases.append(rest[start : opened if depth else end])
+        return [base.strip() for base in bases if base.strip()]
 
     def _type_parameters_end(self, text: str) -> int:
         """Return the index after the type parameter list that opens ``text``."""
@@ -506,12 +526,12 @@ class TypeScriptLanguageAdapter:
                     return index + 1
         return len(text)
 
-    def _has_main_guard(self, content: str) -> bool:
-        """Detect common JS/TS script entrypoint guards."""
+    def _has_main_guard(self, masked_content: str) -> bool:
+        """Detect common JS/TS script entrypoint guards outside comments and strings."""
         return (
-            "require.main === module" in content
-            or "require.main == module" in content
-            or "import.meta.main" in content
+            "require.main === module" in masked_content
+            or "require.main == module" in masked_content
+            or "import.meta.main" in masked_content
         )
 
     def _strip_module_suffix(self, value: str) -> str:
@@ -540,7 +560,9 @@ class TypeScriptLanguageAdapter:
                     result.append(content[index + 1])
                     index += 2
                     continue
-                if char == quote:
+                # Only template literals span lines, so an apostrophe in JSX text or a
+                # regex must not hide the rest of the file.
+                if char == quote or (char == "\n" and quote != "`"):
                     quote = None
                 index += 1
                 continue
@@ -585,7 +607,7 @@ class TypeScriptLanguageAdapter:
                     result.append("\n" if stripped[index + 1] == "\n" else " ")
                     index += 2
                     continue
-                if char == quote:
+                if char == quote or (char == "\n" and quote != "`"):
                     quote = None
                 index += 1
                 continue
