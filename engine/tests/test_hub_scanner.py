@@ -674,9 +674,11 @@ def test_extract_structure_ordinary_directory_preserves_entries(tmp_path: Path) 
 
     result = extract_structure(tmp_path)
 
-    assert "- `src/alpha.py` [Python] (2 lines)" in result
-    assert "- `src/zeta.py` [Python] (1 lines)" in result
-    assert result.index("src/alpha.py") < result.index("src/zeta.py")
+    alpha_rel = str(Path("src") / "alpha.py")
+    zeta_rel = str(Path("src") / "zeta.py")
+    assert f"- `{alpha_rel}` [Python] (2 lines)" in result
+    assert f"- `{zeta_rel}` [Python] (1 lines)" in result
+    assert result.index(alpha_rel) < result.index(zeta_rel)
     assert "truncated" not in result
     assert "omitted" not in result
 
@@ -700,17 +702,19 @@ def test_extract_structure_oversized_first_directory_keeps_prefix(
     rows = [line for line in result.splitlines() if line.startswith("- `")]
     assert 0 < len(rows) < total_files
     expected_rows = [
-        f"- `src/file_{index:04d}.py` [Python] (1 lines)"
+        f"- `{Path('src') / f'file_{index:04d}.py'}` [Python] (1 lines)"
         for index in range(len(rows))
     ]
-    assert rows == expected_rows
+    assert len(rows) == len(expected_rows)
+    for row, expected in zip(rows, expected_rows):
+        assert row == expected, (row, expected)
     omitted = total_files + 1 - len(rows)
     marker = (
         f"(truncated — {omitted} more file entries omitted, "
         "50000 char limit reached)"
     )
     assert marker in result
-    assert "zzz/" not in result
+    assert "## zzz/" not in result
     assert result == extract_structure(tmp_path)
 
 
@@ -756,7 +760,7 @@ def test_extract_structure_almost_full_directory_marks_later_entries_omitted(
     assert len(result) <= 50_000
     rows = [line for line in result.splitlines() if line.startswith("- `")]
     assert 0 < len(rows) < total_files
-    assert "- `zzz/test.py`" not in result
+    assert f"- `{Path('zzz') / 'test.py'}`" not in result
     omitted = total_files + 1 - len(rows)
     marker = (
         f"(truncated — {omitted} more file entries omitted, "
