@@ -191,7 +191,9 @@ def _shell_quote(path: Path) -> str:
     """
 
     if os.name == "nt":
-        return subprocess.list2cmdline([str(path)])
+        # list2cmdline would leave cmd.exe metacharacters such as & unquoted.
+        text = str(path)
+        return text if re.fullmatch(r"[\w\\/:.~-]+", text) else f'"{text}"'
     return shlex.quote(str(path))
 
 
@@ -268,7 +270,6 @@ def main() -> int:
         else Path(__file__).resolve().parents[3]
     )
     destination_parent = Path(args.destination_root).expanduser().resolve()
-    destination_parent.mkdir(parents=True, exist_ok=True)
     target_path = (destination_parent / args.project_name).resolve()
 
     if target_path.exists():
@@ -290,6 +291,7 @@ def main() -> int:
         "artifacts",
         "*.pyc",
     )
+    destination_parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(template_root, target_path, ignore=ignore)
 
     (target_path / "artifacts" / "logs").mkdir(parents=True, exist_ok=True)

@@ -127,8 +127,6 @@ def test_init_next_step_cd_is_one_shell_argument(
     line = next(line for line in result.output.splitlines() if "1. cd " in line)
     command = line.split("1. ", 1)[1].rstrip(" │")
     assert shlex.split(command) == ["cd", str(target.resolve())]
-    if name == "project":
-        assert command == f"cd {target.resolve()}"
 
 
 def test_shell_quote_uses_double_quotes_on_windows(monkeypatch) -> None:
@@ -136,3 +134,10 @@ def test_shell_quote_uses_double_quotes_on_windows(monkeypatch) -> None:
     monkeypatch.setattr(cli.os, "name", "nt")
     assert cli._shell_quote(r"C:\work\demo") == r"C:\work\demo"
     assert cli._shell_quote(r"C:\work\My Project") == r'"C:\work\My Project"'
+    assert cli._shell_quote(r"C:\Users\R&D (1)\demo") == r'"C:\Users\R&D (1)\demo"'
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell quoting")
+def test_shell_quote_leaves_ordinary_posix_paths_unchanged() -> None:
+    """A path without special characters is printed as it is."""
+    assert cli._shell_quote(Path("/work/demo-1.0")) == "/work/demo-1.0"
