@@ -582,7 +582,7 @@ def doctor_cmd(
     ),
 ) -> None:
     """Diagnose RepoBrain locally. Use --check-provider for a connectivity check."""
-    workspace_path = Path(workspace).resolve()
+    workspace_path = Path(workspace).expanduser().resolve()
     engine_ok, engine_detail = _engine_is_available()
     _doctor_print(f"{'✓' if engine_ok else '✗'} Engine install: {engine_detail}")
     blocking = not engine_ok
