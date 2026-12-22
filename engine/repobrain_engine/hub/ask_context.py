@@ -179,20 +179,18 @@ def _count_commit_lag(workspace: Path, last_sha: str) -> int | None:
 
 def _load_degraded_status_modules(workspace: Path) -> list[str]:
     """Return modules marked partial/failed in status.json, if readable."""
-    status_path = knowledge_root(workspace) / "status.json"
-    try:
-        payload = json.loads(status_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, TypeError):
-        return []
-    modules = payload.get("modules")
+    from repobrain_engine.hub.refresh_lifecycle import read_json_object
+
+    payload = read_json_object(knowledge_root(workspace) / "status.json")
+    modules = payload.get("modules") if payload else None
     if not isinstance(modules, dict):
         return []
-    degraded = [
-        str(module)
+    # A hand-edited or damaged entry can have any JSON type; skip only that entry.
+    return sorted(
+        module
         for module, state in modules.items()
-        if state in {"partial", "failed"}
-    ]
-    return sorted(degraded)
+        if isinstance(state, str) and state in {"partial", "failed"}
+    )
 
 
 def _parse_router_output(output: str) -> list[str]:
