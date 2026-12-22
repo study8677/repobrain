@@ -65,7 +65,31 @@ rb-ask "认证逻辑在哪里？" --workspace /path/to/project --json
 }
 ```
 
-查询执行失败时，stdout 保持为空，stderr 输出 `{"error": "..."}`，退出码非零。非法命令参数由参数解析器拒绝；中断时退出码为 `130`。包装命令的等价用法是 `rb ask "问题" --json`。
+查询执行失败时，stdout 保持为空，stderr 输出 `{"error": "..."}`，退出码为 `1`。非法命令参数由参数解析器拒绝并返回退出码 `2`；中断时退出码为 `130`。包装命令的等价用法是 `rb ask "问题" --json`。
+
+传入 `--project` 时，JSON 输出还会包含 `partial` 字段：
+
+| 退出码 | `partial` 字段 | 含义 |
+| --- | --- | --- |
+| `0` | 省略 | 普通（非 `--project`）查询成功。 |
+| `0` | `false` | 完整的项目级查询成功。 |
+| `3` | `true` | 部分项目级查询：stdout 仍会输出可用 JSON；请保留 stdout 并检查 `limitations`。 |
+| `1` | — | 执行失败：stdout 为空，stderr 输出 `{"error": "..."}`。 |
+| `2` | — | 参数语法无效，由参数解析器拒绝。 |
+| `130` | — | 用户中断。 |
+
+封装脚本应先捕获 stdout 再判断退出码，避免在退出码 `3` 时丢弃可用结果：
+
+```bash
+set +e
+out="$(rb-ask "认证逻辑在哪里？" --workspace /path/to/project --project my-app --json)"
+status=$?
+set -e
+if [ "$status" -eq 3 ]; then
+  # $out 中仍包含可用的部分结果，使用前请检查 .limitations
+  printf '%s\n' "$out"
+fi
+```
 
 ## 插件斜杠命令
 

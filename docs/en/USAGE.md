@@ -66,7 +66,31 @@ A successful call writes this envelope to stdout and exits with code `0`:
 }
 ```
 
-On a query execution failure, stdout stays empty, stderr receives `{"error": "..."}`, and the exit code is nonzero. Invalid CLI arguments are rejected by the argument parser; interruption exits with code `130`. The equivalent wrapper is `rb ask "question" --json`.
+On a query execution failure, stdout stays empty, stderr receives `{"error": "..."}`, and the exit code is `1`. Invalid CLI arguments are rejected by the argument parser with exit code `2`; interruption exits with code `130`. The equivalent wrapper is `rb ask "question" --json`.
+
+When `--project` is passed, the JSON envelope also includes `partial`:
+
+| Exit code | `partial` field | Meaning |
+| --- | --- | --- |
+| `0` | omitted | Ordinary (non-project) answer succeeded. |
+| `0` | `false` | Complete project answer succeeded. |
+| `3` | `true` | Partial project answer: usable JSON is still written to stdout; retain stdout and inspect `limitations`. |
+| `1` | — | Execution failure: stdout is empty and stderr receives `{"error": "..."}`. |
+| `2` | — | Invalid CLI arguments rejected by the argument parser. |
+| `130` | — | Interrupted by user. |
+
+Wrappers should capture stdout before checking the exit code so partial findings from exit code `3` are not discarded:
+
+```bash
+set +e
+out="$(rb-ask "How does authentication work?" --workspace /path/to/project --project my-app --json)"
+status=$?
+set -e
+if [ "$status" -eq 3 ]; then
+  # Usable partial answer in $out; inspect .limitations before relying on it
+  printf '%s\n' "$out"
+fi
+```
 
 ## Plugin slash commands
 

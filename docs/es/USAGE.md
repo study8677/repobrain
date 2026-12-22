@@ -78,7 +78,31 @@ Una llamada exitosa escribe este objeto en stdout y termina con código `0`:
 }
 ```
 
-Si falla la ejecución de la consulta, stdout queda vacío, stderr recibe `{"error": "..."}` y el código de salida es distinto de cero. El analizador rechaza argumentos inválidos; una interrupción termina con código `130`. El comando equivalente es `rb ask "pregunta" --json`.
+Si falla la ejecución de la consulta, stdout queda vacío, stderr recibe `{"error": "..."}` y el código de salida es `1`. El analizador rechaza argumentos inválidos con código `2`; una interrupción termina con código `130`. El comando equivalente es `rb ask "pregunta" --json`.
+
+Cuando se pasa `--project`, el objeto JSON también incluye el campo `partial`:
+
+| Código de salida | Campo `partial` | Significado |
+| --- | --- | --- |
+| `0` | omitido | Consulta normal (sin `--project`) completada. |
+| `0` | `false` | Respuesta de proyecto completa. |
+| `3` | `true` | Respuesta de proyecto parcial: aún se escribe JSON útil en stdout; conserva stdout y revisa `limitations`. |
+| `1` | — | Fallo de ejecución: stdout vacío y stderr recibe `{"error": "..."}`. |
+| `2` | — | Argumentos CLI inválidos rechazados por el analizador. |
+| `130` | — | Interrupción del usuario. |
+
+Los wrappers deben capturar stdout antes de evaluar el código de salida para no descartar resultados parciales en el código `3`:
+
+```bash
+set +e
+out="$(rb-ask "¿Cómo funciona la autenticación?" --workspace /path/to/project --project my-app --json)"
+status=$?
+set -e
+if [ "$status" -eq 3 ]; then
+  # $out contiene una respuesta parcial útil; revisa .limitations antes de usarla
+  printf '%s\n' "$out"
+fi
+```
 
 ## Comandos slash del plugin
 
