@@ -680,3 +680,32 @@ def _write_text(path: Path, content: str) -> None:
     """Write a text fixture file, creating parent directories as needed."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
+
+
+def test_python_adapter_keeps_whole_signatures(tmp_path: Path) -> None:
+    """A definition that spans several lines keeps its parameters and return type."""
+    path = tmp_path / "jobs.py"
+    _write_text(
+        path,
+        (
+            "def run(\n    name: str,  # :)\n    sep: str = \"):\",\n    key=lambda x: x,\n"
+            ") -> dict[str, int]:\n    return {}\n\n"
+            "def short(a: int) -> int: return a\n\n"
+            "class Job(\n    Base,\n):\n"
+            "    async def wait(\n        self,\n        seconds: float,\n    ) -> None:\n        pass\n"
+        ),
+    )
+
+    semantics = analyze_source_file(tmp_path, path)
+
+    run = 'def run(\n    name: str,  # :)\n    sep: str = "):",\n    key=lambda x: x,\n) -> dict[str, int]:'
+    assert [symbol.signature for symbol in semantics.symbols] == [
+        run,
+        "def short(a: int) -> int: return a",
+        "class Job(\n    Base,\n):",
+    ]
+    assert run in semantics.signature_summary
+    assert (
+        "    async def wait(\n        self,\n        seconds: float,\n    ) -> None:"
+        in semantics.signature_summary
+    )
