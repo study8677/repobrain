@@ -680,3 +680,27 @@ def _write_text(path: Path, content: str) -> None:
     """Write a text fixture file, creating parent directories as needed."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
+
+
+def test_typescript_adapter_preserves_nested_test_target_paths(tmp_path: Path) -> None:
+    """Removing __tests__ must keep nested subdirectories in inferred target paths."""
+    from repobrain_engine.hub.language_adapters.typescript_adapter import TypeScriptLanguageAdapter
+
+    adapter = TypeScriptLanguageAdapter()
+    cases = [
+        ("src/__tests__/billing/cart.test.ts", "", ["src/billing/cart"]),
+        ("src/__tests__/orders/cart.test.ts", "", ["src/orders/cart"]),
+        ("src/__tests__/cart.test.ts", "", ["src/cart"]),
+        ("src/billing/cart.test.ts", "", ["src/billing/cart"]),
+        (
+            "src/__tests__/billing/cart.test.ts",
+            'import { total } from "../../billing/cart";\nimport { helper } from "../../shared/money";\n',
+            ["src/billing/cart", "src/shared/money"],
+        ),
+    ]
+    for idx, (rel_path, content, expected) in enumerate(cases):
+        workspace = tmp_path / f"case_{idx}"
+        file_path = workspace / rel_path
+        _write_text(file_path, content)
+        record = adapter.analyze(workspace, file_path, rel_path, content)
+        assert record.test_targets == expected, f"{rel_path}: {record.test_targets!r} != {expected!r}"
