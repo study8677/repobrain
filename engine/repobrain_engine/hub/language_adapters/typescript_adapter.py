@@ -26,6 +26,8 @@ _EXPORT_FROM_RE = re.compile(
     re.MULTILINE,
 )
 _IDENTIFIER_RE = r"[A-Za-z_$][A-Za-z0-9_$]*"
+# "\b" would end a name before a trailing "$".
+_IDENTIFIER_END_RE = r"(?![A-Za-z0-9_$])"
 _TEST_FILE_RE = re.compile(r"\.(?:test|spec)\.(?:ts|tsx|js|jsx)$")
 _MODULE_SUFFIXES = (".tsx", ".ts", ".jsx", ".js", ".mjs", ".cjs")
 _LANGUAGE_BY_SUFFIX = {
@@ -181,7 +183,7 @@ class TypeScriptLanguageAdapter:
         subject, exported = self._strip_modifiers(normalized)
 
         if subject.startswith("const enum "):
-            enum_match = re.match(rf"const\s+enum\s+(?P<name>{_IDENTIFIER_RE})\b", subject)
+            enum_match = re.match(rf"const\s+enum\s+(?P<name>{_IDENTIFIER_RE}){_IDENTIFIER_END_RE}", subject)
             if enum_match:
                 return [
                     SymbolDef(
@@ -213,7 +215,8 @@ class TypeScriptLanguageAdapter:
 
         # An unnamed "export default class extends Base" has no symbol to record.
         class_match = re.match(
-            rf"class\s+(?!extends\b|implements\b)(?P<name>{_IDENTIFIER_RE})\b",
+            rf"class\s+(?!(?:extends|implements){_IDENTIFIER_END_RE})"
+            rf"(?P<name>{_IDENTIFIER_RE}){_IDENTIFIER_END_RE}",
             subject,
         )
         if class_match:
@@ -229,7 +232,7 @@ class TypeScriptLanguageAdapter:
                 )
             ]
 
-        interface_match = re.match(rf"interface\s+(?P<name>{_IDENTIFIER_RE})\b", subject)
+        interface_match = re.match(rf"interface\s+(?P<name>{_IDENTIFIER_RE}){_IDENTIFIER_END_RE}", subject)
         if interface_match:
             name = interface_match.group("name")
             return [
@@ -243,7 +246,7 @@ class TypeScriptLanguageAdapter:
                 )
             ]
 
-        type_match = re.match(rf"type\s+(?P<name>{_IDENTIFIER_RE})\b", subject)
+        type_match = re.match(rf"type\s+(?P<name>{_IDENTIFIER_RE}){_IDENTIFIER_END_RE}", subject)
         if type_match:
             name = type_match.group("name")
             return [
@@ -256,7 +259,7 @@ class TypeScriptLanguageAdapter:
                 )
             ]
 
-        enum_match = re.match(rf"enum\s+(?P<name>{_IDENTIFIER_RE})\b", subject)
+        enum_match = re.match(rf"enum\s+(?P<name>{_IDENTIFIER_RE}){_IDENTIFIER_END_RE}", subject)
         if enum_match:
             name = enum_match.group("name")
             return [
@@ -459,7 +462,7 @@ class TypeScriptLanguageAdapter:
         """Extract simple identifier names from an exported variable declaration."""
         names: list[str] = []
         for piece in self._split_top_level_commas(body):
-            match = re.match(rf"\s*(?P<name>{_IDENTIFIER_RE})\b", piece)
+            match = re.match(rf"\s*(?P<name>{_IDENTIFIER_RE}){_IDENTIFIER_END_RE}", piece)
             if match:
                 names.append(match.group("name"))
         return self._dedupe(names)

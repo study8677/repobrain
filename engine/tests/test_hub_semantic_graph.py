@@ -242,6 +242,9 @@ def test_typescript_adapter_reads_generators_and_every_base(tmp_path: Path) -> N
             "class Pick extends Base<T extends Foo ? A : B> implements Sized {\n}\n"
             "class Mixed extends mix({ a: 1 }, B), extendsLike.Base {\n}\n"
             "class Long extends React.Component<{\n  title: string;\n}> {\n}\n"
+            "export interface Price$ extends Money {\n}\n"
+            "class Line$ extends Order$ implements Row$ {\n}\n"
+            "class $ extends extends$ {\n}\n"
             "class Plain {\n}\n"
             "export default class extends Shape {\n}\n"
             "export function* walk(tree: Tree) {\n}\n"
@@ -260,10 +263,27 @@ def test_typescript_adapter_reads_generators_and_every_base(tmp_path: Path) -> N
         ("class", "Pick", ["Base<T extends Foo ? A : B>", "Sized"]),
         ("class", "Mixed", ["mix({ a: 1 }, B)", "extendsLike.Base"]),
         ("class", "Long", ["React.Component"]),
+        ("interface", "Price$", ["Money"]),
+        ("class", "Line$", ["Order$", "Row$"]),
+        ("class", "$", ["extends$"]),
         ("class", "Plain", []),
         ("function", "walk", []),
         ("function", "stream", []),
     ]
+
+
+def test_typescript_adapter_keeps_names_that_end_in_a_dollar_sign(tmp_path: Path) -> None:
+    """Types, enums and constants keep a trailing "$" as well."""
+    path = tmp_path / "names.ts"
+    _write_text(
+        path,
+        "export type Id$ = string;\nexport enum Kind$ { A }\nexport const enum Flag$ { A }\n"
+        "export const total$ = 1;\n",
+    )
+
+    names = [symbol.name for symbol in analyze_source_file(tmp_path, path).symbols]
+
+    assert names == ["Id$", "Kind$", "Flag$", "total$"]
 
 
 def test_typescript_adapter_ignores_import_like_text_inside_strings(
