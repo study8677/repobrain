@@ -98,6 +98,27 @@ _INSTALL_ENGINE_HINT: Final[str] = (
     "pip install ./engine or pip install "
     "\"git+https://github.com/study8677/repobrain.git#subdirectory=engine\""
 )
+_HOST_SETUP_COMMANDS: Final[str] = (
+    "/repobrain:rb-setup (Claude Code) or /rb-setup (Codex CLI)"
+)
+
+
+def _config_setup_hint(source: str) -> str:
+    """Return an actionable configuration hint for shell and plugin-host users."""
+    if source == "user":
+        shell_step = (
+            "update ~/.config/repobrain/.env, set project .env, "
+            "or export OPENAI_* / RB_HOST_* variables"
+        )
+    elif source == "process env":
+        shell_step = (
+            "update exported OPENAI_* / RB_HOST_* shell variables or project .env"
+        )
+    else:
+        shell_step = (
+            "configure .env or export OPENAI_* / RB_HOST_* variables in your shell"
+        )
+    return f"{shell_step} (in plugin hosts, run {_HOST_SETUP_COMMANDS})"
 
 
 def _run_hub(workspace: Path, *args: str) -> int:
@@ -577,11 +598,11 @@ def doctor_cmd(
         routes = provider_routes(values)
         source = configuration_source(env_exists, values, user_applied)
         if routes.problem:
-            _doctor_print(f"✗ {source} config: {routes.problem}; run rb-setup")
+            _doctor_print(f"✗ {source} config: {routes.problem}; {_config_setup_hint(source)}")
             blocking = True
         elif routes.ask == "unconfigured":
             reason = ".env missing" if not env_exists else "missing API or host configuration"
-            _doctor_print(f"✗ .env config: {reason}; run rb-setup")
+            _doctor_print(f"✗ .env config: {reason}; {_config_setup_hint('.env')}")
             blocking = True
         else:
             fields = []

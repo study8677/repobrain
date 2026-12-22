@@ -71,6 +71,19 @@ def test_doctor_offline_by_default_and_explains_mixed_routes(tmp_path):
     assert "7890" not in result.output
 
 
+def _assert_config_hint(output: str, *, source: str = ".env") -> None:
+    assert "run rb-setup" not in output
+    assert "/repobrain:rb-setup (Claude Code)" in output
+    assert "/rb-setup (Codex CLI)" in output
+    assert "OPENAI_*" in output and "RB_HOST_*" in output
+    if source == "user":
+        assert "~/.config/repobrain/.env" in output
+    elif source == "process env":
+        assert "exported OPENAI_* / RB_HOST_* shell variables" in output
+    else:
+        assert "configure .env or export OPENAI_* / RB_HOST_* variables" in output
+
+
 def test_doctor_bad_host_does_not_report_api_success(tmp_path):
     _write_env(tmp_path)
     with (tmp_path / ".env").open("a", encoding="utf-8") as stream:
@@ -78,8 +91,10 @@ def test_doctor_bad_host_does_not_report_api_success(tmp_path):
     with patch("rb_cli.cli.shutil.which", return_value="/opt/bin/rb-ask"), _mock_provider_ok() as provider:
         result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
     assert result.exit_code == 1
-    assert "unsupported RB_HOST_RUNNER" in result.output
+    assert "✗ .env config: unsupported RB_HOST_RUNNER" in result.output
+    _assert_config_hint(result.output, source=".env")
     assert "refresh=api" in result.output
+    assert "sk-test-1234567890" not in result.output
     provider.assert_not_called()
 
 
@@ -316,8 +331,28 @@ def test_doctor_missing_env_is_blocking(tmp_path: Path, monkeypatch) -> None:
             result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
 
     assert result.exit_code == 1
-    assert "✗ .env config: .env missing; run rb-setup" in result.output
+    assert "✗ .env config: .env missing;" in result.output
+    _assert_config_hint(result.output, source=".env")
     assert "⚠ Provider reachability:" in result.output
+
+
+def test_doctor_unconfigured_env_is_blocking(tmp_path: Path, monkeypatch) -> None:
+    """A workspace .env without API or host keys reports actionable next steps."""
+    _write_knowledge(tmp_path)
+    (tmp_path / ".env").write_text("# empty workspace config\n", encoding="utf-8")
+    for key in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL", "RB_HOST_RUNNER"):
+        monkeypatch.delenv(key, raising=False)
+
+    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
+        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
+            with _mock_provider_ok() as provider:
+                result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert "✗ .env config: missing API or host configuration;" in result.output
+    _assert_config_hint(result.output, source=".env")
+    assert "⚠ Provider reachability: no ask provider configured" in result.output
+    provider.assert_not_called()
 
 
 def test_doctor_accepts_process_env_without_dotenv(tmp_path: Path, monkeypatch) -> None:
@@ -373,9 +408,10 @@ def test_doctor_generic_host_runner_requires_non_empty_command(
 
     assert result.exit_code == 1
     assert (
-        "✗ process env config: missing RB_HOST_COMMAND for RB_HOST_RUNNER=generic; run rb-setup"
+        "✗ process env config: missing RB_HOST_COMMAND for RB_HOST_RUNNER=generic;"
         in result.output
     )
+    _assert_config_hint(result.output, source="process env")
     assert (
         "⚠ Provider reachability: provider not checked (missing RB_HOST_COMMAND"
         in result.output
@@ -682,9 +718,10 @@ def test_doctor_user_default_generic_still_requires_command(
 
     assert result.exit_code == 1
     assert (
-        "✗ user config: missing RB_HOST_COMMAND for RB_HOST_RUNNER=generic; run rb-setup"
+        "✗ user config: missing RB_HOST_COMMAND for RB_HOST_RUNNER=generic;"
         in result.output
     )
+    _assert_config_hint(result.output, source="user")
 
 
 def test_doctor_user_file_scope_is_runner_keys_only(
@@ -703,7 +740,8 @@ def test_doctor_user_file_scope_is_runner_keys_only(
             result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
 
     assert result.exit_code == 1
-    assert "✗ .env config: .env missing; run rb-setup" in result.output
+    assert "✗ .env config: .env missing;" in result.output
+    _assert_config_hint(result.output, source=".env")
     assert "sk-hush" not in result.output
 
 
