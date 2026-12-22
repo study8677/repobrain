@@ -126,108 +126,24 @@ This repository includes:
 
 Use it to create a clean project copy from this template without inheriting local runtime state (for example `.git`, caches, local virtual environments, and runtime memory files).
 
-## 📚 Auto Context Loading
+## 📚 Context Selection for Questions
 
-Add knowledge to `.context/` and it's automatically injected into every agent prompt—no configuration needed.
+RepoBrain's ask pipeline selects supported sources; it does not automatically inject arbitrary `.context/*.md` files into every prompt. It can include published knowledge such as structure and conventions, workspace-root `CONTEXT.md` and `AGENTS.md`, and memory entries. Selection depends on availability, the question and a character budget; a file may be omitted when the budget is exhausted.
 
-### How It Works
+For example, add project guidance at the workspace root:
 
-1. **Create Knowledge Files**:
 ```bash
-# Create context directory
-mkdir -p .context
-
-# Add your knowledge
-echo "# Project Coding Standards
-- Use Google-style docstrings
-- Type hint all functions
-- 80-character line limit" > .context/coding_standards.md
-
-echo "# API Documentation
-## User Endpoint
-GET /api/users - fetch all users
-POST /api/users - create new user" > .context/api_docs.md
+if [ ! -e CONTEXT.md ] && [ ! -L CONTEXT.md ]; then
+  (set -C; cat > CONTEXT.md <<'EOF'
+# Project guidance
+Use Google-style docstrings.
+EOF
+  )
+fi
+rb-ask --workspace . "Where is the API implemented?"
 ```
 
-2. **Refresh the Knowledge Hub** (one-time):
-```bash
-rb-refresh --workspace .
-```
-
-3. **Automatic Injection**:
-Every prompt to the agent now includes all `.context/` files automatically.
-
-### Context Loading Mechanics
-
-The loading process:
-1. 🔍 Scans `.context/` directory
-2. 📄 Reads top-level markdown files (`.md`) only
-3. 🧠 Injects content into the prompt context
-4. 🔄 Reloads context when the agent runs
-
-### Organizing Context
-
-**Recommended structure (current loader reads top-level `.md` only):**
-```
-.context/
-├── README.md                 # Index
-├── coding_standards.md       # Code style guide
-├── security_policies.md      # Security requirements
-├── architecture.md           # System design
-└── database_schema.md        # DB structure
-```
-
-### Context Index File
-
-Create `.context/README.md` as a guide:
-
-```markdown
-# Knowledge Base Index
-
-This directory contains all context automatically injected into the agent.
-
-## 📋 Organization
-
-### Standards
-- [Coding Standards](coding_standards.md)
-- [Security Policies](security_policies.md)
-
-### Project Information
-- [Architecture](architecture.md)
-- [Database Schema](database_schema.md)
-```
-
-## 🔗 How Tools + Context Work Together
-
-**Scenario**: Building a data analysis tool
-
-### Step 1: Add Context (What the agent should know)
-```bash
-# .context/database_schema.md
-## Users Table
-- id (int): Primary key
-- email (string): User email
-- created_at (timestamp): Account creation date
-```
-
-### Step 2: Add Tools (What the agent can do)
-```python
-# engine/repobrain_engine/tools/db_query.py
-def query_users(email_pattern: str) -> list:
-    """Query users by email pattern."""
-    # Implementation
-    return results
-```
-
-### Step 3: Use Naturally
-```
-"Find all users created in the last month with emails matching 'admin'"
-```
-
-The agent:
-- 🧠 **Knows** the database schema (from context)
-- 🛠️ **Can** query the database (from tools)
-- ✅ **Does** exactly what you need
+The ask context builder can select this file when it fits the budget. Host/runtime context profiles created by scaffolding are separate from the sources selected by RepoBrain's ask pipeline; creating a profile does not make arbitrary Markdown files automatic ask context.
 
 ## 🎓 Best Practices
 
@@ -237,22 +153,10 @@ The agent:
 - 🎯 One function per responsibility
 - ❌ Avoid wildcard imports in tool files
 
-### For Context Loading
-- 📚 Keep context files focused (max 100 lines)
-- 🏗️ Keep important context files at `.context/` top-level
-- 🔄 Update context when standards change
-- 🔍 Make file names self-documenting
-
-### Performance Tips
-- ⚡ Limit total context to ~50KB
-- 🧹 Archive old context files
-- 🔑 Use context for stable, reference information
-- 📦 Use tools for dynamic operations
-
 ## 🔄 Hot Reload
 
 Tools are discovered at agent startup, so after changing `engine/repobrain_engine/tools/` you should restart the agent.
-Context files are loaded from `.context/*.md` on agent run.
+Ask context is selected from supported sources within its budget.
 
 ## 🐛 Troubleshooting
 
@@ -269,72 +173,6 @@ python -c "import repobrain_engine.tools.my_tool"
 
 # 4. Refresh the knowledge hub
 rb-refresh --workspace .
-```
-
-### Context not loading
-```bash
-# 1. Check context directory exists
-ls -la .context/
-
-# 2. Verify files are readable
-cat .context/your_file.md
-
-# 3. Check file size (should be < 100KB)
-du -sh .context/
-
-# 4. Refresh the knowledge hub
-rb-refresh --workspace .
-```
-
-### Agent performance issues
-```bash
-# Check total context size
-du -sh .context/
-
-# Remove large or outdated files
-rm .context/old_documentation.md
-
-# Refresh the knowledge hub
-rb-refresh --workspace .
-```
-
-## 📚 Examples
-
-### Example 1: Custom Tool + Context
-```bash
-# Add context about user requirements
-echo "Users must be at least 18 years old" > .context/age_requirement.md
-
-# Add tool to validate age
-cat > engine/repobrain_engine/tools/age_validator.py << 'EOF'
-def validate_age(birth_date: str) -> bool:
-    """Check if person is at least 18 years old."""
-    # Implementation
-    return age >= 18
-EOF
-
-# Agent now knows the requirement AND can validate it!
-```
-
-### Example 2: API Documentation
-```bash
-# Document your API
-cat > .context/api_reference.md << 'EOF'
-# API Reference
-## POST /users
-Creates a new user
-- email (required): string
-- name (required): string
-- age (optional): number
-EOF
-
-# Tool to create users
-cat > engine/repobrain_engine/tools/user_service.py << 'EOF'
-def create_user(email: str, name: str, age: int = None) -> dict:
-    """Create a new user in the system."""
-    # Validates per context requirements automatically
-    pass
-EOF
 ```
 
 ## 🚀 Advanced Features
