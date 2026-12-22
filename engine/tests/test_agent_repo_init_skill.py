@@ -1,6 +1,7 @@
 """Tests for the agent-repo-init skill."""
 
 import json
+import shutil
 import subprocess
 import sys
 from importlib.util import module_from_spec, spec_from_file_location
@@ -121,6 +122,57 @@ def test_init_agent_repo_rejects_destination_inside_template_repo() -> None:
     template_root = Path(__file__).resolve().parents[1]
     with pytest.raises(ValueError):
         module.init_agent_repo("nested-project", str(template_root))
+
+
+def test_init_agent_repo_rejected_destination_creates_no_directories() -> None:
+    """A destination rejected for being inside the template leaves no trace."""
+
+    module = _load_skill_module()
+
+    missing_parent = Path(__file__).resolve().parents[1] / "unused-init-destination"
+    assert not missing_parent.exists()
+    try:
+        with pytest.raises(ValueError, match="outside the current template"):
+            module.init_agent_repo("nested-project", str(missing_parent / "out"))
+        assert not missing_parent.exists()
+    finally:
+        shutil.rmtree(missing_parent, ignore_errors=True)
+
+
+def test_portable_script_rejected_destination_creates_no_directories(tmp_path: Path) -> None:
+    """The portable script rejects a nested destination before creating its parents.
+
+    Args:
+        tmp_path: Temporary directory managed by pytest.
+    """
+
+    template_root = tmp_path / "template"
+    template_root.mkdir()
+    script_path = (
+        Path(__file__).resolve().parents[2]
+        / "skills"
+        / "agent-repo-init"
+        / "scripts"
+        / "init_project.py"
+    )
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--project-name",
+            "demo",
+            "--destination-root",
+            str(template_root / "unused" / "out"),
+            "--template-root",
+            str(template_root),
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+    assert completed.returncode != 0
+    assert "Destination must be outside" in completed.stderr
+    assert list(template_root.iterdir()) == []
 
 
 def test_portable_script_runs_with_template_override(tmp_path: Path) -> None:

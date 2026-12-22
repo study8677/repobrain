@@ -301,8 +301,6 @@ def initialize_agent_repo(
         template_root.resolve() if template_root is not None else Path(__file__).resolve().parents[2]
     )
     destination_parent = Path(options.destination_root).expanduser().resolve()
-    destination_parent.mkdir(parents=True, exist_ok=True)
-
     target_path = (destination_parent / options.project_name).resolve()
 
     if target_path.exists():
@@ -313,6 +311,7 @@ def initialize_agent_repo(
             "Destination must be outside the current template repository to avoid recursive copies."
         )
 
+    destination_parent.mkdir(parents=True, exist_ok=True)
     ignore = shutil.ignore_patterns(
         ".git",
         ".pytest_cache",

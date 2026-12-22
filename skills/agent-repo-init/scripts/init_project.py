@@ -251,7 +251,6 @@ def main() -> int:
         else Path(__file__).resolve().parents[3]
     )
     destination_parent = Path(args.destination_root).expanduser().resolve()
-    destination_parent.mkdir(parents=True, exist_ok=True)
     target_path = (destination_parent / args.project_name).resolve()
 
     if target_path.exists():
@@ -262,6 +261,7 @@ def main() -> int:
             "Destination must be outside the current template repository to avoid recursive copies."
         )
 
+    destination_parent.mkdir(parents=True, exist_ok=True)
     ignore = shutil.ignore_patterns(
         ".git",
         ".pytest_cache",
