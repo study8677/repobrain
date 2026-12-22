@@ -23,6 +23,10 @@ from pathlib import Path
 import sys
 
 
+def _cell(value: object) -> str:
+    text = str(value).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    return text.replace("|", "\\|").strip()
+
 def _context(build: object) -> str | None:
     if isinstance(build, str):
         return build
@@ -136,8 +140,8 @@ def main(argv: list[str] | None = None) -> int:
     print("| --- | --- | --- | --- |")
     for row in rows.values():
         print(
-            f"| {row['service']} | {row['repo'] or 'unresolved'} | "
-            f"{row['context'] or '-'} | {row['reason']} |"
+            f"| {_cell(row['service'])} | {_cell(row['repo'] or 'unresolved')} | "
+            f"{_cell(row['context'] or '-')} | {_cell(row['reason'])} |"
         )
     for host in args.host:
         print(json.dumps(owners_for_host(host, compose, rows)))

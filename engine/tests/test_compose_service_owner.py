@@ -176,3 +176,42 @@ def test_cli_prints_service_table(shop, capsys):
     assert "| fraud | unresolved | ../vendor/fraud |" in out
     assert '"host": "accounts", "repo": null' in out
     assert str(shop) not in out
+
+def test_cli_escapes_table_delimiters_and_line_breaks(tmp_path, commit_workspace, capsys):
+    mod = _example()
+    for name in ("billing|api", "api\nv2"):
+        atomic_write_text(tmp_path / name / "src" / "app.py", "x = 1\n")
+        commit_workspace(tmp_path / name)
+    atomic_write_json(
+        tmp_path / "project.json",
+        {
+            "project": "shop",
+            "members": [
+                {"id": "billing", "root": "billing|api"},
+                {"id": "api2", "root": "api\nv2"},
+            ],
+        },
+    )
+    compose = {
+        "services": {
+            "payments": {"build": {"context": "../billing|api"}},
+            "api": {"build": {"context": "../api\nv2"}},
+        }
+    }
+    atomic_write_json(tmp_path / "deploy" / "compose.json", compose)
+    assert mod.main(
+        [
+            "--project",
+            str(tmp_path / "project.json"),
+            "--compose",
+            str(tmp_path / "deploy" / "compose.json"),
+        ]
+    ) == 0
+    lines = capsys.readouterr().out.splitlines()
+    table = lines[:4]
+    assert len(table) == 4
+    assert table[0] == "| Service | Repository | Build context | Reason |"
+    assert table[2] == "| api | api2 | ../api v2 | build context is the member root |"
+    assert table[3] == (
+        "| payments | billing | ../billing\\|api | build context is the member root |"
+    )
