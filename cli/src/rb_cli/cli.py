@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -340,6 +341,15 @@ def _doctor_print(message: str) -> None:
     """Print doctor output literally, without Rich markup or link wrapping."""
     console.print(Text(message), soft_wrap=True)
 
+
+def _shell_quote(path: Path) -> str:
+    """Quote a path for a printed command, leaving ordinary paths unchanged."""
+    if os.name == "nt":
+        # list2cmdline would leave cmd.exe metacharacters such as & unquoted.
+        text = str(path)
+        return text if re.fullmatch(r"[\w\\/:.~-]+", text) else f'"{text}"'
+    return shlex.quote(str(path))
+
 # ── Commands ────────────────────────────────────────────────────────
 
 
@@ -409,7 +419,7 @@ def init_cmd(
         ("Next steps:\n\n", "bold"),
         ("  1. ", "bold cyan"),
         ("cd ", ""),
-        (str(target), "bold"),
+        (_shell_quote(target), "bold"),
         ("\n", ""),
         ("  2. ", "bold cyan"),
         ("Open the directory in your AI IDE (Cursor, VS Code, Windsurf…)\n", ""),
