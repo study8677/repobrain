@@ -342,12 +342,22 @@ def main() -> None:
     scope.add_argument(
         "--project",
         type=Path,
-        help="Server-managed repository manifest. Only get_context is available.",
+        help=(
+            "Server-managed repository manifest. Its directory becomes the "
+            "workspace and only get_context is available."
+        ),
     )
     scope.add_argument(
         "--workspace",
         default=None,
-        help="Project root directory (default: WORKSPACE_PATH env or cwd)",
+        help=(
+            "Project root directory. Resolution order: this flag, "
+            "WORKSPACE_PATH, the nearest parent of the current directory "
+            "containing .env or .git, then the current directory. Without "
+            "this flag or WORKSPACE_PATH the server may use the single root "
+            "the MCP client offers. Use this flag or --project when discovery "
+            "picks the wrong checkout."
+        ),
     )
     parser.add_argument(
         "--version",
