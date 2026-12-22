@@ -5,6 +5,8 @@ import asyncio
 import json
 from pathlib import Path
 
+import pytest
+
 from repobrain_engine.hub.knowledge_graph import build_knowledge_graph
 from repobrain_engine.hub.module_grouping import group_files, load_module_files
 from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
@@ -81,6 +83,42 @@ def test_go_adapter_extracts_package_imports_symbols_entrypoints_and_tests(
 
     assert test_semantics.is_test_file is True
     assert test_semantics.test_targets == ["example.com/app/internal/service"]
+
+
+@pytest.mark.parametrize(
+    ("opening", "closing"),
+    [
+        ("import (", ")"),
+        ("import ( // standard", ")"),
+        ("import (", ') // end of "standard" imports'),
+        ("import (// standard", ")// end of imports"),
+    ],
+    ids=["plain", "opening-comment", "closing-comment", "both-comments"],
+)
+def test_go_import_block_delimiter_comments(
+    tmp_path: Path, opening: str, closing: str,
+) -> None:
+    """Line comments on import delimiters must not change extracted imports."""
+    source = tmp_path / "main.go"
+    source.write_text(
+        'package main\n\n'
+        'import "net/http"\n'
+        f'{opening}\n'
+        '    "fmt"\n'
+        '    // "not-an-import"\n'
+        '    "strings"\n'
+        '    "fmt"\n'
+        f'{closing}\n'
+        'import "os"\n\n'
+        'func main() {\n'
+        '    fmt.Println("hello")\n'
+        '}\n',
+        encoding="utf-8",
+    )
+
+    semantics = analyze_source_file(tmp_path, source)
+
+    assert semantics.imports == ["net/http", "fmt", "strings", "os"]
 
 
 def test_typescript_adapter_extracts_imports_symbols_and_tests(tmp_path: Path) -> None:
