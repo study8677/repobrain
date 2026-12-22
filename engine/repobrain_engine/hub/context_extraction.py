@@ -113,6 +113,20 @@ def _field(tokens: list[str], *keys: str) -> str | None:
     depth = 0
     value = None
     for i, t in enumerate(tokens):
+        if depth == 0 and t == "[" and (i == 0 or tokens[i - 1] == ","):
+            if i + 3 >= len(tokens) or tokens[i + 2] != "]" or tokens[i + 3] != ":":
+                return ""
+            computed = _literal(tokens[i + 1 : i + 2])
+            if not computed:
+                return ""
+            if computed in keys:
+                if value is not None or i + 4 >= len(tokens):
+                    return ""
+                j = i + 4
+                if j + 1 < len(tokens) and tokens[j + 1] not in (",", "}"):
+                    return ""
+                value = _literal(tokens[j : j + 1])
+            continue
         if t in ("(", "[", "{"):
             depth += 1
         elif t in (")", "]", "}"):
