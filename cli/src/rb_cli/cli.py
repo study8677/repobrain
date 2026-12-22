@@ -649,6 +649,7 @@ def clean_cmd(
             raise typer.Exit()
 
     cleaned_count = 0
+    failures = []
 
     # Directories to clean
     dirs_to_clean = [
@@ -667,12 +668,20 @@ def clean_cmd(
                         item.unlink(missing_ok=True)
                         cleaned_count += 1
                     elif item.is_dir():
-                        shutil.rmtree(item, ignore_errors=True)
+                        shutil.rmtree(item)
                         cleaned_count += 1
-                except Exception:
-                    pass
+                except OSError as exc:
+                    failures.append((item, exc))
 
-    console.print(f"[green]✔ Cleaned {cleaned_count} temporary files/directories.[/green]")
+    if failures:
+        for item, exc in failures:
+            console.print(f"[red]✗ Failed to remove {item}: {exc}[/red]")
+        console.print(
+            f"[yellow]⚠ Cleaned {cleaned_count} temporary files/directories; "
+            f"{len(failures)} failed.[/yellow]"
+        )
+    else:
+        console.print(f"[green]✔ Cleaned {cleaned_count} temporary files/directories.[/green]")
 
 
 if __name__ == "__main__":
