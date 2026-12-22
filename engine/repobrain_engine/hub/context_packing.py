@@ -35,7 +35,8 @@ def _pack(out: dict, items: list[dict], links: list[dict], effects: list[dict], 
         for row in rows:
             pending[max(row[k] for k in keys)].append((field, row, keys))
     for index, item in enumerate(items):
-        cost = _size(item) + 1
+        # Every row but the first in its array also costs a comma.
+        cost = _size(item) + bool(out["evidence"])
         if used + cost > budget:
             continue
         by_index[index] = len(out["evidence"])
@@ -47,7 +48,7 @@ def _pack(out: dict, items: list[dict], links: list[dict], effects: list[dict], 
             if not all(row[k] in by_index for k in keys):
                 continue
             mapped = {**row, **{k: by_index[row[k]] for k in keys}}
-            cost = _size(mapped) + 1
+            cost = _size(mapped) + bool(out[field])
             if used + cost <= budget:
                 out[field].append(mapped)
                 out["omitted_" + field] -= 1
