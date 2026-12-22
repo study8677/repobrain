@@ -125,11 +125,12 @@ def _coverage(doc: dict[str, Any], evidence: list[Any]) -> tuple[list[str], list
         if not isinstance(entry, dict):
             raise ValueError("Each 'repos' entry must be an object.")
         repo_id = entry.get("id")
-        label = _escape_cell(repo_id) if isinstance(repo_id, str) and repo_id.strip() else "unknown"
+        has_valid_id = isinstance(repo_id, str) and bool(repo_id.strip())
+        label = _escape_cell(repo_id) if has_valid_id else "unknown"
         state = entry.get("state")
         if state in _UNAVAILABLE_STATES or "error" in entry:
             unavailable.append(label)
-        elif label == "unknown" or state not in _CHECKED_STATES:
+        elif not has_valid_id or state not in _CHECKED_STATES:
             unstated.append(label)
         else:
             checked.append(label)

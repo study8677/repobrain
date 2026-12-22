@@ -704,6 +704,44 @@ def test_pr_review_impact_summary_reports_only_what_input_establishes(shop):
             mod.render_impact_summary({**full_doc, **override})
 
 
+def test_pr_review_impact_summary_repo_id_named_unknown(shop):
+    _, mod = _load_pr_review_example()
+    full_doc = query_context(shop, anchors=["issue_refund"], impact=True)
+
+    complete = {
+        **full_doc,
+        "repos": [
+            {"id": "api", "state": "indexed"},
+            {"id": "unknown", "state": "indexed"},
+        ],
+    }
+    complete_md = mod.render_impact_summary(complete)
+    assert "**Coverage: No omissions reported**" in complete_md
+    assert "Repositories reported as checked: api, unknown." in complete_md
+    assert "**Coverage: Limited**" not in complete_md
+    assert "**Coverage: Unknown**" not in complete_md
+
+    for repos in (
+        [{"id": "api", "state": "indexed"}, {"state": "indexed"}],
+        [{"id": "api", "state": "indexed"}, {"id": "  ", "state": "indexed"}],
+        [{"id": "api", "state": "indexed"}, {"id": "unknown", "state": "other"}],
+    ):
+        md = mod.render_impact_summary({**full_doc, "repos": repos})
+        assert "**Coverage: Unknown**" in md
+        assert "Repositories without a recognised `id` and `state`" in md
+
+    limited = {
+        **full_doc,
+        "repos": [
+            {"id": "api", "state": "indexed"},
+            {"id": "unknown", "state": "unavailable"},
+        ],
+    }
+    limited_md = mod.render_impact_summary(limited)
+    assert "**Coverage: Limited**" in limited_md
+    assert "Unavailable repositories: unknown." in limited_md
+
+
 def test_pr_review_impact_summary_empty_impact_reminds_to_enable_impact(shop):
     _, mod = _load_pr_review_example()
 
