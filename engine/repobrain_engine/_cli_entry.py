@@ -263,9 +263,12 @@ def ask_main(argv: Sequence[str] | None = None) -> None:
             from repobrain_engine.hub.runner_profiles import (
                 get_profile,
                 settings_with_profile,
+                validate_profile_settings,
             )
 
-            runner_settings = settings_with_profile(get_profile(args.profile))
+            profile = get_profile(args.profile)
+            runner_settings = settings_with_profile(profile)
+            validate_profile_settings(profile, runner_settings)
         partial = None
         if args.project:
             from repobrain_engine.hub.task_context import project_answer
