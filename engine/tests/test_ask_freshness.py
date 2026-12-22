@@ -97,6 +97,87 @@ def test_ask_partial_status_reports_degraded_modules(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"{",
+        b"\xff",
+        b"null",
+        b"[]",
+        b'["partial"]',
+        b'"partial"',
+        b"3",
+        b"{}",
+        b'{"modules": null}',
+        b'{"modules": ["cli"]}',
+        b'{"modules": "partial"}',
+    ],
+)
+def test_ask_unusable_status_metadata_has_no_notice(tmp_path: Path, content: bytes) -> None:
+    rb_dir = _write_repobrain(tmp_path, sha=None)
+    (rb_dir / "status.json").write_bytes(content)
+
+    assert _build_workspace_health_notices(tmp_path) == []
+
+
+_MIXED_MODULE_STATUSES = {
+    "worker": "failed",
+    "api": {},
+    "docs": ["partial"],
+    "jobs": None,
+    "web": 1,
+    "core": "success",
+    "cli": "partial",
+}
+
+
+def test_ask_malformed_module_status_keeps_valid_degraded_modules(tmp_path: Path) -> None:
+    rb_dir = _write_repobrain(tmp_path, sha=None)
+    (rb_dir / "status.json").write_text(
+        json.dumps({"modules": _MIXED_MODULE_STATUSES}),
+        encoding="utf-8",
+    )
+
+    assert _build_workspace_health_notices(tmp_path) == [
+        "⚠ Knowledge base has partial/failed module knowledge for: cli, worker."
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "notice"),
+    [
+        ([], ""),
+        (None, ""),
+        (
+            {"modules": _MIXED_MODULE_STATUSES},
+            "⚠ Knowledge base has partial/failed module knowledge for: cli, worker.\n",
+        ),
+    ],
+)
+async def test_ask_answer_survives_malformed_status_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: object,
+    notice: str,
+) -> None:
+    from repobrain_engine.config import reset_settings
+    from repobrain_engine.hub import ask_pipeline as ask_mod
+
+    monkeypatch.setenv("WORKSPACE_PATH", str(tmp_path))
+    monkeypatch.setenv("RB_HOST_RUNNER", "codex")
+    reset_settings()
+    rb_dir = _write_repobrain(tmp_path, sha=None)
+    (rb_dir / "status.json").write_text(json.dumps(status), encoding="utf-8")
+
+    async def _prepared_answer(*args, **kwargs):
+        return "prepared answer"
+
+    monkeypatch.setattr(ask_mod, "_ask_with_host_runner", _prepared_answer)
+
+    assert await ask_mod.ask_pipeline(tmp_path, "What changed?") == f"{notice}prepared answer"
+
+
 @pytest.mark.asyncio
 async def test_ask_host_runner_prepends_workspace_health_notice(
     tmp_path: Path,
