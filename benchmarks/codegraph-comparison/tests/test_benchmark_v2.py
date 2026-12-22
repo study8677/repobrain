@@ -18,7 +18,7 @@ from benchmark_v2_common import (  # noqa: E402
     normalize_answer_payload,
     normalize_answer_text,
 )
-from render_benchmark_v2_report import summarize  # noqa: E402
+from render_benchmark_v2_report import fmt_total_seconds, summarize  # noqa: E402
 from run_benchmark_v2 import (  # noqa: E402
     audit_codegraph_events,
     build_plan,
@@ -619,9 +619,48 @@ def test_report_summary_tracks_total_time_usage_and_cost_coverage() -> None:
 
     summary = summarize(results)
 
+    assert summary["seconds_available"] == 2
     assert summary["total_seconds"] == 4.0
+    assert fmt_total_seconds(summary) == "4.00 秒（2/2 可得）"
     assert summary["found"] == 2 and summary["total"] == 5
     assert summary["total_tokens"] == 120
     assert summary["usage_available"] == 1
     assert summary["cost_usd"] == 0.25
     assert summary["cost_available"] == 1
+
+
+def test_report_summary_distinguishes_unavailable_zero_and_partial_timings() -> None:
+    empty = summarize([])
+    assert empty["seconds_available"] == 0
+    assert empty["total_seconds"] is None
+    assert fmt_total_seconds(empty) == "unavailable（0/0）"
+
+    untimed = summarize([{"status": "failed", "seconds": None}])
+    assert untimed["seconds_available"] == 0
+    assert untimed["total_seconds"] is None
+    assert fmt_total_seconds(untimed) == "unavailable（0/1）"
+
+    measured_zero = summarize([{"status": "success", "seconds": 0.0}])
+    assert measured_zero["seconds_available"] == 1
+    assert measured_zero["total_seconds"] == 0.0
+    assert fmt_total_seconds(measured_zero) == "0.00 秒（1/1 可得）"
+
+    mixed = summarize(
+        [
+            {"status": "success", "seconds": 2.0},
+            {"status": "failed", "seconds": None},
+        ]
+    )
+    assert mixed["seconds_available"] == 1
+    assert mixed["total_seconds"] == 2.0
+    assert fmt_total_seconds(mixed) == "2.00 秒（1/2 可得）"
+
+    full = summarize(
+        [
+            {"status": "success", "seconds": 1.25},
+            {"status": "success", "seconds": 2.75},
+        ]
+    )
+    assert full["seconds_available"] == 2
+    assert full["total_seconds"] == 4.0
+    assert fmt_total_seconds(full) == "4.00 秒（2/2 可得）"
