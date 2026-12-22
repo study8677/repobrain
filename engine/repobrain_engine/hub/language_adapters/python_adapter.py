@@ -153,11 +153,23 @@ class PythonLanguageAdapter:
                 continue
             if len(test.ops) != 1 or len(test.comparators) != 1:
                 continue
+            if not isinstance(test.ops[0], ast.Eq):
+                continue
             left = test.left
             right = test.comparators[0]
-            if not isinstance(left, ast.Name) or left.id != "__name__":
-                continue
-            if isinstance(right, ast.Constant) and right.value == "__main__":
+            if (
+                isinstance(left, ast.Name)
+                and left.id == "__name__"
+                and isinstance(right, ast.Constant)
+                and right.value == "__main__"
+            ):
+                return True
+            if (
+                isinstance(right, ast.Name)
+                and right.id == "__name__"
+                and isinstance(left, ast.Constant)
+                and left.value == "__main__"
+            ):
                 return True
         return False
 
