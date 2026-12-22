@@ -193,7 +193,7 @@ class TypeScriptLanguageAdapter:
                 ]
 
         function_match = re.match(
-            rf"(?:async\s+)?function\s+(?P<name>{_IDENTIFIER_RE})\s*(?:<|\()",
+            rf"(?:async\s+)?function\b\s*\*?\s*(?P<name>{_IDENTIFIER_RE})\s*(?:<|\()",
             subject,
         )
         if function_match:
@@ -210,9 +210,9 @@ class TypeScriptLanguageAdapter:
                 )
             ]
 
+        # An unnamed "export default class extends Base" has no symbol to record.
         class_match = re.match(
-            rf"class\s+(?P<name>{_IDENTIFIER_RE})(?:\s*<[^>]+>)?"
-            r"(?:\s+extends\s+(?P<bases>[^{]+))?",
+            rf"class\s+(?!extends\b|implements\b)(?P<name>{_IDENTIFIER_RE})\b",
             subject,
         )
         if class_match:
@@ -224,15 +224,11 @@ class TypeScriptLanguageAdapter:
                     qualified_name=name,
                     line=line,
                     signature=signature,
-                    bases=self._parse_bases(class_match.group("bases")),
+                    bases=self._parse_bases(subject[class_match.end():]),
                 )
             ]
 
-        interface_match = re.match(
-            rf"interface\s+(?P<name>{_IDENTIFIER_RE})(?:\s*<[^>]+>)?"
-            r"(?:\s+extends\s+(?P<bases>[^{]+))?",
-            subject,
-        )
+        interface_match = re.match(rf"interface\s+(?P<name>{_IDENTIFIER_RE})\b", subject)
         if interface_match:
             name = interface_match.group("name")
             return [
@@ -242,7 +238,7 @@ class TypeScriptLanguageAdapter:
                     qualified_name=name,
                     line=line,
                     signature=signature,
-                    bases=self._parse_bases(interface_match.group("bases")),
+                    bases=self._parse_bases(subject[interface_match.end():]),
                 )
             ]
 
@@ -483,16 +479,32 @@ class TypeScriptLanguageAdapter:
         pieces.append(body[start:])
         return pieces
 
-    def _parse_bases(self, raw_bases: str | None) -> list[str]:
-        """Parse class/interface base clauses into compact names."""
-        if not raw_bases:
+    def _parse_bases(self, heritage: str) -> list[str]:
+        """Parse the ``extends`` and ``implements`` clauses after a declared name."""
+        rest = heritage.lstrip()
+        if rest.startswith("<"):
+            rest = rest[self._type_parameters_end(rest) :]
+        header = rest.split("{", 1)[0]
+        if not re.match(r"\s*(?:extends|implements)\b", header):
             return []
-        cleaned = raw_bases.strip().rstrip("{").strip()
         return [
-            item.strip()
-            for item in self._split_top_level_commas(cleaned)
-            if item.strip()
+            base
+            for item in self._split_top_level_commas(header)
+            for base in re.split(r"(?:^|\s+)(?:extends|implements)\s+", item.strip())
+            if base.strip()
         ]
+
+    def _type_parameters_end(self, text: str) -> int:
+        """Return the index after the type parameter list that opens ``text``."""
+        depth = 0
+        for index, char in enumerate(text):
+            if char == "<":
+                depth += 1
+            elif char == ">" and text[index - 1] != "=":
+                depth -= 1
+                if depth == 0:
+                    return index + 1
+        return len(text)
 
     def _has_main_guard(self, content: str) -> bool:
         """Detect common JS/TS script entrypoint guards."""

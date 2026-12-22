@@ -190,6 +190,36 @@ def test_javascript_adapter_extracts_commonjs_and_export_symbols(tmp_path: Path)
     }
 
 
+def test_typescript_adapter_reads_generators_and_every_base(tmp_path: Path) -> None:
+    """Heritage clauses are split into single bases, also after generic parameters."""
+    path = tmp_path / "shapes.ts"
+    _write_text(
+        path,
+        (
+            "export class Circle extends Shape implements Drawable, Sized<A, B> {\n}\n"
+            "class Point implements Drawable {\n}\n"
+            "export class Box<T extends Record<string, () => void>> extends Base<T> {\n}\n"
+            "export interface Tree<T extends Node<T>> extends Base<T>, Sized {\n}\n"
+            "class Plain {\n}\n"
+            "export default class extends Shape {\n}\n"
+            "export function* walk(tree: Tree) {\n}\n"
+            "export async function* stream<T>() {\n}\n"
+        ),
+    )
+
+    semantics = analyze_source_file(tmp_path, path)
+
+    assert [(symbol.kind, symbol.name, symbol.bases) for symbol in semantics.symbols] == [
+        ("class", "Circle", ["Shape", "Drawable", "Sized<A, B>"]),
+        ("class", "Point", ["Drawable"]),
+        ("class", "Box", ["Base<T>"]),
+        ("interface", "Tree", ["Base<T>", "Sized"]),
+        ("class", "Plain", []),
+        ("function", "walk", []),
+        ("function", "stream", []),
+    ]
+
+
 def test_typescript_adapter_ignores_import_like_text_inside_strings(
     tmp_path: Path,
 ) -> None:
