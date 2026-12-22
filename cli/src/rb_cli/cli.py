@@ -515,10 +515,26 @@ def refresh_cmd(
     workspace: list[str] | None = typer.Option(None, "--workspace", "-w", help="Repeat for independent Git roots."),
     project: str | None = typer.Option(None, "--project"),
     repo: list[str] | None = typer.Option(None, "--repo"),
-    status: bool = typer.Option(False, "--status"),
-    scan_only: bool = typer.Option(False, "--scan-only"),
-    facts: bool = typer.Option(False, "--facts", help="Build source-linked AI knowledge."),
-    jobs: int | None = typer.Option(None, "--jobs"),
+    status: bool = typer.Option(
+        False,
+        "--status",
+        help="Report Git and knowledge versions without refreshing. Cannot be combined with --full, --scan-only, --facts, or --jobs.",
+    ),
+    scan_only: bool = typer.Option(
+        False,
+        "--scan-only",
+        help="Build static indexes without invoking a model. Mutually exclusive with --facts; cannot be combined with --status.",
+    ),
+    facts: bool = typer.Option(
+        False,
+        "--facts",
+        help="Build searchable source-linked AI analysis using the configured model. Mutually exclusive with --scan-only; cannot be combined with --status.",
+    ),
+    jobs: int | None = typer.Option(
+        None,
+        "--jobs",
+        help="Concurrent project refreshes (default: 2). Cannot be combined with --status.",
+    ),
     full: bool = typer.Option(
         False,
         "--full",

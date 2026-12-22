@@ -93,6 +93,24 @@ def test_project_refresh_wrapper(tmp_path):
         )
 
 
+def test_refresh_help_explains_modes_and_incompatibilities():
+    with patch("rb_cli.cli._run_hub") as run:
+        result = CliRunner().invoke(app, ["refresh", "--help"])
+    assert result.exit_code == 0
+    assert run.call_count == 0
+    out = " ".join(result.output.split())
+    assert "--status" in out
+    assert "without refreshing" in out
+    assert "Cannot be combined with --full, --scan-only, --facts, or --jobs" in out
+    assert "--scan-only" in out
+    assert "static indexes without invoking a model" in out
+    assert "--facts" in out
+    assert "configured model" in out
+    assert "Mutually exclusive with --scan-only" in out
+    assert "--jobs" in out
+    assert "default: 2" in out
+
+
 def test_repeat_workspaces_keep_all_selected_paths(tmp_path):
     with patch("rb_cli.cli._run_hub", return_value=0) as run:
         result = CliRunner().invoke(
