@@ -121,6 +121,8 @@ rb log-decision "Usar PostgreSQL" "El equipo tiene experiencia operativa"
 
 Los hallazgos se escriben en `.repobrain/memory/reports.md` y las decisiones en `.repobrain/decisions/log.md`. Ambos comandos aceptan `--workspace /path/to/project`.
 
+> **Nota sobre la limpieza:** `rb clean` elimina el contenido de `.repobrain/memory/` (incluido `reports.md`), `artifacts/logs/` y el directorio heredado `memory/`, pero no elimina el historial de decisiones en `.repobrain/decisions/`. Sin `--force` pide confirmación antes de borrar; `--force` omite la pregunta. Revisa o guarda una copia de los archivos locales que quieras conservar antes de ejecutarlo.
+
 ## Diagnóstico
 
 ```bash

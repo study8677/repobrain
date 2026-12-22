@@ -109,6 +109,8 @@ rb log-decision "Use PostgreSQL" "The team has operational experience"
 
 Reports go to `.repobrain/memory/reports.md`; decisions go to `.repobrain/decisions/log.md`. Both commands accept `--workspace /path/to/project`.
 
+> **Cleanup note:** `rb clean` deletes the contents of `.repobrain/memory/` (including `reports.md`), `artifacts/logs/` and the legacy `memory/` directory, but it does not remove decision history in `.repobrain/decisions/`. Without `--force` it asks for confirmation before deleting anything; `--force` skips the prompt. Review or back up any local files you want to keep before running it.
+
 ## Diagnostics
 
 ```bash
