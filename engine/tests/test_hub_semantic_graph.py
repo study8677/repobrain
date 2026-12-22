@@ -5,6 +5,8 @@ import asyncio
 import json
 from pathlib import Path
 
+import pytest
+
 from repobrain_engine.hub.knowledge_graph import build_knowledge_graph
 from repobrain_engine.hub.module_grouping import group_files, load_module_files
 from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
@@ -81,6 +83,42 @@ def test_go_adapter_extracts_package_imports_symbols_entrypoints_and_tests(
 
     assert test_semantics.is_test_file is True
     assert test_semantics.test_targets == ["example.com/app/internal/service"]
+
+
+@pytest.mark.parametrize(
+    ("opening", "closing"),
+    [
+        ("import (", ")"),
+        ("import ( // standard", ")"),
+        ("import (", ') // end of "standard" imports'),
+        ("import (// standard", ")// end of imports"),
+    ],
+    ids=["plain", "opening-comment", "closing-comment", "both-comments"],
+)
+def test_go_import_block_delimiter_comments(
+    tmp_path: Path, opening: str, closing: str,
+) -> None:
+    """Line comments on import delimiters must not change extracted imports."""
+    source = tmp_path / "main.go"
+    source.write_text(
+        'package main\n\n'
+        'import "net/http"\n'
+        f'{opening}\n'
+        '    "fmt"\n'
+        '    // "not-an-import"\n'
+        '    "strings"\n'
+        '    "fmt"\n'
+        f'{closing}\n'
+        'import "os"\n\n'
+        'func main() {\n'
+        '    fmt.Println("hello")\n'
+        '}\n',
+        encoding="utf-8",
+    )
+
+    semantics = analyze_source_file(tmp_path, source)
+
+    assert semantics.imports == ["net/http", "fmt", "strings", "os"]
 
 
 def test_typescript_adapter_extracts_imports_symbols_and_tests(tmp_path: Path) -> None:
@@ -680,3 +718,27 @@ def _write_text(path: Path, content: str) -> None:
     """Write a text fixture file, creating parent directories as needed."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
+
+
+def test_typescript_adapter_preserves_nested_test_target_paths(tmp_path: Path) -> None:
+    """Removing __tests__ must keep nested subdirectories in inferred target paths."""
+    from repobrain_engine.hub.language_adapters.typescript_adapter import TypeScriptLanguageAdapter
+
+    adapter = TypeScriptLanguageAdapter()
+    cases = [
+        ("src/__tests__/billing/cart.test.ts", "", ["src/billing/cart"]),
+        ("src/__tests__/orders/cart.test.ts", "", ["src/orders/cart"]),
+        ("src/__tests__/cart.test.ts", "", ["src/cart"]),
+        ("src/billing/cart.test.ts", "", ["src/billing/cart"]),
+        (
+            "src/__tests__/billing/cart.test.ts",
+            'import { total } from "../../billing/cart";\nimport { helper } from "../../shared/money";\n',
+            ["src/billing/cart", "src/shared/money"],
+        ),
+    ]
+    for idx, (rel_path, content, expected) in enumerate(cases):
+        workspace = tmp_path / f"case_{idx}"
+        file_path = workspace / rel_path
+        _write_text(file_path, content)
+        record = adapter.analyze(workspace, file_path, rel_path, content)
+        assert record.test_targets == expected, f"{rel_path}: {record.test_targets!r} != {expected!r}"

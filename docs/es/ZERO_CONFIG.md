@@ -57,84 +57,24 @@ Este repositorio incluye:
 
 Úsalo para crear una copia limpia del proyecto base sin heredar estado local de runtime (por ejemplo `.git`, cachés, entornos virtuales locales y archivos de memoria en ejecución).
 
-## 📚 Carga Automática de Contexto
+## 📚 Selección de contexto para preguntas
 
-Agrega conocimiento a `.context/` y se inyecta automáticamente en cada prompt del agente—sin configuración necesaria.
+El flujo de preguntas de RepoBrain selecciona fuentes compatibles; no inyecta automáticamente todos los archivos `.context/*.md` en cada prompt. Puede incluir conocimiento publicado, como estructura y convenciones, `CONTEXT.md` y `AGENTS.md` en la raíz del workspace y entradas de memoria. La selección depende de la disponibilidad, la pregunta y un presupuesto de caracteres; un archivo puede omitirse si se agota el presupuesto.
 
-### Cómo Funciona
+Por ejemplo, añade instrucciones en la raíz del workspace:
 
-1. **Crea Archivos de Conocimiento**:
 ```bash
-# Crea directorio de contexto
-mkdir -p .context
-
-# Agrega tu conocimiento
-echo "# Estándares de Codificación del Proyecto
-- Usa docstrings estilo Google
-- Anota con tipo todas las funciones
-- Límite de 80 caracteres por línea" > .context/coding_standards.md
-
-echo "# Documentación de API
-## Endpoint de Usuario
-GET /api/users - obtener todos los usuarios
-POST /api/users - crear nuevo usuario" > .context/api_docs.md
+if [ ! -e CONTEXT.md ] && [ ! -L CONTEXT.md ]; then
+  (set -C; cat > CONTEXT.md <<'EOF'
+# Project guidance
+Use Google-style docstrings.
+EOF
+  )
+fi
+rb-ask --workspace . "Where is the API implemented?"
 ```
 
-2. **Refresca el Knowledge Hub** (una sola vez):
-```bash
-rb-refresh --workspace .
-```
-
-3. **Inyección Automática**:
-Cada prompt al agente ahora incluye automáticamente todos los archivos `.context/`.
-
-**Comportamiento actual del loader:**
-- Lee solo archivos Markdown de nivel superior: `.context/*.md`
-- Si cambias `engine/repobrain_engine/tools/`, reinicia el agente para recargar herramientas
-
-### Organizar Contexto
-
-**Estructura recomendada (nivel superior)**:
-```
-.context/
-├── README.md                      # Índice
-├── estandares_codificacion.md     # Guía de estilo
-├── politicas_seguridad.md         # Requisitos de seguridad
-├── arquitectura.md                # Diseño del sistema
-└── esquema_base_datos.md          # Estructura de BD
-```
-
-## 🔗 Cómo Trabajan Juntas Herramientas + Contexto
-
-**Escenario**: Construyendo una herramienta de análisis de datos
-
-### Paso 1: Agrega Contexto (Lo que el agente debe saber)
-```bash
-# .context/database_schema.md
-## Tabla de Usuarios
-- id (int): Clave primaria
-- email (string): Email del usuario
-- created_at (timestamp): Fecha de creación de cuenta
-```
-
-### Paso 2: Agrega Herramientas (Lo que el agente puede hacer)
-```python
-# engine/repobrain_engine/tools/db_query.py
-def query_users(email_pattern: str) -> list:
-    """Consulta usuarios por patrón de email."""
-    # Implementación
-    return results
-```
-
-### Paso 3: Úsalo Naturalmente
-```
-"Encuentra todos los usuarios creados en el último mes con emails que coincidan con 'admin'"
-```
-
-El agente:
-- 🧠 **Sabe** el esquema de base de datos (desde contexto)
-- 🛠️ **Puede** consultar la base de datos (desde herramientas)
-- ✅ **Hace** exactamente lo que necesitas
+El constructor de contexto puede seleccionar este archivo si cabe en el presupuesto. Los perfiles de contexto del host o runtime creados por el scaffolding son distintos de las fuentes seleccionadas por el flujo de preguntas; crear un perfil no incorpora automáticamente archivos Markdown arbitrarios.
 
 ---
 

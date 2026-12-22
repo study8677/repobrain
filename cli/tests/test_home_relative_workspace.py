@@ -66,3 +66,53 @@ def test_log_decision_expands_home_and_preserves_existing_unicode_entries(tmp_pa
     assert "Poprzednia decyzja 中文" in content
     assert "**Decision:** Use SQLite" in content
     assert "**Rationale:** Prostszy deployment zażółć" in content
+
+
+def test_ask_expands_home_relative_and_absolute_workspace(tmp_path: Path, monkeypatch) -> None:
+    fake_home = tmp_path / "home"
+    fake_cwd = tmp_path / "cwd"
+    abs_dir = tmp_path / "abs-proj"
+    fake_home.mkdir(exist_ok=True)
+    fake_cwd.mkdir(exist_ok=True)
+    abs_dir.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.chdir(fake_cwd)
+
+    seen: list[Path] = []
+    monkeypatch.setattr("rb_cli.cli._run_hub", lambda ws, *args: seen.append(ws) or 0)
+
+    for raw, expected in [
+        ("~/demo", (fake_home / "demo").resolve()),
+        ("rel-proj", (fake_cwd / "rel-proj").resolve()),
+        (str(abs_dir), abs_dir.resolve()),
+    ]:
+        result = runner.invoke(app, ["ask", "how does auth work?", "--workspace", raw])
+        assert result.exit_code == 0, result.output
+        assert seen[-1] == expected
+    assert not (fake_cwd / "~").exists()
+
+
+def test_clean_expands_home_relative_and_absolute_workspace(tmp_path: Path, monkeypatch) -> None:
+    fake_home = tmp_path / "home"
+    fake_cwd = tmp_path / "cwd"
+    abs_dir = tmp_path / "abs-proj"
+    fake_home.mkdir(exist_ok=True)
+    fake_cwd.mkdir(exist_ok=True)
+    abs_dir.mkdir(exist_ok=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.chdir(fake_cwd)
+
+    for raw, root in [
+        ("~/demo", fake_home / "demo"),
+        ("rel-proj", fake_cwd / "rel-proj"),
+        (str(abs_dir), abs_dir),
+    ]:
+        mem_file = root / ".repobrain" / "memory" / "note.md"
+        mem_file.parent.mkdir(parents=True)
+        mem_file.write_text("stale\n", encoding="utf-8")
+        result = runner.invoke(app, ["clean", "--workspace", raw, "--force"])
+        assert result.exit_code == 0, result.output
+        assert not mem_file.exists()
+    assert not (fake_cwd / "~").exists()

@@ -48,6 +48,7 @@ body:
     attributes:
       label: Affected surface
       options:
+        - rb-context
         - rb-refresh
         - rb-ask
         - rb-mcp
@@ -60,12 +61,32 @@ body:
     validations:
       required: true
   - type: textarea
+    id: invocation
+    attributes:
+      label: Invocation and output
+      description: |
+        For CLI or MCP bugs, include the exact invocation, the output schema or format
+        (for example `--schema context.v2` or the default context.v1), and the exit code.
+        Replace private paths, repository names, and secrets with placeholders.
+      placeholder: |
+        Command: rb-context --workspace ./my-repo --anchor parseConfig --schema context.v2
+        Schema/format: context.v2 JSON
+        Exit code: 3 (partial result)
+  - type: textarea
     id: environment
     attributes:
       label: Environment
-      description: OS, Python version, host IDE/CLI, and LLM provider.
+      description: OS, Python version, and host IDE/CLI.
     validations:
       required: true
+  - type: input
+    id: provider
+    attributes:
+      label: LLM provider
+      description: |
+        Only if the failing command called a model (for example rb-ask or rb-refresh analysis).
+        Write N/A for offline commands such as rb-context.
+      placeholder: N/A
   - type: textarea
     id: logs
     attributes:
