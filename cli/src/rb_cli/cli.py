@@ -449,7 +449,7 @@ def ask_cmd(
     ),
 ) -> None:
     """Ask a question about the project (requires LLM)."""
-    workspace_path = Path(workspace).resolve()
+    workspace_path = Path(workspace).expanduser().resolve()
     args = ["ask", question, *_scope_args(project, repo)]
     if json_output:
         args.append("--json")

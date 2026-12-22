@@ -66,6 +66,26 @@ def test_context_wrapper_preserves_multiple_targets_and_exit_code(tmp_path):
         )
 
 
+def test_ask_workspace_expands_quoted_home_path(tmp_path, monkeypatch, isolated_home):
+    runner = CliRunner()
+    with patch("rb_cli.cli._run_hub", return_value=0) as run:
+        result = runner.invoke(app, ["ask", "where is auth?", "--workspace", "~/project"])
+        assert result.exit_code == 0, result.output
+        assert run.call_args.args[0] == (isolated_home / "project").resolve()
+
+    monkeypatch.chdir(tmp_path)
+    with patch("rb_cli.cli._run_hub", return_value=0) as run:
+        result = runner.invoke(app, ["ask", "where is auth?", "--workspace", "relative/project"])
+        assert result.exit_code == 0, result.output
+        assert run.call_args.args[0] == (tmp_path / "relative/project").resolve()
+
+    absolute = tmp_path / "absolute/project"
+    with patch("rb_cli.cli._run_hub", return_value=0) as run:
+        result = runner.invoke(app, ["ask", "where is auth?", "--workspace", str(absolute)])
+        assert result.exit_code == 0, result.output
+        assert run.call_args.args[0] == absolute.resolve()
+
+
 def test_project_refresh_wrapper(tmp_path):
     with patch("rb_cli.cli._run_hub", return_value=0) as run:
         result = CliRunner().invoke(
