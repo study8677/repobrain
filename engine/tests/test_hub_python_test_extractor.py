@@ -72,3 +72,24 @@ def test_unreadable_file_preserves_path(tmp_path: Path) -> None:
     entries = extract_python_tests_from_file(tmp_path / "missing.py", path="tests/test_missing.py")
 
     assert entries == [PythonTestEntry("tests/test_missing.py", None, None)]
+
+
+def test_utf8_bom_preserves_test_metadata(tmp_path: Path) -> None:
+    source = 'def test_cart():\n    """Cart empty."""\n    pass\n'
+    plain = tmp_path / "test_plain.py"
+    with_bom = tmp_path / "test_bom.py"
+    plain.write_bytes(source.encode("utf-8"))
+    with_bom.write_bytes(b"\xef\xbb\xbf" + source.encode("utf-8"))
+
+    expected = [PythonTestEntry("tests/test_cart.py", "test_cart", "Cart empty.")]
+    assert extract_python_tests_from_file(plain, path="tests/test_cart.py") == expected
+    assert extract_python_tests_from_file(with_bom, path="tests/test_cart.py") == expected
+
+
+def test_invalid_utf8_preserves_path(tmp_path: Path) -> None:
+    malformed = tmp_path / "test_bad_encoding.py"
+    malformed.write_bytes(b"\xff\xfe\x00def test_cart():\n    pass\n")
+
+    entries = extract_python_tests_from_file(malformed, path="tests/test_bad_encoding.py")
+
+    assert entries == [PythonTestEntry("tests/test_bad_encoding.py", None, None)]

@@ -185,7 +185,8 @@ def _classify_file(path: Path) -> tuple[str, str, bool]:
         return "media", mime, True
 
     try:
-        sample = path.read_bytes()[:2048]
+        with path.open("rb") as handle:
+            sample = handle.read(2048)
     except OSError:
         return "other", mime, False
 
