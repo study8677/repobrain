@@ -4,6 +4,8 @@
 
 - Recognize trailing line comments on Go import-block delimiters without
   dropping imports or treating later quoted strings as imports (#362).
+- Ignore JavaScript/TypeScript entry-point guards that only appear in comments
+  or strings when marking `main` as an entry point (#374).
 
 - Engine and plugins 0.6.0, CLI 2.3.0. Opt into model analysis with
   `rb-refresh --facts`. Retrieve it locally with `rb-context "task"` or
