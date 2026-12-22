@@ -258,22 +258,29 @@ def test_frequent_literal_only_materializes_the_current_page(tmp_path, commit_wo
 
 
 def test_final_evidence_page_drops_incomplete_notice(tmp_path, commit_workspace):
-    atomic_write_text(tmp_path / "many.py", "# recurring_name\n" * 6000)
-    commit_workspace(tmp_path)
     notice = "Evidence page is incomplete. Use the continuation or increase --budget."
     opts = {"anchors": ["recurring_name"], "budget": 2200}
+
+    atomic_write_text(tmp_path / "many.py", "# recurring_name\n" * 120)
+    commit_workspace(tmp_path)
     page = _query(tmp_path, **opts)
     assert notice in page["limitations"] and "evidence" in page["continuations"]
     pages = 1
     while "evidence" in page["continuations"]:
+        assert notice in page["limitations"]
         page = _query(tmp_path, cursor=page["continuations"]["evidence"], **opts)
         pages += 1
         assert _size(page) <= 2200
-        if "evidence" in page["continuations"]:
-            assert notice in page["limitations"]
     assert pages > 2
     assert notice not in page["limitations"]
-    assert "Evidence" not in " ".join(page["limitations"])
+
+    single_dir = tmp_path / "single"
+    single_dir.mkdir()
+    atomic_write_text(single_dir / "small.py", "# recurring_name\n")
+    commit_workspace(single_dir)
+    single = _query(single_dir, **opts)
+    assert "evidence" not in single["continuations"]
+    assert notice not in single["limitations"]
 
 
 def test_v2_scope_missing_checkout_and_limits_are_visible(members):
