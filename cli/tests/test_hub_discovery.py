@@ -134,6 +134,12 @@ def test_ask_passes_the_question_to_the_engine_unchanged(
     )
     monkeypatch.setattr(_cli_entry, "_emit_ask_json", lambda *args, **kwargs: print("json"))
     monkeypatch.setattr(cli.shutil, "which", lambda name: "/bin/rb-ask" if installed else None)
+    # Without the executable, _run_hub looks for the engine next to the CLI. An
+    # installed CLI has none there, so give the test its own checkout.
+    checkout = tmp_path / "checkout"
+    (checkout / "engine" / "repobrain_engine").mkdir(parents=True)
+    (checkout / "engine" / "repobrain_engine" / "__main__.py").touch()
+    monkeypatch.setattr(cli, "_REPO_ROOT", checkout)
 
     with patch("subprocess.run", return_value=MagicMock(returncode=3)) as run:
         options = ["--json"] if as_json else []
@@ -148,6 +154,7 @@ def test_ask_passes_the_question_to_the_engine_unchanged(
         engine_args = command[1:]
     else:
         assert command[1:4] == ["-m", "repobrain_engine", "ask"]
+        assert run.call_args.kwargs["cwd"] == str(checkout / "engine")
         engine_args = command[4:]
     _cli_entry.ask_main(engine_args)
     assert asked == [(tmp_path.resolve(), question)]
