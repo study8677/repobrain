@@ -98,7 +98,9 @@ def test_refresh_help_explains_modes_default_jobs_and_conflicts():
         result = CliRunner().invoke(app, ["refresh", "--help"])
     assert result.exit_code == 0
     run.assert_not_called()
-    text = " ".join(result.output.replace("│", " ").split())
+    # Rich inserts ANSI styling into captured output under CI.
+    clean_output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    text = " ".join(clean_output.replace("│", " ").split())
     assert "--status" in text
     assert "without refreshing" in text
     assert "--scan-only" in text
