@@ -283,6 +283,27 @@ def test_budget_counts_whole_rows_and_preserves_endpoint_indices(shop):
         assert row["text"] == "\n".join(src[start - 1 : end])
 
 
+def test_budget_skips_oversized_first_row_and_remaps_retained_relations():
+    items = [dict(text="x" * 1000), dict(text="A"), dict(text="B")]
+    links = [dict(source=1, target=2), dict(source=0, target=1)]
+    effects = [dict(via=2, index=1), dict(via=0, index=2)]
+    doc = _pack(dict(matches=3), items, links, effects, 300)
+    assert doc["evidence"] == [{"text": "A"}, {"text": "B"}]
+    assert doc["links"] == [{"source": 0, "target": 1}]
+    assert doc["impact"] == [{"via": 1, "index": 0}]
+    assert (doc["omitted"], doc["omitted_links"], doc["omitted_impact"]) == (1, 1, 1)
+    budget_used = _size(doc)
+    assert budget_used == 166 and budget_used <= 300
+    # Every emitted endpoint must name the retained row the input relation meant.
+    texts = [row["text"] for row in doc["evidence"]]
+    assert [(texts[r["source"]], texts[r["target"]]) for r in doc["links"]] == [
+        ("A", "B")
+    ]
+    assert [(texts[r["via"]], texts[r["index"]]) for r in doc["impact"]] == [
+        ("B", "A")
+    ]
+
+
 def test_empty_file_seeds_do_not_create_evidence(tmp_path, commit_workspace):
     atomic_write_text(tmp_path / "empty.py", "")
     atomic_write_text(tmp_path / "main.py", "def run(): return 1")
