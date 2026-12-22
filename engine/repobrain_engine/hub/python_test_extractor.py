@@ -44,14 +44,17 @@ def extract_python_tests(source: str, path: str) -> list[PythonTestEntry]:
         return [_unidentified(path)]
 
     entries: list[PythonTestEntry] = []
-    for node in module.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if node.name.startswith("test"):
-                entries.append(_entry(node, path, node.name))
-        elif isinstance(node, ast.ClassDef) and _is_test_class(node):
-            for child in node.body:
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name.startswith("test"):
-                    entries.append(_entry(child, path, f"{node.name}.{child.name}"))
+    
+    def _walk(node: ast.AST, prefix: str = ""):
+        for child in node.body:
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if child.name.startswith("test"):
+                    name = f"{prefix}{child.name}" if not prefix else f"{prefix}.{child.name}"
+                    entries.append(_entry(child, path, name))
+            elif isinstance(child, ast.ClassDef) and _is_test_class(child):
+                _walk(child, prefix=f"{prefix}{child.name}" if not prefix else f"{prefix}.{child.name}")
+
+    _walk(module)
 
     return entries or [_unidentified(path)]
 
