@@ -1,6 +1,8 @@
 """Tests for the agent-repo-init skill."""
 
 import json
+import os
+import shlex
 import subprocess
 import sys
 from importlib.util import module_from_spec, spec_from_file_location
@@ -48,6 +50,7 @@ def test_init_agent_repo_creates_clean_project(tmp_path: Path) -> None:
     result = module.init_agent_repo("demo-agent", str(tmp_path))
 
     target_path = tmp_path / "demo-agent"
+    assert result["next_steps"][0] == f"cd {target_path.resolve()}"
     assert target_path.exists()
     assert result["project_name"] == "demo-agent"
     assert result["project_path"] == str(target_path.resolve())
@@ -177,3 +180,42 @@ def test_portable_script_runs_with_template_override(tmp_path: Path) -> None:
     assert "run /rb-setup (or configure OPENAI_* in .env)" in payload["next_steps"]
     assert "rb-refresh --workspace ." in payload["next_steps"]
     assert "run /rb-setup (or configure OPENAI_* in .env)" in payload["next_steps"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell quoting")
+def test_next_steps_quote_destinations_with_spaces(tmp_path: Path) -> None:
+    """Both initializers print a cd command with exactly one argument."""
+    template_root = tmp_path / "template"
+    template_root.mkdir()
+    (template_root / "pyproject.toml").write_text("[project]\nname='test'", encoding="utf-8")
+    script_path = (
+        Path(__file__).resolve().parents[2]
+        / "skills"
+        / "agent-repo-init"
+        / "scripts"
+        / "init_project.py"
+    )
+    destination_root = tmp_path / "My Projects"
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--project-name",
+            "portable",
+            "--destination-root",
+            str(destination_root),
+            "--template-root",
+            str(template_root),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    portable = json.loads(completed.stdout)
+    engine = _load_skill_module().init_agent_repo("engine", str(destination_root))
+
+    for result in (portable, engine):
+        assert shlex.split(result["next_steps"][0]) == ["cd", result["project_path"]]

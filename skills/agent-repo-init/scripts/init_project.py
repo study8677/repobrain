@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -178,6 +180,21 @@ def _write_full_mode_files(
     report_path.write_text(report_content, encoding="utf-8")
 
 
+def _shell_quote(path: Path) -> str:
+    """Quote a path for a printed command, leaving ordinary paths unchanged.
+
+    Args:
+        path: Path to show in the command.
+
+    Returns:
+        The path as one shell argument.
+    """
+
+    if os.name == "nt":
+        return subprocess.list2cmdline([str(path)])
+    return shlex.quote(str(path))
+
+
 def _init_git_repo(target_path: Path) -> None:
     """Initialize git repository.
 
@@ -299,7 +316,7 @@ def main() -> int:
         _init_git_repo(target_path)
 
     next_steps = [
-        f"cd {target_path}",
+        f"cd {_shell_quote(target_path)}",
         "python3 -m venv venv",
         "source venv/bin/activate",
         "pip install -e ./cli -e './engine[dev]'",
