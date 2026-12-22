@@ -54,10 +54,13 @@ RepoBrain 的问答流程选择受支持的上下文来源，并不会自动将�
 例如，在工作区根目录添加项目指导：
 
 ```bash
-cat > CONTEXT.md <<'EOF'
+if [ ! -e CONTEXT.md ] && [ ! -L CONTEXT.md ]; then
+  (set -C; cat > CONTEXT.md <<'EOF'
 # Project guidance
 Use Google-style docstrings.
 EOF
+  )
+fi
 rb-ask --workspace . "Where is the API implemented?"
 ```
 

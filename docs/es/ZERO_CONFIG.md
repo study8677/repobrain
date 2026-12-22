@@ -64,10 +64,13 @@ El flujo de preguntas de RepoBrain selecciona fuentes compatibles; no inyecta au
 Por ejemplo, añade instrucciones en la raíz del workspace:
 
 ```bash
-cat > CONTEXT.md <<'EOF'
+if [ ! -e CONTEXT.md ] && [ ! -L CONTEXT.md ]; then
+  (set -C; cat > CONTEXT.md <<'EOF'
 # Project guidance
 Use Google-style docstrings.
 EOF
+  )
+fi
 rb-ask --workspace . "Where is the API implemented?"
 ```
 
