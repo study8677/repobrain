@@ -361,6 +361,12 @@ def init_cmd(
     target = Path(target_dir).resolve()
 
     # ── Pre-flight checks ───────────────────────────────────────────
+    if target.exists() and not target.is_dir():
+        console.print(
+            Text.assemble(("✗", "bold red"), f" Target is not a directory: {target}"),
+            soft_wrap=True,
+        )
+        raise typer.Exit(code=1)
     if not target.exists():
         target.mkdir(parents=True, exist_ok=True)
         console.print(f"[dim]Created directory [bold]{target}[/bold][/dim]")
