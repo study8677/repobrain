@@ -1,6 +1,8 @@
 """Tests for the agent-repo-init skill."""
 
 import json
+import os
+import shlex
 import subprocess
 import sys
 from importlib.util import module_from_spec, spec_from_file_location
@@ -8,6 +10,12 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+
+from repobrain_engine.skills import agent_repo_init_core
+from repobrain_engine.skills.agent_repo_init_core import (
+    RepoInitOptions,
+    initialize_agent_repo,
+)
 
 
 def _load_skill_module() -> ModuleType:
@@ -123,6 +131,28 @@ def test_init_agent_repo_rejects_destination_inside_template_repo() -> None:
         module.init_agent_repo("nested-project", str(template_root))
 
 
+def test_init_agent_repo_rejected_destination_creates_no_directories(
+    tmp_path: Path,
+) -> None:
+    """Leave the template untouched when a nested destination is rejected.
+
+    Args:
+        tmp_path: Temporary directory managed by pytest.
+    """
+
+    template_root = tmp_path / "template"
+    template_root.mkdir()
+
+    options = RepoInitOptions(
+        project_name="demo",
+        destination_root=str(template_root / "unused" / "out"),
+    )
+    with pytest.raises(ValueError, match="outside the current template repository"):
+        initialize_agent_repo(options, template_root=template_root)
+
+    assert list(template_root.iterdir()) == []
+
+
 def test_portable_script_runs_with_template_override(tmp_path: Path) -> None:
     """Run portable init script against a synthetic template root.
 
@@ -177,3 +207,105 @@ def test_portable_script_runs_with_template_override(tmp_path: Path) -> None:
     assert "run /rb-setup (or configure OPENAI_* in .env)" in payload["next_steps"]
     assert "rb-refresh --workspace ." in payload["next_steps"]
     assert "run /rb-setup (or configure OPENAI_* in .env)" in payload["next_steps"]
+
+
+def test_portable_script_rejected_destination_creates_no_directories(
+    tmp_path: Path,
+) -> None:
+    """Reject a nested destination without creating its missing parents.
+
+    Args:
+        tmp_path: Temporary directory managed by pytest.
+    """
+
+    template_root = tmp_path / "template"
+    template_root.mkdir()
+
+    script_path = (
+        Path(__file__).resolve().parents[2]
+        / "skills"
+        / "agent-repo-init"
+        / "scripts"
+        / "init_project.py"
+    )
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--project-name",
+            "demo",
+            "--destination-root",
+            str(template_root / "unused" / "out"),
+            "--template-root",
+            str(template_root),
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+    assert completed.returncode != 0
+    assert "outside the current template repository" in completed.stderr
+    assert list(template_root.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell quoting")
+def test_next_steps_quote_destinations_with_spaces(tmp_path: Path) -> None:
+    """Both initializers print a cd command with exactly one argument."""
+    template_root = tmp_path / "template"
+    template_root.mkdir()
+    (template_root / "pyproject.toml").write_text("[project]\nname='test'", encoding="utf-8")
+    script_path = (
+        Path(__file__).resolve().parents[2]
+        / "skills"
+        / "agent-repo-init"
+        / "scripts"
+        / "init_project.py"
+    )
+    destination_root = tmp_path / "My Projects"
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(script_path),
+            "--project-name",
+            "portable",
+            "--destination-root",
+            str(destination_root),
+            "--template-root",
+            str(template_root),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    portable = json.loads(completed.stdout)
+    engine = _load_skill_module().init_agent_repo("engine", str(destination_root))
+
+    for result in (portable, engine):
+        assert shlex.split(result["next_steps"][0]) == ["cd", result["project_path"]]
+
+
+@pytest.mark.parametrize("source", ["engine", "portable script"])
+def test_shell_quote_covers_windows_metacharacters(monkeypatch, source: str) -> None:
+    """Both copies leave plain paths alone and quote what cmd.exe would split on."""
+    if source == "engine":
+        module = agent_repo_init_core
+    else:
+        script_path = (
+            Path(__file__).resolve().parents[2]
+            / "skills"
+            / "agent-repo-init"
+            / "scripts"
+            / "init_project.py"
+        )
+        spec = spec_from_file_location("portable_init_project", script_path)
+        assert spec is not None and spec.loader is not None
+        module = module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+    monkeypatch.setattr(module.os, "name", "nt")
+    assert module._shell_quote(r"C:\work\demo-1.0") == r"C:\work\demo-1.0"
+    assert module._shell_quote(r"C:\Users\R&D\demo") == r'"C:\Users\R&D\demo"'
+    assert module._shell_quote(r"C:\My Projects\demo") == r'"C:\My Projects\demo"'

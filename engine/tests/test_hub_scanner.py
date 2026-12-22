@@ -447,6 +447,78 @@ def test_full_scan_skips_entry_point_on_symlink_loop_runtime_error(
     assert "app.py" in report.entry_points
 
 
+def test_full_scan_bounds_binary_detection_sample(tmp_path: Path, monkeypatch) -> None:
+    """Fallback binary detection reads only the first 2 KiB of a file."""
+    for position in (2047, 2048):
+        payload = b"a" * position + b"\x00" + b"b" * (65536 - position - 1)
+        (tmp_path / f"measured_{position}.unknown").write_bytes(payload)
+    (tmp_path / "measured_unreadable.unknown").write_bytes(b"content")
+
+    reads: list[tuple[str, int]] = []
+    original_open = Path.open
+
+    class TrackingReader:
+        def __init__(self, inner, name: str) -> None:
+            self.inner = inner
+            self.name = name
+
+        def __enter__(self):
+            self.inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.inner.__exit__(*args)
+
+        def read(self, size: int = -1) -> bytes:
+            data = self.inner.read(size)
+            reads.append((self.name, len(data)))
+            return data
+
+        def __getattr__(self, name: str):
+            return getattr(self.inner, name)
+
+    def tracking_open(self: Path, *args, **kwargs):
+        if self.name == "measured_unreadable.unknown":
+            raise PermissionError("unreadable")
+        handle = original_open(self, *args, **kwargs)
+        if self.name.startswith("measured_"):
+            return TrackingReader(handle, self.name)
+        return handle
+
+    monkeypatch.setattr(Path, "open", tracking_open)
+
+    report = full_scan(tmp_path)
+
+    assert len(reads) == 2
+    assert all(size <= 2048 for _, size in reads), reads
+    at_2047 = report.file_metadata["measured_2047.unknown"]
+    assert at_2047["type"] == "binary"
+    assert at_2047["is_binary"] is True
+    at_2048 = report.file_metadata["measured_2048.unknown"]
+    assert at_2048["type"] == "other"
+    assert at_2048["is_binary"] is False
+    unreadable = report.file_metadata["measured_unreadable.unknown"]
+    assert unreadable["type"] == "other"
+    assert unreadable["mime"] == "application/octet-stream"
+    assert unreadable["is_binary"] is False
+    assert report.unreadable_files == 0
+
+
+def test_full_scan_keeps_known_extension_classification(tmp_path: Path) -> None:
+    """Known extensions keep their type and MIME without a binary sample."""
+    (tmp_path / "image.unknown").write_bytes(b"text")
+    (tmp_path / "notes.txt").write_text("Notes\n", encoding="utf-8")
+    (tmp_path / "data.db").write_bytes(b"\x00\x01")
+
+    report = full_scan(tmp_path)
+
+    assert report.file_metadata["notes.txt"]["type"] == "documentation"
+    assert report.file_metadata["notes.txt"]["mime"].startswith("text/plain")
+    assert report.file_metadata["data.db"]["type"] == "data"
+    assert report.file_metadata["data.db"]["is_binary"] is True
+    assert report.file_metadata["image.unknown"]["type"] == "other"
+
+
 def test_full_scan_git_summary_no_git(tmp_path: Path) -> None:
     """git_summary is empty when the directory is not a git repo."""
     report = full_scan(tmp_path)
@@ -591,3 +663,108 @@ def test_extract_structure_skips_generated_state_and_artifacts(tmp_path: Path) -
     assert "artifacts" not in result
     assert "src" in result
     assert "app.py" in result
+
+
+def test_extract_structure_ordinary_directory_preserves_entries(tmp_path: Path) -> None:
+    """A directory within budget keeps all rows in deterministic sorted order."""
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "zeta.py").write_text("z = 1\n", encoding="utf-8")
+    (src / "alpha.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+
+    result = extract_structure(tmp_path)
+
+    alpha_rel = str(Path("src") / "alpha.py")
+    zeta_rel = str(Path("src") / "zeta.py")
+    assert f"- `{alpha_rel}` [Python] (2 lines)" in result
+    assert f"- `{zeta_rel}` [Python] (1 lines)" in result
+    assert result.index(alpha_rel) < result.index(zeta_rel)
+    assert "truncated" not in result
+    assert "omitted" not in result
+
+
+def test_extract_structure_oversized_first_directory_keeps_prefix(
+    tmp_path: Path,
+) -> None:
+    """An oversized first directory retains a deterministic prefix plus marker."""
+    src = tmp_path / "src"
+    src.mkdir()
+    total_files = 1500
+    for index in range(total_files):
+        (src / f"file_{index:04d}.py").write_text("x = 1\n", encoding="utf-8")
+    later = tmp_path / "zzz"
+    later.mkdir()
+    (later / "later.py").write_text("y = 2\n", encoding="utf-8")
+
+    result = extract_structure(tmp_path)
+
+    assert len(result) <= 50_000
+    rows = [line for line in result.splitlines() if line.startswith("- `")]
+    assert 0 < len(rows) < total_files
+    expected_rows = [
+        f"- `{Path('src') / f'file_{index:04d}.py'}` [Python] (1 lines)"
+        for index in range(len(rows))
+    ]
+    assert len(rows) == len(expected_rows)
+    for row, expected in zip(rows, expected_rows):
+        assert row == expected, (row, expected)
+    omitted = total_files + 1 - len(rows)
+    marker = (
+        f"(truncated — {omitted} more file entries omitted, "
+        "50000 char limit reached)"
+    )
+    assert marker in result
+    assert "## zzz/" not in result
+    assert result == extract_structure(tmp_path)
+
+
+def test_extract_structure_partial_section_fits_small_budget(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The partial section and its omission marker both respect the limit."""
+    from repobrain_engine.hub import structure
+
+    monkeypatch.setattr(structure, "_STRUCTURE_LIMIT", 800)
+    src = tmp_path / "src"
+    src.mkdir()
+    for index in range(100):
+        (src / f"file_{index:04d}.py").write_text("x = 1\n", encoding="utf-8")
+
+    result = extract_structure(tmp_path)
+
+    assert len(result) <= 800
+    rows = [line for line in result.splitlines() if line.startswith("- `")]
+    assert 0 < len(rows) < 100
+    assert "more file entries omitted" in result
+    assert result.endswith(
+        f"(truncated — {100 - len(rows)} more file entries omitted, "
+        "800 char limit reached)"
+    )
+
+
+def test_extract_structure_almost_full_directory_marks_later_entries_omitted(
+    tmp_path: Path,
+) -> None:
+    """A near-budget first directory still leaves room for an omission marker."""
+    aaa = tmp_path / "aaa"
+    aaa.mkdir()
+    total_files = 1247
+    for index in range(total_files):
+        (aaa / f"file_{index:04d}.py").write_text("x = 1\n", encoding="utf-8")
+    zzz = tmp_path / "zzz"
+    zzz.mkdir()
+    (zzz / "test.py").write_text("y = 2\n", encoding="utf-8")
+
+    result = extract_structure(tmp_path)
+
+    assert len(result) <= 50_000
+    rows = [line for line in result.splitlines() if line.startswith("- `")]
+    assert 0 < len(rows) < total_files
+    assert f"- `{Path('zzz') / 'test.py'}`" not in result
+    omitted = total_files + 1 - len(rows)
+    marker = (
+        f"(truncated — {omitted} more file entries omitted, "
+        "50000 char limit reached)"
+    )
+    assert marker in result
+    assert result == extract_structure(tmp_path)

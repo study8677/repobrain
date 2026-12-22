@@ -10,7 +10,8 @@ from repobrain_engine.hub.language_adapters.base import FileSemantics, SymbolDef
 
 _PACKAGE_RE = re.compile(r"^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)\s*$", re.MULTILINE)
 _IMPORT_SINGLE_RE = re.compile(r'^\s*import\s+(?:[A-Za-z_][A-Za-z0-9_]*\s+)?(?:"([^"]+)")', re.MULTILINE)
-_IMPORT_BLOCK_START_RE = re.compile(r"^\s*import\s*\(\s*$")
+_IMPORT_BLOCK_START_RE = re.compile(r"^\s*import\s*\(\s*(?://.*)?$")
+_IMPORT_BLOCK_END_RE = re.compile(r"^\s*\)\s*(?://.*)?$")
 _FUNC_RE = re.compile(
     r"^func\s*(?:\((?P<receiver>[^)]+)\)\s*)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\(",
 )
@@ -93,7 +94,7 @@ class GoLanguageAdapter:
         for line in lines:
             if in_block:
                 stripped = line.strip()
-                if stripped == ")":
+                if _IMPORT_BLOCK_END_RE.match(stripped):
                     in_block = False
                     continue
                 if not stripped or stripped.startswith("//"):

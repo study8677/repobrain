@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -44,6 +45,11 @@ app = typer.Typer(
     rich_markup_mode="rich",
 )
 console = Console()
+
+_CONFIG_HINT: Final = (
+    "configure .env (see INSTALL.md), or run /repobrain:rb-setup (Claude Code) "
+    "or /rb-setup (Codex CLI)"
+)
 
 
 # ── Helpers ─────────────────────────────────────────────────────────
@@ -335,6 +341,15 @@ def _doctor_print(message: str) -> None:
     """Print doctor output literally, without Rich markup or link wrapping."""
     console.print(Text(message), soft_wrap=True)
 
+
+def _shell_quote(path: Path) -> str:
+    """Quote a path for a printed command, leaving ordinary paths unchanged."""
+    if os.name == "nt":
+        # list2cmdline would leave cmd.exe metacharacters such as & unquoted.
+        text = str(path)
+        return text if re.fullmatch(r"[\w\\/:.~-]+", text) else f'"{text}"'
+    return shlex.quote(str(path))
+
 # ── Commands ────────────────────────────────────────────────────────
 
 
@@ -404,7 +419,7 @@ def init_cmd(
         ("Next steps:\n\n", "bold"),
         ("  1. ", "bold cyan"),
         ("cd ", ""),
-        (str(target), "bold"),
+        (_shell_quote(target), "bold"),
         ("\n", ""),
         ("  2. ", "bold cyan"),
         ("Open the directory in your AI IDE (Cursor, VS Code, Windsurf…)\n", ""),
@@ -449,7 +464,7 @@ def ask_cmd(
     ),
 ) -> None:
     """Ask a question about the project (requires LLM)."""
-    workspace_path = Path(workspace).resolve()
+    workspace_path = Path(workspace).expanduser().resolve()
     args = ["ask", question, *_scope_args(project, repo)]
     if json_output:
         args.append("--json")
@@ -577,11 +592,11 @@ def doctor_cmd(
         routes = provider_routes(values)
         source = configuration_source(env_exists, values, user_applied)
         if routes.problem:
-            _doctor_print(f"✗ {source} config: {routes.problem}; run rb-setup")
+            _doctor_print(f"✗ {source} config: {routes.problem}; {_CONFIG_HINT}")
             blocking = True
         elif routes.ask == "unconfigured":
             reason = ".env missing" if not env_exists else "missing API or host configuration"
-            _doctor_print(f"✗ .env config: {reason}; run rb-setup")
+            _doctor_print(f"✗ .env config: {reason}; {_CONFIG_HINT}")
             blocking = True
         else:
             fields = []
@@ -618,7 +633,7 @@ def report_cmd(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
 ) -> None:
     """Log a report to .repobrain/memory/reports.md (no LLM needed)."""
-    workspace_path = Path(workspace).resolve()
+    workspace_path = Path(workspace).expanduser().resolve()
     target = append_to_memory(workspace_path, "reports.md", message)
     console.print(f"[green]Logged report to {target.relative_to(workspace_path)}[/green]")
 
@@ -630,7 +645,7 @@ def log_decision_cmd(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
 ) -> None:
     """Log an architectural decision to .repobrain/decisions/log.md (no LLM needed)."""
-    workspace_path = Path(workspace).resolve()
+    workspace_path = Path(workspace).expanduser().resolve()
     target = append_decision(workspace_path, decision, rationale)
     console.print(f"[green]Logged decision to {target.relative_to(workspace_path)}[/green]")
 
@@ -641,7 +656,7 @@ def clean_cmd(
     force: bool = typer.Option(False, "--force", "-f", help="Force clean without prompting."),
 ) -> None:
     """Clean agent memory and logs to restore a pristine environment."""
-    workspace_path = Path(workspace).resolve()
+    workspace_path = Path(workspace).expanduser().resolve()
 
     if not force:
         if not typer.confirm(f"Are you sure you want to clean logs and memory in {workspace_path}?"):

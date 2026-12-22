@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
+import re
 
 import pytest
 
@@ -133,6 +135,56 @@ def test_ambiguous_alias_and_unknown_host_stay_unresolved(shop):
 
     missing = mod.owners_for_host("billing-api", COMPOSE, rows)
     assert missing["repo"] is None and missing["services"] == []
+
+
+def test_cli_table_escapes_pipes_and_newlines(shop, capsys):
+    mod = _example()
+    funky = {
+        "services": {
+            "pay|ments": {"build": {"context": "./billing|api\nsecond line"}},
+            "remote": {"build": {"context": "https://example.com/a|b\r\nc"}},
+            "payments": {"build": {"context": "../services/billing-api"}},
+        }
+    }
+    atomic_write_json(shop / "deploy" / "compose.json", funky)
+    assert (
+        mod.main(
+            [
+                "--project",
+                str(shop / "project.json"),
+                "--compose",
+                str(shop / "deploy" / "compose.json"),
+                "--host",
+                "payments:8080",
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    # Header + separator + exactly one physical line per service, then JSON.
+    assert lines[0].startswith("| Service |")
+    assert lines[1].startswith("| --- |")
+    table = lines[2:5]
+    assert len(table) == 3
+    assert lines[5].startswith('{"host": "payments"')
+    # Each data row keeps four cells when split on unescaped pipes.
+    for line in table:
+        cells = [c.strip() for c in re.split(r"(?<!\\)\|", line)]
+        assert cells[0] == "" and cells[-1] == "" and len(cells) == 6
+    # Sorted service order: payments, pay|ments, remote.
+    assert "../services/billing-api" in table[0]
+    assert "./billing\\|api second line" in table[1]
+    assert "https://example.com/a\\|b c" in table[2]
+    assert "pay\\|ments" in table[1]
+    # Ownership and host JSON are unaffected by display escaping.
+    rows = mod.map_services(
+        funky, shop / "deploy", resolve_scope(shop, project=str(shop / "project.json"))
+    )
+    assert rows["pay|ments"]["context"] == "./billing|api\nsecond line"
+    assert rows["payments"]["repo"] == "billing-api"
+    owner = json.loads(lines[5])
+    assert owner["repo"] == "billing-api" and owner["services"] == ["payments"]
 
 
 def test_mapping_is_read_only(shop):

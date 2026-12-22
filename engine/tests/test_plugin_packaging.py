@@ -117,6 +117,21 @@ def test_slash_commands_run_cli_without_mcp_tools() -> None:
     assert "mcp__" not in refresh_command
 
 
+def test_refresh_command_documents_conflicting_status_full_flags() -> None:
+    refresh_command = (REPO_ROOT / "commands" / "rb-refresh.md").read_text(
+        encoding="utf-8"
+    )
+
+    assert "rb-refresh --status" in refresh_command
+    assert "rb-refresh --full" in refresh_command
+    assert "--status --full" in refresh_command
+    assert "--full --status" in refresh_command
+    assert "do not remove either flag" in refresh_command
+    assert "--status cannot be combined with --full" in refresh_command
+    assert "不要删除任一参数" in refresh_command
+    assert "也不要开始重建" in refresh_command
+
+
 def test_legacy_unprefixed_mcp_tool_names_do_not_reappear() -> None:
     """Repo text should not route users back to the non-plugin MCP names."""
     legacy_names = (
