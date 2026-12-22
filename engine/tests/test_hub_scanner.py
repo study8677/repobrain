@@ -447,6 +447,78 @@ def test_full_scan_skips_entry_point_on_symlink_loop_runtime_error(
     assert "app.py" in report.entry_points
 
 
+def test_full_scan_bounds_binary_detection_sample(tmp_path: Path, monkeypatch) -> None:
+    """Fallback binary detection reads only the first 2 KiB of a file."""
+    for position in (2047, 2048):
+        payload = b"a" * position + b"\x00" + b"b" * (65536 - position - 1)
+        (tmp_path / f"measured_{position}.unknown").write_bytes(payload)
+    (tmp_path / "measured_unreadable.unknown").write_bytes(b"content")
+
+    reads: list[tuple[str, int]] = []
+    original_open = Path.open
+
+    class TrackingReader:
+        def __init__(self, inner, name: str) -> None:
+            self.inner = inner
+            self.name = name
+
+        def __enter__(self):
+            self.inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.inner.__exit__(*args)
+
+        def read(self, size: int = -1) -> bytes:
+            data = self.inner.read(size)
+            reads.append((self.name, len(data)))
+            return data
+
+        def __getattr__(self, name: str):
+            return getattr(self.inner, name)
+
+    def tracking_open(self: Path, *args, **kwargs):
+        if self.name == "measured_unreadable.unknown":
+            raise PermissionError("unreadable")
+        handle = original_open(self, *args, **kwargs)
+        if self.name.startswith("measured_"):
+            return TrackingReader(handle, self.name)
+        return handle
+
+    monkeypatch.setattr(Path, "open", tracking_open)
+
+    report = full_scan(tmp_path)
+
+    assert len(reads) == 2
+    assert all(size <= 2048 for _, size in reads), reads
+    at_2047 = report.file_metadata["measured_2047.unknown"]
+    assert at_2047["type"] == "binary"
+    assert at_2047["is_binary"] is True
+    at_2048 = report.file_metadata["measured_2048.unknown"]
+    assert at_2048["type"] == "other"
+    assert at_2048["is_binary"] is False
+    unreadable = report.file_metadata["measured_unreadable.unknown"]
+    assert unreadable["type"] == "other"
+    assert unreadable["mime"] == "application/octet-stream"
+    assert unreadable["is_binary"] is False
+    assert report.unreadable_files == 0
+
+
+def test_full_scan_keeps_known_extension_classification(tmp_path: Path) -> None:
+    """Known extensions keep their type and MIME without a binary sample."""
+    (tmp_path / "image.unknown").write_bytes(b"text")
+    (tmp_path / "notes.txt").write_text("Notes\n", encoding="utf-8")
+    (tmp_path / "data.db").write_bytes(b"\x00\x01")
+
+    report = full_scan(tmp_path)
+
+    assert report.file_metadata["notes.txt"]["type"] == "documentation"
+    assert report.file_metadata["notes.txt"]["mime"].startswith("text/plain")
+    assert report.file_metadata["data.db"]["type"] == "data"
+    assert report.file_metadata["data.db"]["is_binary"] is True
+    assert report.file_metadata["image.unknown"]["type"] == "other"
+
+
 def test_full_scan_git_summary_no_git(tmp_path: Path) -> None:
     """git_summary is empty when the directory is not a git repo."""
     report = full_scan(tmp_path)
