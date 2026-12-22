@@ -93,6 +93,21 @@ def test_project_refresh_wrapper(tmp_path):
         )
 
 
+def test_context_help_explains_evidence_selection_without_running_engine():
+    with patch("rb_cli.cli._run_hub") as run:
+        result = CliRunner().invoke(app, ["context", "--help"])
+    assert result.exit_code == 0
+    run.assert_not_called()
+    clean_output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    text = " ".join(clean_output.replace("│", " ").split())
+    assert "Literal symbol, route, event or error (repeatable)" in text
+    assert "Seed file, repo:path for a project (repeatable)" in text
+    assert "Expand a current evidence ref (repeatable)" in text
+    assert "Trace potential contract consumers" in text
+    assert "Total JSON character budget (512–100000)" in text
+    assert "default: 6000" in text
+
+
 def test_refresh_help_explains_modes_default_jobs_and_conflicts():
     with patch("rb_cli.cli._run_hub") as run:
         result = CliRunner().invoke(app, ["refresh", "--help"])
