@@ -663,3 +663,76 @@ def test_extract_structure_skips_generated_state_and_artifacts(tmp_path: Path) -
     assert "artifacts" not in result
     assert "src" in result
     assert "app.py" in result
+
+
+def test_extract_structure_ordinary_directory_preserves_entries(tmp_path: Path) -> None:
+    """A directory within budget keeps all rows in deterministic sorted order."""
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "zeta.py").write_text("z = 1\n", encoding="utf-8")
+    (src / "alpha.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+
+    result = extract_structure(tmp_path)
+
+    assert "- `src/alpha.py` [Python] (2 lines)" in result
+    assert "- `src/zeta.py` [Python] (1 lines)" in result
+    assert result.index("src/alpha.py") < result.index("src/zeta.py")
+    assert "truncated" not in result
+    assert "omitted" not in result
+
+
+def test_extract_structure_oversized_first_directory_keeps_prefix(
+    tmp_path: Path,
+) -> None:
+    """An oversized first directory retains a deterministic prefix plus marker."""
+    src = tmp_path / "src"
+    src.mkdir()
+    total_files = 1500
+    for index in range(total_files):
+        (src / f"file_{index:04d}.py").write_text("x = 1\n", encoding="utf-8")
+    later = tmp_path / "zzz"
+    later.mkdir()
+    (later / "later.py").write_text("y = 2\n", encoding="utf-8")
+
+    result = extract_structure(tmp_path)
+
+    assert len(result) <= 50_000
+    rows = [line for line in result.splitlines() if line.startswith("- `")]
+    assert 0 < len(rows) < total_files
+    expected_rows = [
+        f"- `src/file_{index:04d}.py` [Python] (1 lines)"
+        for index in range(len(rows))
+    ]
+    assert rows == expected_rows
+    omitted = total_files - len(rows)
+    marker = (
+        f"(truncated — {omitted} more file entries omitted, "
+        "50000 char limit reached)"
+    )
+    assert marker in result
+    assert "zzz/" not in result
+    assert result == extract_structure(tmp_path)
+
+
+def test_extract_structure_partial_section_fits_small_budget(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The partial section and its omission marker both respect the limit."""
+    from repobrain_engine.hub import structure
+
+    monkeypatch.setattr(structure, "_STRUCTURE_LIMIT", 800)
+    src = tmp_path / "src"
+    src.mkdir()
+    for index in range(100):
+        (src / f"file_{index:04d}.py").write_text("x = 1\n", encoding="utf-8")
+
+    result = extract_structure(tmp_path)
+
+    assert len(result) <= 800
+    rows = [line for line in result.splitlines() if line.startswith("- `")]
+    assert 0 < len(rows) < 100
+    assert "more file entries omitted" in result
+    assert result.endswith(
+        f"(truncated — {100 - len(rows)} more file entries omitted, "
+        "800 char limit reached)"
+    )
