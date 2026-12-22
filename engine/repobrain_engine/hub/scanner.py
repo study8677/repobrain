@@ -404,9 +404,13 @@ def _read_entry_points(root: Path, config_contents: dict[str, str]) -> dict[str,
                 data = tomllib.loads(pyproject_text)
                 scripts = data.get("project", {}).get("scripts", {})
                 for _cmd, ref in scripts.items():
-                    mod = ref.split(":")[0].replace(".", "/") + ".py"
+                    module_path = ref.split(":")[0].replace(".", "/")
+                    mod = module_path + ".py"
                     candidates.append(mod)
                     candidates.append(f"src/{mod}")
+                    # Package-initializer layouts: `demo:main` may live in demo/__init__.py.
+                    candidates.append(f"{module_path}/__init__.py")
+                    candidates.append(f"src/{module_path}/__init__.py")
             except (ValueError, KeyError, AttributeError, TypeError):
                 pass
 
