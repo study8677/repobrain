@@ -67,8 +67,8 @@ class PythonLanguageAdapter:
         source_lines = content.splitlines()
 
         for node in ast.iter_child_nodes(tree):
-            if isinstance(node, ast.ImportFrom) and node.module:
-                imports.append(node.module)
+            if isinstance(node, ast.ImportFrom):
+                imports.extend(self._imported_modules(node, rel_path))
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     imports.append(alias.name)
@@ -122,6 +122,20 @@ class PythonLanguageAdapter:
         """Convert a Python path into its import-style module name."""
         rel_no_ext = rel_path[:-3]
         return rel_no_ext.replace("/", ".").replace("\\", ".")
+
+    def _imported_modules(self, node: ast.ImportFrom, rel_path: str) -> list[str]:
+        """Return the modules named by a ``from`` import, with relative ones resolved."""
+        module = node.module or ""
+        if node.level:
+            package = Path(rel_path).parent.parts
+            parents = node.level - 1
+            if parents > len(package):
+                return [module]
+            module = ".".join([*package[: len(package) - parents], *filter(None, [module])])
+        if node.module:
+            return [module]
+        # "from . import a, b" names the submodules, not the package.
+        return [".".join(filter(None, [module, alias.name])) for alias in node.names if alias.name != "*"]
 
     def _provided_modules(self, module_name: str, rel_path: str) -> list[str]:
         """Build module aliases preserved from the legacy Python grouping logic."""

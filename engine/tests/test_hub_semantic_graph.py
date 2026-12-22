@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from repobrain_engine.hub.knowledge_graph import build_knowledge_graph
-from repobrain_engine.hub.module_grouping import group_files, load_module_files
+from repobrain_engine.hub.module_grouping import build_file_dependency_graph, group_files, load_module_files
 from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
 from repobrain_engine.hub.scanner import full_scan
 from repobrain_engine.hub.semantic_index import analyze_source_file
@@ -46,6 +46,51 @@ def test_python_semantic_graph_preserves_imports_and_definitions(tmp_path: Path)
         "to": "symbol:demo/service.py:run",
         "type": "defines",
     } in edges
+
+
+def test_python_adapter_resolves_relative_imports(tmp_path: Path) -> None:
+    """Relative imports point at modules of the importing package."""
+    path = tmp_path / "shop" / "orders" / "service.py"
+    path.parent.mkdir(parents=True)
+    _write_text(
+        path,
+        (
+            "import json\n"
+            "from . import pricing, stock as inventory\n"
+            "from .models import Order\n"
+            "from .. import settings\n"
+            "from ..core.db import connect\n"
+            "from ... import setup\n"
+            "from ....outside import thing\n"
+            "from shop.audit import log\n"
+        ),
+    )
+
+    semantics = analyze_source_file(tmp_path, path)
+
+    assert semantics.imports == [
+        "json",
+        "shop.orders.pricing",
+        "shop.orders.stock",
+        "shop.orders.models",
+        "shop.settings",
+        "shop.core.db",
+        "setup",
+        "outside",
+        "shop.audit",
+    ]
+
+
+def test_python_relative_import_does_not_link_a_same_named_module(tmp_path: Path) -> None:
+    """``from .models import X`` groups with its own package's models only."""
+    for package in ("billing", "users"):
+        (tmp_path / "app" / package).mkdir(parents=True)
+        _write_text(tmp_path / "app" / package / "models.py", "class Model:\n    pass\n")
+    _write_text(tmp_path / "app" / "billing" / "service.py", "from .models import Model\n")
+
+    graph = build_file_dependency_graph(load_module_files(tmp_path / "app", tmp_path), tmp_path)
+
+    assert graph["app/billing/service.py"] == {"app/billing/models.py"}
 
 
 def test_go_adapter_extracts_package_imports_symbols_entrypoints_and_tests(
