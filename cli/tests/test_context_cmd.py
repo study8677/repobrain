@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 from unittest.mock import patch
 
 from typer.testing import CliRunner
@@ -186,5 +187,6 @@ def test_context_wrapper_rejects_question_and_task_together(tmp_path):
             ["context", "positional question", "--task", "task question"],
         )
         assert result.exit_code == 2
-        assert "Use either a question or --task." in result.output
+        # Rich inserts ANSI styling into captured output under CI.
+        assert "Use either a question or --task." in re.sub(r"\x1b\[[0-9;]*m", "", result.output)
         run.assert_not_called()
