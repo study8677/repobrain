@@ -1228,3 +1228,45 @@ def test_unresolved_or_unrelated_instance_keeps_the_unprefixed_key(client_text):
     assert records[0]["role"] == "client"
     assert records[0]["key"] == "POST /refund"
     assert all(link["key"] != "POST /v2/refund" for link in link_relations(records))
+
+
+def test_vue_script_is_excluded_before_lexing_unlike_equivalent_typescript(monkeypatch):
+    from repobrain_engine.hub import context_extraction
+
+    lex_calls = []
+    real_lex = context_extraction._lex
+
+    def tracked_lex(text, is_python):
+        lex_calls.append(text)
+        return real_lex(text, is_python)
+
+    monkeypatch.setattr(context_extraction, "_lex", tracked_lex)
+
+    vue_source = "<script setup>\nfetch('/items')\n</script>\n"
+    ts_source = "fetch('/items')\n"
+
+    assert extract_relations("src/Items.vue", vue_source) == []
+    assert lex_calls == []
+
+    ts_records = extract_relations("src/items.ts", ts_source)
+    assert len(lex_calls) == 1
+    assert [(r["kind"], r["role"], r["key"], r["line"]) for r in ts_records] == [
+        ("http", "client", "GET /items", 1)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("src/Items.vue", "<template><p>fetch('/items')</p></template>\n"),
+        ("src/Items.vue", "<!-- fetch('/items') -->\n"),
+        (
+            "src/Items.vue",
+            "<script setup>\n// fetch('/items')\n/* fetch('/items') */\n</script>\n",
+        ),
+        ("src/items.ts", "// fetch('/items')\n/* fetch('/items') */\n"),
+        ("src/items.ts", 'const label = "fetch(\'/items\')";\n'),
+    ],
+)
+def test_vue_and_typescript_template_text_and_comments_produce_no_relations(path, source):
+    assert extract_relations(path, source) == []
