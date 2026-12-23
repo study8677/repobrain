@@ -333,6 +333,31 @@ def _fetch_wrappers(
     return set(found) - rejected
 
 
+def _class_body(tokens: list[str], pairs: dict[int, int], pos: int) -> int | None:
+    """Return the opening brace of the class annotated just before `pos`.
+
+    Other annotations and modifiers may come before `class`. A constructor and
+    supertypes may come before the body. Anything else is not a class header.
+    """
+    while tokens[pos : pos + 1] != ["class"]:
+        if tokens[pos : pos + 1] == ["@"]:
+            pos += 2
+            while tokens[pos : pos + 1] == ["."]:
+                pos += 2
+            if tokens[pos : pos + 1] == ["("]:
+                pos = pairs.get(pos, pos) + 1
+        elif pos < len(tokens) and tokens[pos].isidentifier():
+            pos += 1
+        else:
+            return None
+    pos += 1
+    while pos < len(tokens) and tokens[pos] not in ("class", "fun", ";", "}"):
+        if tokens[pos] == "{":
+            return pos
+        pos = pairs.get(pos, pos) + 1
+    return None
+
+
 def _http(
     name: str,
     receiver: str,
@@ -622,9 +647,8 @@ def extract_relations(path: str, text: str) -> list[dict]:
             continue
         if name == "RequestMapping" and decorated:
             # A Spring class-level mapping changes all method paths inside its body.
-            following = tokens[close + 1 : close + 10]
-            if "class" in following and "{" in following:
-                brace = close + 1 + following.index("{")
+            brace = _class_body(tokens, pairs, close + 1)
+            if brace is not None:
                 class_end = pairs.get(brace, brace)
                 options = tokens[i + 2 : close]
                 class_prefix = (
