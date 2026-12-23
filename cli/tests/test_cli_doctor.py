@@ -345,6 +345,41 @@ def test_doctor_accepts_process_env_without_dotenv(tmp_path: Path, monkeypatch) 
     provider.assert_not_called()
 
 
+def test_doctor_expands_home_relative_and_preserves_other_workspace_paths(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """rb doctor expands ~/demo and keeps relative and absolute paths consistent offline."""
+    fake_home = tmp_path / "home"
+    fake_cwd = tmp_path / "cwd"
+    home_proj = fake_home / "demo"
+    rel_proj = fake_cwd / "rel-proj"
+    abs_proj = tmp_path / "abs-proj"
+    for proj in (home_proj, rel_proj, abs_proj):
+        _write_knowledge(proj)
+        _write_env(proj)
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.chdir(fake_cwd)
+    for key in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL", "RB_HOST_RUNNER"):
+        monkeypatch.delenv(key, raising=False)
+
+    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
+        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
+            with _mock_provider_ok() as provider:
+                home_result = runner.invoke(app, ["doctor", "--workspace", "~/demo"])
+                rel_result = runner.invoke(app, ["doctor", "--workspace", "rel-proj"])
+                abs_result = runner.invoke(app, ["doctor", "--workspace", str(abs_proj)])
+
+    for result in (home_result, rel_result, abs_result):
+        assert result.exit_code == 0, result.output
+        assert "✓ .env config:" in result.output
+        assert "--check-provider" in result.output
+        assert "Knowledge base health:" in result.output
+    assert not (fake_cwd / "~").exists()
+    provider.assert_not_called()
+
+
 def test_doctor_accepts_generic_host_runner(tmp_path: Path, monkeypatch) -> None:
     """A generic host runner with a command needs no OpenAI-compatible config."""
     _write_knowledge(tmp_path)
