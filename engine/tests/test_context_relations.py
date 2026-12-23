@@ -546,6 +546,29 @@ def handler(): pass
         ),
         (
             "api.py",
+            """router = APIRouter(prefix='/v1')
+@router.post(path='/shop')
+def handler(): pass
+""",
+            ["POST /v1/shop"],
+        ),
+        (
+            "api.py",
+            """@app.route(path='/health', methods=['GET'])
+def health(): pass
+""",
+            ["GET /health"],
+        ),
+        (
+            "api.py",
+            """router = APIRouter(prefix='/v1')
+@router.post(path=dynamic_path)
+def handler(): pass
+""",
+            [],
+        ),
+        (
+            "api.py",
             """router = APIRouter(prefix=service_prefix)
 @router.post('/shop')
 def handler(): pass
