@@ -121,6 +121,44 @@ def test_go_import_block_delimiter_comments(
     assert semantics.imports == ["net/http", "fmt", "strings", "os"]
 
 
+def test_go_adapter_recognizes_package_declarations_with_trailing_comments(
+    tmp_path: Path,
+) -> None:
+    """A trailing ``//`` comment must not hide the Go package declaration."""
+    (tmp_path / "go.mod").write_text("module example.com/commented\n\ngo 1.22\n", encoding="utf-8")
+    (tmp_path / "main.go").write_text(
+        "package main // sample\nfunc main() {}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "worker.go").write_text(
+        "package worker // non-main package\nfunc Run() {}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "plain.go").write_text(
+        "package plain\nfunc Plain() {}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "comment_only.go").write_text(
+        "// package main\nfunc main() {}\n",
+        encoding="utf-8",
+    )
+
+    commented_main = analyze_source_file(tmp_path, tmp_path / "main.go")
+    assert commented_main.package_name == "main"
+    assert "main" in commented_main.entrypoints
+
+    commented_worker = analyze_source_file(tmp_path, tmp_path / "worker.go")
+    assert commented_worker.package_name == "worker"
+    assert commented_worker.symbols[0].name == "Run"
+
+    plain = analyze_source_file(tmp_path, tmp_path / "plain.go")
+    assert plain.package_name == "plain"
+
+    comment_only = analyze_source_file(tmp_path, tmp_path / "comment_only.go")
+    assert comment_only.package_name is None
+    assert "main" not in comment_only.entrypoints
+
+
 def test_typescript_adapter_extracts_imports_symbols_and_tests(tmp_path: Path) -> None:
     """TS/JS adapter should capture imports, exported symbols, and test metadata."""
     _write_text(
