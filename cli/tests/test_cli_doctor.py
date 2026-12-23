@@ -355,8 +355,8 @@ def test_doctor_expands_home_relative_and_preserves_other_workspace_paths(
     rel_proj = fake_cwd / "rel-proj"
     abs_proj = tmp_path / "abs-proj"
     for proj in (home_proj, rel_proj, abs_proj):
-        _write_env(proj)
         _write_knowledge(proj)
+        _write_env(proj)
 
     monkeypatch.setenv("HOME", str(fake_home))
     monkeypatch.setenv("USERPROFILE", str(fake_home))
