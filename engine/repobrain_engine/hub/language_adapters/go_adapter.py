@@ -131,11 +131,12 @@ class GoLanguageAdapter:
         lines = content.splitlines()
 
         top_level = self._top_level_lines(content)
+        code_lines = self._blank_comments_and_literals(content).splitlines()
         for index, line in enumerate(lines):
             if index not in top_level or not line.lstrip().startswith(("func ", "type ")):
                 continue
 
-            declaration = self._collect_declaration(lines, index)
+            declaration = self._collect_declaration(lines, code_lines, index)
             if declaration.lstrip().startswith("func "):
                 func_match = _FUNC_RE.match(self._normalize_spaces(declaration))
                 if not func_match:
@@ -279,16 +280,31 @@ class GoLanguageAdapter:
             )
         return top_level
 
-    def _collect_declaration(self, lines: list[str], start_index: int) -> str:
+    def _blank_comments_and_literals(self, content: str) -> str:
+        """Replace comments and literals with spaces, so that every line keeps its place."""
+        return _GO_TOKEN_RE.sub(
+            lambda match: match.group()
+            if match.group() in "()[]{}"
+            else re.sub(r"\S", " ", match.group()),
+            content,
+        )
+
+    def _collect_declaration(
+        self, lines: list[str], code_lines: list[str], start_index: int
+    ) -> str:
         """Collect a Go declaration up to its opening body brace or its last line."""
         collected: list[str] = []
         # Parameters, results and type parameters can each span several lines.
         open_groups = 0
         for index in range(start_index, len(lines)):
-            line = lines[index].rstrip()
-            collected.append(line)
-            open_groups += line.count("(") - line.count(")")
-            open_groups += line.count("[") - line.count("]")
+            collected.append(lines[index].rstrip())
+            for char in code_lines[index]:
+                if char in "([":
+                    open_groups += 1
+                elif char in ")]":
+                    open_groups -= 1
+                elif char == "{" and open_groups <= 0:
+                    break  # The body: its brackets are not part of the signature.
             if open_groups <= 0:
                 break
         return "\n".join(collected)

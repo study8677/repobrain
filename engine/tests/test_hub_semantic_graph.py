@@ -154,6 +154,45 @@ def test_go_adapter_keeps_indented_top_level_declarations(tmp_path: Path) -> Non
     ]
 
 
+def test_go_adapter_ignores_brackets_outside_the_signature(tmp_path: Path) -> None:
+    """Brackets in comments, literals and bodies do not extend a signature."""
+    path = tmp_path / "parse.go"
+    _write_text(
+        path,
+        (
+            "package shop\n\n"
+            "func Parse() { // input starts with '['\n}\n"
+            "func Next() {\n}\n"
+            "type Other int\n"
+            "type Open struct { /* ( */\n}\n"
+            "func Run() { call(\n1)\n}\n"
+            'func Quote() { println("(["\n)}\n'
+            "func Wide(\n\ta int, // first (of two\n\tb int, /* ] */\n) int {\n\treturn a\n}\n"
+            "type Last int\n"
+        ),
+    )
+
+    symbols = analyze_source_file(tmp_path, path).symbols
+
+    assert [symbol.name for symbol in symbols] == [
+        "Parse",
+        "Next",
+        "Other",
+        "Open",
+        "Run",
+        "Quote",
+        "Wide",
+        "Last",
+    ]
+    assert [symbol.signature for symbol in symbols][:3] == [
+        "func Parse() { // input starts with '['",
+        "func Next() {",
+        "type Other int",
+    ]
+    assert not any("Last" in symbol.signature for symbol in symbols[:-1])
+    assert "b int" in symbols[6].signature
+
+
 @pytest.mark.parametrize(
     ("opening", "closing"),
     [
