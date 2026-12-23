@@ -564,6 +564,71 @@ class ShopController {
         ),
         (
             "api.java",
+            """@RestController
+@RequestMapping("/v2")
+@RequiredArgsConstructor
+@Tag(name = "Shops", description = "Shop API")
+public class ShopController extends BaseController implements ShopApi {
+    @GetMapping("/shop")
+    public Shop getShop() { }
+}
+""",
+            ["GET /v2/shop"],
+        ),
+        (
+            "api.kt",
+            """@RequestMapping("/v2")
+class ShopController(private val service: ShopService) {
+    @GetMapping("/shop")
+    fun getShop() = service.get()
+}
+class HealthController {
+    @GetMapping("/health")
+    fun health() = "ok"
+}
+""",
+            ["GET /v2/shop", "GET /health"],
+        ),
+        (
+            "api.kt",
+            """@RequestMapping("/v2")
+class ShopController @Autowired constructor(
+    private val service: ShopService,
+    private val audit: AuditService,
+) : BaseController(), ShopApi {
+    @GetMapping("/shop")
+    fun getShop() = service.get()
+}
+""",
+            ["GET /v2/shop"],
+        ),
+        (
+            # A dynamic class path hides its routes, whatever the header length.
+            "api.kt",
+            """@RequestMapping(Paths.SHOP)
+class ShopController(private val service: ShopService) {
+    @GetMapping("/shop")
+    fun getShop() = service.get()
+}
+""",
+            [],
+        ),
+        (
+            # A handler mapping is not a class prefix for the class that follows.
+            "api.kt",
+            """class ShopController {
+    @RequestMapping("/shop", method = [RequestMethod.GET])
+    fun getShop() = service.get()
+}
+class HealthController {
+    @GetMapping("/health")
+    fun health() = "ok"
+}
+""",
+            ["GET /health"],
+        ),
+        (
+            "api.java",
             '@RequestMapping(path="/shop", method=RequestMethod.POST)',
             ["POST /shop"],
         ),
