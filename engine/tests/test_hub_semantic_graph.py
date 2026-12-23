@@ -85,6 +85,114 @@ def test_go_adapter_extracts_package_imports_symbols_entrypoints_and_tests(
     assert test_semantics.test_targets == ["example.com/app/internal/service"]
 
 
+def test_go_adapter_keeps_each_signature_to_its_own_declaration(tmp_path: Path) -> None:
+    """A signature must not swallow the declarations that follow it."""
+    path = tmp_path / "store.go"
+    _write_text(
+        path,
+        (
+            "package store\n\n"
+            "type ID int\n\n"
+            "type Handler func(id ID) error\n\n"
+            "type Empty struct{}\n\n"
+            "type Store struct {\n\titems map[ID]string\n}\n\n"
+            "func (s *Store) Len() int { return len(s.items) }\n\n"
+            "func (s *Store) init() {}\n\n"
+            "func Open(\n\tpath string,\n) (\n\t*Store, error,\n) {\n"
+            "\ttype row struct {\n\t\tid ID\n\t}\n"
+            "\treturn nil, nil\n}\n\n"
+            "func init() {}\n"
+        ),
+    )
+
+    semantics = analyze_source_file(tmp_path, path)
+
+    assert [(symbol.name, symbol.signature) for symbol in semantics.symbols] == [
+        ("ID", "type ID int"),
+        ("Handler", "type Handler func(id ID) error"),
+        ("Empty", "type Empty struct{}"),
+        ("Store", "type Store struct {"),
+        ("Len", "func (s *Store) Len() int { return len(s.items) }"),
+        ("init", "func (s *Store) init() {}"),
+        ("Open", "func Open(\n\tpath string,\n) (\n\t*Store, error,\n) {"),
+        ("init", "func init() {}"),
+    ]
+    # Only the package-level init runs at startup, not the method.
+    assert semantics.entrypoints == ["init"]
+
+
+def test_go_adapter_keeps_indented_top_level_declarations(tmp_path: Path) -> None:
+    """Indentation does not make a declaration local; an enclosing bracket does."""
+    path = tmp_path / "receipt.go"
+    _write_text(
+        path,
+        (
+            "package shop\n\n"
+            "  type Receipt struct{}\n"
+            "\ttype Money int\n"
+            "  func (r Receipt) Total() Money {\n"
+            "type local struct{}\n"
+            '\ts, c, t := "}", \'}\', `\n}\ntype text struct{}\n`\n'
+            "\t// }\n"
+            "\t/* }\ntype comment struct{} */\n"
+            "\ttype row struct{}\n"
+            "\treturn 0\n"
+            "  }\n"
+            "/*\ntype hidden struct{}\n*/\n"
+            "var help = `\ntype example struct{}\n`\n"
+            "  func Print() {}\n"
+        ),
+    )
+
+    semantics = analyze_source_file(tmp_path, path)
+
+    assert [(symbol.qualified_name, symbol.signature) for symbol in semantics.symbols] == [
+        ("Receipt", "type Receipt struct{}"),
+        ("Money", "type Money int"),
+        ("Receipt.Total", "func (r Receipt) Total() Money {"),
+        ("Print", "func Print() {}"),
+    ]
+
+
+def test_go_adapter_ignores_brackets_outside_the_signature(tmp_path: Path) -> None:
+    """Brackets in comments, literals and bodies do not extend a signature."""
+    path = tmp_path / "parse.go"
+    _write_text(
+        path,
+        (
+            "package shop\n\n"
+            "func Parse() { // input starts with '['\n}\n"
+            "func Next() {\n}\n"
+            "type Other int\n"
+            "type Open struct { /* ( */\n}\n"
+            "func Run() { call(\n1)\n}\n"
+            'func Quote() { println("(["\n)}\n'
+            "func Wide(\n\ta int, // first (of two\n\tb int, /* ] */\n) int {\n\treturn a\n}\n"
+            "type Last int\n"
+        ),
+    )
+
+    symbols = analyze_source_file(tmp_path, path).symbols
+
+    assert [symbol.name for symbol in symbols] == [
+        "Parse",
+        "Next",
+        "Other",
+        "Open",
+        "Run",
+        "Quote",
+        "Wide",
+        "Last",
+    ]
+    assert [symbol.signature for symbol in symbols][:3] == [
+        "func Parse() { // input starts with '['",
+        "func Next() {",
+        "type Other int",
+    ]
+    assert not any("Last" in symbol.signature for symbol in symbols[:-1])
+    assert "b int" in symbols[6].signature
+
+
 @pytest.mark.parametrize(
     ("opening", "closing"),
     [
