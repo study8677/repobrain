@@ -413,6 +413,29 @@ def test_bad_cache_isolated_to_one_checkout(shop, change):
     assert "web" in {e["repo"] for e in doc["evidence"]}
 
 
+@pytest.mark.parametrize("separator", ["\f", "\u2028"])
+def test_contract_lines_match_evidence_after_other_line_breaks(tmp_path, commit_workspace, separator):
+    """A form feed is a common section break in Python and is a line to splitlines()."""
+    source = (
+        f"# Setup{separator}\n" * 4
+        + "@app.post('/v2/refund')\ndef issue_refund():\n    pass\n"
+    )
+    atomic_write_text(tmp_path / "api/main.py", source)
+    commit_workspace(tmp_path / "api")
+
+    def read():
+        doc = query_context(tmp_path / "api", anchors=["/v2/refund"])
+        assert not doc["partial"], doc["repos"]
+        row = next(e for e in doc["evidence"] if e.get("contract"))
+        assert row["text"].startswith("@app.post('/v2/refund')")
+        assert row["symbol"] == "issue_refund"
+        return doc["evidence"]
+
+    source_only = read()
+    assert not refresh_project([tmp_path / "api"], scan_only=True)["partial"]
+    assert read() == source_only
+
+
 def test_json_and_quoted_values_are_redacted(shop):
     api = shop / "api"
     atomic_write_text(
