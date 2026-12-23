@@ -3,6 +3,7 @@
 import json
 import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -751,6 +752,44 @@ def test_pr_review_impact_summary_empty_impact_reminds_to_enable_impact(shop):
     md = mod.render_impact_summary(with_impact)
     assert sum(line.startswith("| `") for line in md.splitlines()) == 2
     assert "--impact" not in md
+
+
+def _run_pr_review_example(repo):
+    script, _ = _load_pr_review_example()
+    doc = {"schema": "context.v1", "evidence": [], "impact": [], "repos": [repo]}
+    return subprocess.run(
+        [sys.executable, str(script)],
+        input=json.dumps(doc),
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=15,
+    )
+
+
+@pytest.mark.parametrize("state", [[], ["indexed"], {}, {"name": "indexed"}, 1, False])
+@pytest.mark.parametrize("extra", [{}, {"error": "timeout"}])
+def test_pr_review_impact_summary_cli_rejects_non_string_state(state, extra):
+    proc = _run_pr_review_example({"id": "api", "state": state, **extra})
+    assert proc.returncode == 1
+    assert proc.stdout == ""
+    assert proc.stderr == "Error: Field 'state' in each 'repos' entry must be a string or null.\n"
+
+
+@pytest.mark.parametrize(
+    ("repo", "expected"),
+    [
+        ({"id": "api"}, "without a recognised `id` and `state`: api."),
+        ({"id": "api", "state": None}, "without a recognised `id` and `state`: api."),
+        ({"id": "api", "state": "pending"}, "without a recognised `id` and `state`: api."),
+        ({"id": "api", "state": "indexed"}, "Repositories reported as checked: api."),
+        ({"id": "api", "state": "missing"}, "Unavailable repositories: api."),
+    ],
+)
+def test_pr_review_impact_summary_cli_keeps_string_and_absent_states(repo, expected):
+    proc = _run_pr_review_example(repo)
+    assert proc.returncode == 0, proc.stderr
+    assert expected in proc.stdout
 
 
 _SEND_JSON = "const sendJson = (url: string, init: RequestInit) => fetch(url, init)\n"
