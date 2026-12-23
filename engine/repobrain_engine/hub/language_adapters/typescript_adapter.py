@@ -389,7 +389,8 @@ class TypeScriptLanguageAdapter:
         base_dir = posixpath.dirname(rel_path.replace("\\", "/"))
         normalized = posixpath.normpath(posixpath.join(base_dir, raw))
         if normalized == ".":
-            normalized = posixpath.basename(base_dir)
+            # The root has no directory name. Use the same key as an explicit index import.
+            return "index"
         return self._strip_module_suffix(normalized)
 
     def _is_test_file(self, rel_path: str) -> bool:
