@@ -3,6 +3,7 @@
 import json
 import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -281,6 +282,38 @@ def test_budget_counts_whole_rows_and_preserves_endpoint_indices(shop):
         start, end = row["lines"]
         src = (shop / row["repo"] / row["path"]).read_text().splitlines()
         assert row["text"] == "\n".join(src[start - 1 : end])
+
+
+def test_budget_keeps_first_evidence_row_that_fits_exactly():
+    row = dict(text="x" * 402)
+    doc = _pack(dict(matches=1), [row], [], [], 512)
+    assert (doc["evidence"], doc["omitted"], _size(doc)) == ([row], 0, 512)
+    doc = _pack(dict(matches=1), [row], [], [], 511)
+    assert (doc["evidence"], doc["omitted"]) == ([], 1)
+    assert _size(doc) <= 511
+
+
+@pytest.mark.parametrize(
+    ("field", "keys"), [("links", ("source", "target")), ("impact", ("via", "index"))]
+)
+def test_budget_keeps_first_relation_that_fits_exactly(field, keys):
+    # The first row never fits, so the relation has to be remapped from 1, 2 to 0, 1.
+    items = [dict(text="x" * 1000), dict(text="A"), dict(text="B")]
+    rows = dict(links=[], impact=[])
+    rows[field] = [dict(zip(keys, (1, 2)))]
+
+    def pack(budget):
+        return _pack(dict(matches=3), items, rows["links"], rows["impact"], budget)
+
+    full = pack(900)
+    assert full["evidence"] == items[1:]
+    assert full[field] == [dict(zip(keys, (0, 1)))]
+    assert (full["omitted"], full["omitted_" + field]) == (1, 0)
+    assert pack(_size(full)) == full
+    clipped = pack(_size(full) - 1)
+    assert clipped["evidence"] == items[1:]
+    assert (clipped[field], clipped["omitted_" + field]) == ([], 1)
+    assert _size(clipped) < _size(full)
 
 
 def test_empty_file_seeds_do_not_create_evidence(tmp_path, commit_workspace):
@@ -719,6 +752,44 @@ def test_pr_review_impact_summary_empty_impact_reminds_to_enable_impact(shop):
     md = mod.render_impact_summary(with_impact)
     assert sum(line.startswith("| `") for line in md.splitlines()) == 2
     assert "--impact" not in md
+
+
+def _run_pr_review_example(repo):
+    script, _ = _load_pr_review_example()
+    doc = {"schema": "context.v1", "evidence": [], "impact": [], "repos": [repo]}
+    return subprocess.run(
+        [sys.executable, str(script)],
+        input=json.dumps(doc),
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=15,
+    )
+
+
+@pytest.mark.parametrize("state", [[], ["indexed"], {}, {"name": "indexed"}, 1, False])
+@pytest.mark.parametrize("extra", [{}, {"error": "timeout"}])
+def test_pr_review_impact_summary_cli_rejects_non_string_state(state, extra):
+    proc = _run_pr_review_example({"id": "api", "state": state, **extra})
+    assert proc.returncode == 1
+    assert proc.stdout == ""
+    assert proc.stderr == "Error: Field 'state' in each 'repos' entry must be a string or null.\n"
+
+
+@pytest.mark.parametrize(
+    ("repo", "expected"),
+    [
+        ({"id": "api"}, "without a recognised `id` and `state`: api."),
+        ({"id": "api", "state": None}, "without a recognised `id` and `state`: api."),
+        ({"id": "api", "state": "pending"}, "without a recognised `id` and `state`: api."),
+        ({"id": "api", "state": "indexed"}, "Repositories reported as checked: api."),
+        ({"id": "api", "state": "missing"}, "Unavailable repositories: api."),
+    ],
+)
+def test_pr_review_impact_summary_cli_keeps_string_and_absent_states(repo, expected):
+    proc = _run_pr_review_example(repo)
+    assert proc.returncode == 0, proc.stderr
+    assert expected in proc.stdout
 
 
 _SEND_JSON = "const sendJson = (url: string, init: RequestInit) => fetch(url, init)\n"

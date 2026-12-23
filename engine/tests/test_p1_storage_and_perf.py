@@ -19,7 +19,10 @@ from repobrain_engine.hub.storage import (
     read_current_pointer,
     write_run_record,
 )
-from repobrain_engine.hub.working_context import collect_working_context
+from repobrain_engine.hub.working_context import (
+    _extract_dirty_excluded_paths,
+    collect_working_context,
+)
 
 
 def _git(workspace, *args: str) -> str:
@@ -161,6 +164,49 @@ def test_working_context_excludes_lockfiles_from_diff(tmp_path) -> None:
     ctx2 = collect_working_context(tmp_path, head, head)
     assert ctx2.prompt == ctx1.prompt
     assert ctx2.fingerprint != ctx1.fingerprint
+
+
+@pytest.mark.parametrize("quote_path", ["true", "false"])
+@pytest.mark.parametrize("directory", ["docs", "文档", "my docs", "a -> b", "文 -> 档"])
+def test_working_context_fingerprint_sees_successive_lockfile_edits(
+    tmp_path, directory: str, quote_path: str
+) -> None:
+    if os.name == "nt" and ">" in directory:
+        pytest.skip("Windows does not allow '>' in a file name")
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.email", "test@example.com")
+    _git(tmp_path, "config", "user.name", "Test")
+    _git(tmp_path, "config", "core.quotePath", quote_path)
+    lockfile = tmp_path / directory / "yarn.lock"
+    lockfile.parent.mkdir()
+    lockfile.write_text("lock v1\n", encoding="utf-8")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-qm", "init")
+    head = _git(tmp_path, "rev-parse", "HEAD")
+
+    lockfile.write_text("lock v2\n", encoding="utf-8")
+    ctx1 = collect_working_context(tmp_path, head, head)
+    lockfile.write_text("lock v3\n", encoding="utf-8")
+    ctx2 = collect_working_context(tmp_path, head, head)
+
+    assert "lock v" not in ctx1.prompt + ctx2.prompt
+    assert ctx2.prompt == ctx1.prompt
+    assert ctx2.fingerprint != ctx1.fingerprint
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (" M docs/yarn.lock\n", ["docs/yarn.lock"]),
+        (' M "\\346\\226\\207\\346\\241\\243/yarn.lock"\n', ["文档/yarn.lock"]),
+        (' M "a\\"b\\\\c\\td/yarn.lock"\n', ['a"b\\c\td/yarn.lock']),
+        ('R  "old \\346\\226\\207/yarn.lock" -> "new \\346\\226\\207/yarn.lock"\n', ["new 文/yarn.lock"]),
+        ("R  old/yarn.lock -> docs/notes.md\n", []),
+        ('?? "\\346\\226\\207/yarn.lock"\n', []),
+    ],
+)
+def test_dirty_lockfile_paths_are_decoded(status: str, expected: list[str]) -> None:
+    assert _extract_dirty_excluded_paths(status) == expected
 
 
 def test_working_context_fingerprint_sees_edits_beyond_the_prompt_window(tmp_path) -> None:

@@ -66,7 +66,7 @@ def extract_python_tests_from_file(file_path: str | Path, *, path: str | None = 
     file_path = Path(file_path)
     display_path = path if path is not None else file_path.as_posix()
     try:
-        source = file_path.read_text(encoding="utf-8")
+        source = file_path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError):
         return [_unidentified(display_path)]
     return extract_python_tests(source, display_path)

@@ -75,6 +75,27 @@ Use only trusted manifests. For a local project, place the same file at
 inside that workspace. No siblings are enumerated. Each member must be a
 distinct checkout root. Different worktrees can be separate members.
 
+Repeated `--workspace` has no aliases: each directory name becomes the
+repository ID. The name must start with a letter, digit or underscore, continue
+with letters, digits, dots, dashes or underscores, and be at most 128
+characters. No two paths may share a name. `./api` and `./web-app` work.
+`./web app` and `./.web` are rejected. Quoting only gets a path through the
+shell: `--workspace "./web app"` still produces the invalid ID `web app`. Keep
+the directory and assign the alias in a manifest instead:
+
+```json
+{
+  "project": "shop",
+  "members": [
+    {"id": "web", "root": "./web app"},
+    {"id": "api", "root": "./api"}
+  ]
+}
+```
+
+Query it with `--project shop.json` and refer to the member as `web`. Repeated
+`--workspace` cannot be combined with `--project`.
+
 ```bash
 rb-context --project shop.json --anchor submitRefund --file web:src/cart.ts
 rb-context --project shop.json --anchor approve_refund --impact

@@ -5,6 +5,8 @@ import asyncio
 import json
 from pathlib import Path
 
+import pytest
+
 from repobrain_engine.hub.knowledge_graph import build_knowledge_graph
 from repobrain_engine.hub.module_grouping import group_files, load_module_files
 from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
@@ -81,6 +83,188 @@ def test_go_adapter_extracts_package_imports_symbols_entrypoints_and_tests(
 
     assert test_semantics.is_test_file is True
     assert test_semantics.test_targets == ["example.com/app/internal/service"]
+
+
+def test_go_adapter_keeps_each_signature_to_its_own_declaration(tmp_path: Path) -> None:
+    """A signature must not swallow the declarations that follow it."""
+    path = tmp_path / "store.go"
+    _write_text(
+        path,
+        (
+            "package store\n\n"
+            "type ID int\n\n"
+            "type Handler func(id ID) error\n\n"
+            "type Empty struct{}\n\n"
+            "type Store struct {\n\titems map[ID]string\n}\n\n"
+            "func (s *Store) Len() int { return len(s.items) }\n\n"
+            "func (s *Store) init() {}\n\n"
+            "func Open(\n\tpath string,\n) (\n\t*Store, error,\n) {\n"
+            "\ttype row struct {\n\t\tid ID\n\t}\n"
+            "\treturn nil, nil\n}\n\n"
+            "func init() {}\n"
+        ),
+    )
+
+    semantics = analyze_source_file(tmp_path, path)
+
+    assert [(symbol.name, symbol.signature) for symbol in semantics.symbols] == [
+        ("ID", "type ID int"),
+        ("Handler", "type Handler func(id ID) error"),
+        ("Empty", "type Empty struct{}"),
+        ("Store", "type Store struct {"),
+        ("Len", "func (s *Store) Len() int { return len(s.items) }"),
+        ("init", "func (s *Store) init() {}"),
+        ("Open", "func Open(\n\tpath string,\n) (\n\t*Store, error,\n) {"),
+        ("init", "func init() {}"),
+    ]
+    # Only the package-level init runs at startup, not the method.
+    assert semantics.entrypoints == ["init"]
+
+
+def test_go_adapter_keeps_indented_top_level_declarations(tmp_path: Path) -> None:
+    """Indentation does not make a declaration local; an enclosing bracket does."""
+    path = tmp_path / "receipt.go"
+    _write_text(
+        path,
+        (
+            "package shop\n\n"
+            "  type Receipt struct{}\n"
+            "\ttype Money int\n"
+            "  func (r Receipt) Total() Money {\n"
+            "type local struct{}\n"
+            '\ts, c, t := "}", \'}\', `\n}\ntype text struct{}\n`\n'
+            "\t// }\n"
+            "\t/* }\ntype comment struct{} */\n"
+            "\ttype row struct{}\n"
+            "\treturn 0\n"
+            "  }\n"
+            "/*\ntype hidden struct{}\n*/\n"
+            "var help = `\ntype example struct{}\n`\n"
+            "  func Print() {}\n"
+        ),
+    )
+
+    semantics = analyze_source_file(tmp_path, path)
+
+    assert [(symbol.qualified_name, symbol.signature) for symbol in semantics.symbols] == [
+        ("Receipt", "type Receipt struct{}"),
+        ("Money", "type Money int"),
+        ("Receipt.Total", "func (r Receipt) Total() Money {"),
+        ("Print", "func Print() {}"),
+    ]
+
+
+def test_go_adapter_ignores_brackets_outside_the_signature(tmp_path: Path) -> None:
+    """Brackets in comments, literals and bodies do not extend a signature."""
+    path = tmp_path / "parse.go"
+    _write_text(
+        path,
+        (
+            "package shop\n\n"
+            "func Parse() { // input starts with '['\n}\n"
+            "func Next() {\n}\n"
+            "type Other int\n"
+            "type Open struct { /* ( */\n}\n"
+            "func Run() { call(\n1)\n}\n"
+            'func Quote() { println("(["\n)}\n'
+            "func Wide(\n\ta int, // first (of two\n\tb int, /* ] */\n) int {\n\treturn a\n}\n"
+            "type Last int\n"
+        ),
+    )
+
+    symbols = analyze_source_file(tmp_path, path).symbols
+
+    assert [symbol.name for symbol in symbols] == [
+        "Parse",
+        "Next",
+        "Other",
+        "Open",
+        "Run",
+        "Quote",
+        "Wide",
+        "Last",
+    ]
+    assert [symbol.signature for symbol in symbols][:3] == [
+        "func Parse() { // input starts with '['",
+        "func Next() {",
+        "type Other int",
+    ]
+    assert not any("Last" in symbol.signature for symbol in symbols[:-1])
+    assert "b int" in symbols[6].signature
+
+
+@pytest.mark.parametrize(
+    ("opening", "closing"),
+    [
+        ("import (", ")"),
+        ("import ( // standard", ")"),
+        ("import (", ') // end of "standard" imports'),
+        ("import (// standard", ")// end of imports"),
+    ],
+    ids=["plain", "opening-comment", "closing-comment", "both-comments"],
+)
+def test_go_import_block_delimiter_comments(
+    tmp_path: Path, opening: str, closing: str,
+) -> None:
+    """Line comments on import delimiters must not change extracted imports."""
+    source = tmp_path / "main.go"
+    source.write_text(
+        'package main\n\n'
+        'import "net/http"\n'
+        f'{opening}\n'
+        '    "fmt"\n'
+        '    // "not-an-import"\n'
+        '    "strings"\n'
+        '    "fmt"\n'
+        f'{closing}\n'
+        'import "os"\n\n'
+        'func main() {\n'
+        '    fmt.Println("hello")\n'
+        '}\n',
+        encoding="utf-8",
+    )
+
+    semantics = analyze_source_file(tmp_path, source)
+
+    assert semantics.imports == ["net/http", "fmt", "strings", "os"]
+
+
+def test_go_adapter_recognizes_package_declarations_with_trailing_comments(
+    tmp_path: Path,
+) -> None:
+    """A trailing ``//`` comment must not hide the Go package declaration."""
+    (tmp_path / "go.mod").write_text("module example.com/commented\n\ngo 1.22\n", encoding="utf-8")
+    (tmp_path / "main.go").write_text(
+        "package main // sample\nfunc main() {}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "worker.go").write_text(
+        "package worker // non-main package\nfunc Run() {}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "plain.go").write_text(
+        "package plain\nfunc Plain() {}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "comment_only.go").write_text(
+        "// package main\nfunc main() {}\n",
+        encoding="utf-8",
+    )
+
+    commented_main = analyze_source_file(tmp_path, tmp_path / "main.go")
+    assert commented_main.package_name == "main"
+    assert "main" in commented_main.entrypoints
+
+    commented_worker = analyze_source_file(tmp_path, tmp_path / "worker.go")
+    assert commented_worker.package_name == "worker"
+    assert commented_worker.symbols[0].name == "Run"
+
+    plain = analyze_source_file(tmp_path, tmp_path / "plain.go")
+    assert plain.package_name == "plain"
+
+    comment_only = analyze_source_file(tmp_path, tmp_path / "comment_only.go")
+    assert comment_only.package_name is None
+    assert "main" not in comment_only.entrypoints
 
 
 def test_typescript_adapter_extracts_imports_symbols_and_tests(tmp_path: Path) -> None:
@@ -680,3 +864,34 @@ def _write_text(path: Path, content: str) -> None:
     """Write a text fixture file, creating parent directories as needed."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
+
+
+def test_typescript_adapter_preserves_nested_test_target_paths(tmp_path: Path) -> None:
+    """Removing __tests__ must keep nested subdirectories in inferred target paths."""
+    from repobrain_engine.hub.language_adapters.typescript_adapter import TypeScriptLanguageAdapter
+
+    adapter = TypeScriptLanguageAdapter()
+    cases = [
+        ("src/__tests__/billing/cart.test.ts", "", ["src/billing/cart"]),
+        ("src/__tests__/orders/cart.test.ts", "", ["src/orders/cart"]),
+        ("src/__tests__/cart.test.ts", "", ["src/cart"]),
+        ("src/billing/cart.test.ts", "", ["src/billing/cart"]),
+        ("src/__Tests__/Orders/Cart.test.ts", "", ["src/Orders/Cart"]),
+        ("src/__TESTS__/Orders/Cart.ts", "", ["src/Orders/Cart"]),
+        (
+            "src/__Tests__/Orders/Cart.spec.ts",
+            'import { total } from "../../Orders/Cart";\nimport { helper } from "../../Shared/Money";\n',
+            ["src/Orders/Cart", "src/Shared/Money"],
+        ),
+        (
+            "src/__tests__/billing/cart.test.ts",
+            'import { total } from "../../billing/cart";\nimport { helper } from "../../shared/money";\n',
+            ["src/billing/cart", "src/shared/money"],
+        ),
+    ]
+    for idx, (rel_path, content, expected) in enumerate(cases):
+        workspace = tmp_path / f"case_{idx}"
+        file_path = workspace / rel_path
+        _write_text(file_path, content)
+        record = adapter.analyze(workspace, file_path, rel_path, content)
+        assert record.test_targets == expected, f"{rel_path}: {record.test_targets!r} != {expected!r}"

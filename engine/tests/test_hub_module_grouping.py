@@ -77,6 +77,63 @@ def test_load_module_files_ignores_artifact_names_above_checkout(tmp_path, paren
     ]
 
 
+@pytest.mark.parametrize("parent", ["projects", "tests", "test"])
+def test_load_module_files_ignores_test_names_above_checkout(
+    tmp_path: Path,
+    parent: str,
+) -> None:
+    """Test directory names above the checkout must not affect classification."""
+    source = "def compute_total(price: int, count: int) -> int:\n    return price * count\n"
+    expected_raw = len(source) // 4
+    assert expected_raw >= 10
+
+    workspace = tmp_path / parent / "shop"
+    _write_text(workspace / "src" / "service.py", source)
+    _write_text(workspace / "src" / "test_service.py", source)
+    _write_text(workspace / "src" / "service.test.ts", "export const ok = true;\n" * 4)
+    _write_text(workspace / "tests" / "service.py", source)
+
+    src_by_path = {f.rel_path: f for f in load_module_files(workspace / "src", workspace)}
+    tests_by_path = {f.rel_path: f for f in load_module_files(workspace / "tests", workspace)}
+
+    prod = src_by_path["src/service.py"]
+    assert prod.category == "implementation"
+    assert prod.raw_tokens == expected_raw
+    assert prod.effective_tokens == expected_raw
+
+    for test_file in (
+        src_by_path["src/test_service.py"],
+        src_by_path["src/service.test.ts"],
+        tests_by_path["tests/service.py"],
+    ):
+        assert test_file.category == "test"
+        assert test_file.effective_tokens == int(test_file.raw_tokens * 0.3)
+
+
+def test_load_module_files_preserves_semantic_test_detection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Semantic is_test_file should still classify a non-test-named file as test."""
+    source = "def check_behavior(value: int) -> bool:\n    return value > 0\n"
+    expected_raw = len(source) // 4
+    workspace = tmp_path / "projects" / "shop"
+    _write_text(workspace / "src" / "verify.py", source)
+
+    real_analyze = module_grouping.analyze_source_file
+
+    def _mark_test(*args, **kwargs):
+        return real_analyze(*args, **kwargs).model_copy(update={"is_test_file": True})
+
+    monkeypatch.setattr(module_grouping, "analyze_source_file", _mark_test)
+
+    loaded = load_module_files(workspace / "src", workspace)
+    assert len(loaded) == 1
+    assert loaded[0].category == "test"
+    assert loaded[0].raw_tokens == expected_raw
+    assert loaded[0].effective_tokens == int(expected_raw * 0.3)
+
+
 def test_load_module_files_limits_workspace_root_to_direct_files(tmp_path: Path) -> None:
     """Workspace-root module loading should not recurse into child directories."""
     (tmp_path / "main.go").write_text("package main\nfunc main() {}\n", encoding="utf-8")
