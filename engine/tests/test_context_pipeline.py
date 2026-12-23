@@ -29,7 +29,7 @@ from repobrain_engine.hub.storage import (
 )
 def test_empty_file_hints_rejected_before_workspace_loading(tmp_path, schema, hint):
     with pytest.raises(ValueError, match="File hints must name a nonempty path"):
-        query_context(tmp_path / "missing", "refund", schema=schema, files=[hint])
+        query_context(tmp_path / "missing", query="refund", schema=schema, files=[hint])
 
 
 def test_file_hint_normalization_preserves_valid_paths():
