@@ -459,7 +459,7 @@ def create_ask_tools(workspace: Path) -> dict[str, Callable]:
 
                 if category == "code":
                     hit = ext in {
-                        ".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".kt", ".rb", ".php", ".cs", ".cpp", ".c", ".swift", ".dart", ".lua", ".sh", ".html", ".css", ".scss", ".sql",
+                        ".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".kt", ".rb", ".php", ".cs", ".cpp", ".c", ".h", ".hpp", ".swift", ".dart", ".lua", ".sh", ".html", ".css", ".scss", ".sql",
                     }
                 elif category in ext_map:
                     hit = ext in ext_map[category]
