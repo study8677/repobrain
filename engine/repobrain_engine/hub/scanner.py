@@ -846,8 +846,14 @@ def extract_git_insights(root: Path) -> str:
     if modules:
         freq_lines: list[str] = []
         for mod in modules:
+            if mod == WORKSPACE_ROOT_MODULE_ID:
+                # Only the files directly under the root, not every module.
+                pathspec = ":(glob)*"
+            else:
+                # A split module's id ("engine_hub") is not its path.
+                pathspec = f"{resolve_module_path(root, mod).relative_to(root).as_posix()}/"
             try:
-                result = run_git(["log", "--oneline", "--since=3 months ago", "--", f"{mod}/"], cwd=root)
+                result = run_git(["log", "--oneline", "--since=3 months ago", "--", pathspec], cwd=root)
                 if result.returncode == 0:
                     count = len(result.stdout.strip().splitlines()) if result.stdout.strip() else 0
                     freq_lines.append(f"- **{mod}**: {count} commits")
