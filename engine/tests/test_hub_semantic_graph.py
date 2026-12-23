@@ -768,6 +768,13 @@ def test_typescript_adapter_preserves_nested_test_target_paths(tmp_path: Path) -
         ("src/__tests__/orders/cart.test.ts", "", ["src/orders/cart"]),
         ("src/__tests__/cart.test.ts", "", ["src/cart"]),
         ("src/billing/cart.test.ts", "", ["src/billing/cart"]),
+        ("src/__Tests__/Orders/Cart.test.ts", "", ["src/Orders/Cart"]),
+        ("src/__TESTS__/Orders/Cart.ts", "", ["src/Orders/Cart"]),
+        (
+            "src/__Tests__/Orders/Cart.spec.ts",
+            'import { total } from "../../Orders/Cart";\nimport { helper } from "../../Shared/Money";\n',
+            ["src/Orders/Cart", "src/Shared/Money"],
+        ),
         (
             "src/__tests__/billing/cart.test.ts",
             'import { total } from "../../billing/cart";\nimport { helper } from "../../shared/money";\n',
