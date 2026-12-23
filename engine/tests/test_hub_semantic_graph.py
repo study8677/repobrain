@@ -121,6 +121,30 @@ def test_go_import_block_delimiter_comments(
     assert semantics.imports == ["net/http", "fmt", "strings", "os"]
 
 
+@pytest.mark.parametrize(
+    ("package_line", "package", "entrypoints"),
+    [
+        ("package main", "main", ["main"]),
+        ("package main // sample", "main", ["main"]),
+        ("package main// sample", "main", ["main"]),
+        ("package worker // sample", "worker", []),
+        ("// package main", None, []),
+    ],
+    ids=["plain", "comment", "comment-without-space", "other-package", "comment-only"],
+)
+def test_go_package_declaration_comments(
+    tmp_path: Path, package_line: str, package: str | None, entrypoints: list[str],
+) -> None:
+    """A trailing line comment must not hide the package or its entry point."""
+    source = tmp_path / "main.go"
+    source.write_text(f"{package_line}\n\nfunc main() {{}}\n", encoding="utf-8")
+
+    semantics = analyze_source_file(tmp_path, source)
+
+    assert semantics.package_name == package
+    assert semantics.entrypoints == entrypoints
+
+
 def test_typescript_adapter_extracts_imports_symbols_and_tests(tmp_path: Path) -> None:
     """TS/JS adapter should capture imports, exported symbols, and test metadata."""
     _write_text(

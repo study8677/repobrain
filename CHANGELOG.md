@@ -6,6 +6,8 @@
   fits the budget exactly, instead of charging it for a separator (#381).
 - Recognize trailing line comments on Go import-block delimiters without
   dropping imports or treating later quoted strings as imports (#362).
+- Recognize Go package declarations that end with a line comment, so their
+  package and `main` entry point are no longer missed (#397).
 - Ignore JavaScript/TypeScript entry-point guards that only appear in comments
   or strings when marking `main` as an entry point (#374).
 - Ignore checkout ancestor directory names when classifying test files in
