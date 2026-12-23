@@ -376,8 +376,12 @@ def create_ask_tools(workspace: Path) -> dict[str, Callable]:
                 if item.is_dir():
                     entries.append(f"  {item.name}/")
                 else:
-                    size = item.stat().st_size
-                    entries.append(f"  {item.name}  ({size} bytes)")
+                    try:
+                        detail = f"{item.stat().st_size} bytes"
+                    except OSError as exc:
+                        # A dangling symlink must not hide the entries beside it.
+                        detail = f"unavailable: {exc.strerror}"
+                    entries.append(f"  {item.name}  ({detail})")
         except OSError as exc:
             return f"Error listing '{path}': {exc}"
 
