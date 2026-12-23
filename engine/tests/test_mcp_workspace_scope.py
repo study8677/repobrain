@@ -104,6 +104,31 @@ async def test_implicit_ambiguity_does_not_bind_or_reuse_a_previous_root(tmp_pat
     assert not (web / ".repobrain").exists()
 
 
+@pytest.mark.asyncio
+async def test_get_context_follows_the_currently_selected_root(tmp_path):
+    web = _project(tmp_path, "web")
+    api = _project(tmp_path, "api with spaces")
+    selection = [web, api]
+
+    async def roots(_ctx):
+        return types.ListRootsResult(roots=[types.Root(uri=p.as_uri()) for p in selection])
+
+    async with _session(tmp_path, roots=roots) as client:
+        result = await client.call_tool("get_context", {"anchors": ["get_origin"]})
+        assert result.isError
+        assert "Ambiguous MCP roots" in result.content[0].text
+        for root, other in ((api, web), (web, api), (api, web)):
+            selection[:] = [root]
+            result = await client.call_tool("get_context", {"anchors": ["get_origin"]})
+            assert not result.isError
+            evidence = result.content[0].text
+            assert f"return '{root.name}'" in evidence
+            assert f"return '{other.name}'" not in evidence
+
+    assert not (api / ".repobrain").exists()
+    assert not (web / ".repobrain").exists()
+
+
 def _server(tmp_path: Path, monkeypatch, **kwargs):
     servers = []
     monkeypatch.setenv("CLAUDE_PLUGIN_DATA_DIR", str(tmp_path / "logs"))
