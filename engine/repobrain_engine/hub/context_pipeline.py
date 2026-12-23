@@ -56,7 +56,8 @@ def _terms(task: str, anchors: list[str], *, bounded_task: bool = False) -> list
 def _normalized_file_path(value: str) -> str:
     path = value.split(":", 1)[1] if ":" in value else value
     path = path.strip()
-    path = _normalized_file_path(value).strip()
+    while path.startswith("./"):
+        path = path[2:].strip()
     if not path:
         raise ValueError("File hints must name a nonempty path.")
     return path
@@ -282,6 +283,8 @@ def query_context(
         raise ValueError(
             "Supply a code anchor, file, searchable task or evidence reference."
         )
+    for value in files or []:
+        _normalized_file_path(value)
     scope = resolve_scope(workspace, project, repos, discover=discover)
     selected = _file_keys(files or [], scope)
     checkouts, states = {}, []
