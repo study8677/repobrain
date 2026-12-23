@@ -79,6 +79,9 @@
       "description": "Example HTTP/Streamable HTTP server",
       "transport": "http",
       "url": "http://localhost:8000/mcp",
+      "headers": {
+        "X-Workspace": "demo"
+      },
       "enabled": false,
       "env": {}
     }

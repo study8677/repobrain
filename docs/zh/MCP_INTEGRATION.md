@@ -97,6 +97,24 @@ if __name__ == "__main__":
 ```
 重新运行 `rb-ask` 即可使用。
 
+### 向 HTTP 服务器发送请求头
+
+在 `http`、`streamable-http` 或 `sse` 条目中添加 `headers`，发往该服务器的每个请求都会带上这些请求头：
+
+```json
+{
+  "name": "team-tools",
+  "transport": "http",
+  "url": "https://mcp.example.com/mcp",
+  "headers": {
+    "X-Workspace": "demo"
+  },
+  "enabled": true
+}
+```
+
+与 `env` 一样，请求头的值会原样发送，不会解析 `${VAR_NAME}` 占位符。
+
 ## 🔐 安全注意事项
 
 - 机密信息建议通过环境变量管理；当前实现会把 `mcp_servers.json` 中 `env` 的值原样传给 MCP 进程，不会自动解析 `\${VAR_NAME}` 占位符。

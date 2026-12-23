@@ -71,6 +71,10 @@ class MCPServerConfig(BaseSettings):
     env: dict = Field(
         default_factory=dict, description="Environment variables for the server"
     )
+    headers: dict[str, str] = Field(
+        default_factory=dict,
+        description="HTTP headers sent with every request to an http/sse server",
+    )
     enabled: bool = Field(default=True, description="Whether this server is enabled")
 
     model_config = SettingsConfigDict(extra="ignore")

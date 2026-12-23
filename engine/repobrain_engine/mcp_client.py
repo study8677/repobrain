@@ -252,7 +252,7 @@ class MCPClientManager:
                 raise ValueError("http transport requires 'url' field")
 
             # Create the client context
-            client_cm = streamablehttp_client(config.url)
+            client_cm = streamablehttp_client(config.url, headers=config.headers)
             read_stream, write_stream, _ = await client_cm.__aenter__()
 
             connection.read_stream = read_stream
