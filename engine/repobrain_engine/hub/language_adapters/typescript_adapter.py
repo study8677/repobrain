@@ -417,9 +417,10 @@ class TypeScriptLanguageAdapter:
             basename,
             re.IGNORECASE,
         )
-        if "__tests__" in normalized.split("/"):
-            parts = normalized.split("/")
-            test_index = parts.index("__tests__")
+        parts = normalized.split("/")
+        for test_index, part in enumerate(parts[:-1]):
+            if part.lower() != "__tests__":
+                continue
             target_dir = "/".join(parts[:test_index] + parts[test_index + 1 : -1])
             raw_name = match.group("name") if match else self._strip_module_suffix(basename)
             return posixpath.normpath(posixpath.join(target_dir, raw_name))
