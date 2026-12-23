@@ -731,6 +731,7 @@ def _run_pr_review_example(repo):
         text=True,
         capture_output=True,
         check=False,
+        timeout=15,
     )
 
 
@@ -740,7 +741,7 @@ def test_pr_review_impact_summary_cli_rejects_non_string_state(state, extra):
     proc = _run_pr_review_example({"id": "api", "state": state, **extra})
     assert proc.returncode == 1
     assert proc.stdout == ""
-    assert proc.stderr == "Error: Field 'state' in each 'repos' entry must be a string.\n"
+    assert proc.stderr == "Error: Field 'state' in each 'repos' entry must be a string or null.\n"
 
 
 @pytest.mark.parametrize(

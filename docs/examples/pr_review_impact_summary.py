@@ -128,7 +128,7 @@ def _coverage(doc: dict[str, Any], evidence: list[Any]) -> tuple[list[str], list
         label = _escape_cell(repo_id) if isinstance(repo_id, str) and repo_id.strip() else "unknown"
         state = entry.get("state")
         if state is not None and not isinstance(state, str):
-            raise ValueError("Field 'state' in each 'repos' entry must be a string.")
+            raise ValueError("Field 'state' in each 'repos' entry must be a string or null.")
         if state in _UNAVAILABLE_STATES or "error" in entry:
             unavailable.append(label)
         elif label == "unknown" or state not in _CHECKED_STATES:
