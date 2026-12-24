@@ -82,11 +82,16 @@ rb-ask "认证逻辑在哪里？" --workspace /path/to/project --json
 
 ```bash
 set +e
-out="$(rb-ask "认证逻辑在哪里？" --workspace /path/to/project --project my-app --json)"
+out="$(rb-ask "认证逻辑在哪里？" --workspace /path/to/project --project shop.json --json)"
 status=$?
 set -e
 if [ "$status" -eq 3 ]; then
-  # $out 中仍包含可用的部分结果，使用前请检查 .limitations
+  # 保留 $out 中的完整 JSON，并在使用前检查 .limitations
+  printf '%s\n' "$out" | jq -r '.limitations[]?' >&2
+  printf '%s\n' "$out"
+elif [ "$status" -ne 0 ]; then
+  exit "$status"
+else
   printf '%s\n' "$out"
 fi
 ```

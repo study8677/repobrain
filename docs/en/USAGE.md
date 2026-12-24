@@ -83,11 +83,16 @@ Wrappers should capture stdout before checking the exit code so partial findings
 
 ```bash
 set +e
-out="$(rb-ask "How does authentication work?" --workspace /path/to/project --project my-app --json)"
+out="$(rb-ask "How does authentication work?" --workspace /path/to/project --project shop.json --json)"
 status=$?
 set -e
 if [ "$status" -eq 3 ]; then
-  # Usable partial answer in $out; inspect .limitations before relying on it
+  # Retain the full JSON in $out, and inspect .limitations before relying on it
+  printf '%s\n' "$out" | jq -r '.limitations[]?' >&2
+  printf '%s\n' "$out"
+elif [ "$status" -ne 0 ]; then
+  exit "$status"
+else
   printf '%s\n' "$out"
 fi
 ```

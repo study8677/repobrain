@@ -95,11 +95,16 @@ Los wrappers deben capturar stdout antes de evaluar el código de salida para no
 
 ```bash
 set +e
-out="$(rb-ask "¿Cómo funciona la autenticación?" --workspace /path/to/project --project my-app --json)"
+out="$(rb-ask "¿Cómo funciona la autenticación?" --workspace /path/to/project --project shop.json --json)"
 status=$?
 set -e
 if [ "$status" -eq 3 ]; then
-  # $out contiene una respuesta parcial útil; revisa .limitations antes de usarla
+  # Conserva el JSON completo en $out e inspecciona .limitations antes de confiar en él
+  printf '%s\n' "$out" | jq -r '.limitations[]?' >&2
+  printf '%s\n' "$out"
+elif [ "$status" -ne 0 ]; then
+  exit "$status"
+else
   printf '%s\n' "$out"
 fi
 ```
