@@ -66,7 +66,8 @@ def read_source(root: Path, path: str) -> str | None:
     raw = file.read_bytes()
     if b"\0" in raw:
         return None
-    return raw.decode("utf-8", errors="replace")
+    # Strip a leading UTF-8 BOM so parsers see the same source as a plain UTF-8 file.
+    return raw.decode("utf-8-sig", errors="replace")
 
 
 def _extract(path: str, text: str) -> list[dict]:

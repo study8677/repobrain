@@ -332,6 +332,56 @@ async def test_unhinted_rule_also_finds_current_test_call_without_claiming_cover
     assert _query(tmp_path, task=task)["coverage"]["test_locations"] == 0
 
 
+@pytest.mark.asyncio
+async def test_bom_prefixed_test_file_matches_plain_utf8_suggestions(
+    tmp_path, commit_workspace, monkeypatch
+):
+    atomic_write_text(tmp_path / "policy.py", "def allow(mode):\n    return mode == 'manual'\n")
+    commit_workspace(tmp_path)
+    await _build(
+        tmp_path,
+        [
+            _claim(
+                "policy.py",
+                "allow",
+                1,
+                2,
+                "mode == 'manual'",
+                "allow checks the mode.",
+                ["准入规则"],
+                "rule",
+            )
+        ],
+        monkeypatch,
+    )
+    task = "准入规则"
+    body = "from policy import allow\n\ndef test_manual():\n    assert allow('manual')\n"
+    test_file = tmp_path / "tests/test_policy.py"
+    test_file.parent.mkdir(parents=True, exist_ok=True)
+
+    def suggestions():
+        doc = _query(tmp_path, task=task)
+        rows = [
+            (r["path"], r.get("symbol"), r["lines"], r["text"])
+            for c in doc["checks"]
+            if c["kind"] == "test"
+            for r in (doc["evidence"][c["index"]],)
+        ]
+        return doc["coverage"]["test_locations"], rows
+
+    test_file.write_text(body, encoding="utf-8")
+    plain = suggestions()
+    test_file.write_bytes(b"\xef\xbb\xbf" + body.encode("utf-8"))
+    bom = suggestions()
+
+    assert plain[0] == bom[0] == 1
+    assert plain[1] == bom[1]
+    assert plain[1][0][0] == "tests/test_policy.py"
+    assert plain[1][0][1] == "allow"
+    assert plain[1][0][2] == [2, 4]
+    assert "assert allow" in plain[1][0][3]
+
+
 def test_depth_continuation_exposes_third_hop(members, commit_workspace):
     atomic_write_text(
         members / "worker/main.py",
