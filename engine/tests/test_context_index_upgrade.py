@@ -78,3 +78,32 @@ def test_context_index_rebuilds_inline_route_owners_from_v3(tmp_path, commit_wor
     assert rebuilt["version"] > 3
     route, event = rebuilt["records"]["routes.ts"]
     assert route["owner"] == event["owner"]
+
+
+def test_context_index_reextracts_python_path_kwarg_from_v6(tmp_path, commit_workspace):
+    ui, api = tmp_path / "ui", tmp_path / "api"
+    atomic_write_text(ui / "shop.ts", "export function buy() { return fetch('/v1/shop', {method: 'POST'}) }\n")
+    atomic_write_text(
+        api / "routes.py",
+        "router = APIRouter(prefix='/v1')\n@router.post(path='/shop')\ndef create_shop(): pass\n",
+    )
+    commit_workspace(ui)
+    commit_workspace(api)
+
+    assert not refresh_project([ui, api], scan_only=True)["partial"]
+    path = knowledge_root(api) / "snapshot.json"
+    snapshot = json.loads(path.read_text(encoding="utf-8"))
+    cache = snapshot["context_index"]
+    cache["version"] = 6
+    # v6 did not extract literal path= keyword arguments in Python route decorators.
+    cache["records"]["routes.py"] = []
+    atomic_write_json(path, snapshot)
+    before = path.read_bytes()
+
+    result = query_context([ui, api], anchors=["/v1/shop"], impact=True)
+    assert not result["partial"]
+    assert [item["key"] for item in result["links"]] == ["POST /v1/shop"]
+    assert path.read_bytes() == before
+    rebuilt = context_index.build_context_index(api, snapshot["file_hashes"], snapshot)
+    assert rebuilt["version"] > 6
+    assert [r["key"] for r in rebuilt["records"]["routes.py"]] == ["POST /v1/shop"]

@@ -382,6 +382,7 @@ def _http(
         role = "server"
         verbs = _field(body, "methods")
         method = (verbs if verbs is not None else "GET").upper()
+        url = url or _field(body, "path") or ""
     elif name.endswith("Mapping") and decorated:
         role, method = "server", name[:-7].upper()
         url = url or _field(body, "value", "path") or ""
@@ -419,6 +420,8 @@ def _http(
             "r",
         }:
             role = "server"
+            if decorated:
+                url = url or _field(body, "path") or ""
         elif owner not in {
             "requests",
             "httpx",
