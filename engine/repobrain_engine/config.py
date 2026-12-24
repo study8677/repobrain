@@ -4,7 +4,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Iterator, List, Optional
 from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, EnvSettingsSource, SettingsConfigDict
 
 # Optional user-level defaults (~/.config/repobrain/.env). Only these two
 # keys are honored, so the file cannot quietly widen its scope, and they apply
@@ -54,6 +54,19 @@ def _apply_user_env_defaults(settings: "Settings") -> None:
         setattr(settings, key, user_values[key])
 
 
+class _MCPServerEnvSource(EnvSettingsSource):
+    """Environment values for a server entry, without ``headers``.
+
+    Headers come only from the entry itself, so an unrelated ``HEADERS``
+    variable cannot add request headers or stop the file from loading.
+    """
+
+    def get_field_value(self, field, field_name):
+        if field_name == "headers":
+            return None, field_name, False
+        return super().get_field_value(field, field_name)
+
+
 class MCPServerConfig(BaseSettings):
     """Configuration for a single MCP server."""
 
@@ -78,6 +91,22 @@ class MCPServerConfig(BaseSettings):
     enabled: bool = Field(default=True, description="Whether this server is enabled")
 
     model_config = SettingsConfigDict(extra="ignore")
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls,
+        init_settings,
+        env_settings,
+        dotenv_settings,
+        file_secret_settings,
+    ):
+        return (
+            init_settings,
+            _MCPServerEnvSource(settings_cls),
+            dotenv_settings,
+            file_secret_settings,
+        )
 
 
 class Settings(BaseSettings):

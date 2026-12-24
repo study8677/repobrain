@@ -76,3 +76,26 @@ async def test_configured_headers_reach_discovery_and_calls(tmp_path, transport)
             finally:
                 await client.shutdown()
     assert statuses and set(statuses) == {200}
+
+
+@pytest.mark.parametrize("variable", ["HEADERS", "headers"])
+@pytest.mark.parametrize("value", ['{"X-Other": "1"}', "[1]", "not json", ""])
+def test_headers_come_only_from_the_server_entry(tmp_path, monkeypatch, variable, value):
+    """An unrelated environment variable must not change or drop any entry."""
+    monkeypatch.setenv(variable, value)
+    url = "http://localhost:8000/mcp"
+    entries = [
+        {"name": "local", "command": "echo"},
+        {"name": "plain", "transport": "http", "url": url},
+        {"name": "custom", "transport": "http", "url": url, "headers": _HEADERS},
+    ]
+    servers = tmp_path / "mcp_servers.json"
+    servers.write_text(json.dumps({"servers": entries}), encoding="utf-8")
+
+    loaded = MCPClientManager(config_path=str(servers))._load_server_configs()
+
+    assert [(entry.name, entry.headers) for entry in loaded] == [
+        ("local", {}),
+        ("plain", {}),
+        ("custom", _HEADERS),
+    ]
