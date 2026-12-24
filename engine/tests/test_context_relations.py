@@ -665,6 +665,14 @@ def create_order(): pass
 """,
             [],
         ),
+        # #6: conditional rule= expression -> must return []
+        (
+            "api.py",
+            """@app.route(rule=['/orders'][0] if enabled else '/other', methods=['POST'])
+def create_order(): pass
+""",
+            [],
+        ),
         (
             "api.py",
             """@app.route(rule='/orders', methods=['POST'])

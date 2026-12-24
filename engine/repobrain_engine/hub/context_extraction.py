@@ -397,9 +397,14 @@ def _http(
         method = (verbs if verbs is not None else "GET").upper()
         has_pos = bool(args and args[0][:2] != [args[0][0], "="])
         has_path_kw = any(arg[:2] == ["path", "="] for arg in args)
-        has_rule_kw = any(arg[:2] == ["rule", "="] for arg in args)
+        rule_args = [arg for arg in args if arg[:2] == ["rule", "="]]
+        has_rule_kw = bool(rule_args)
         path_val = _field(body, "path") if has_path_kw else None
-        rule_val = _field(body, "rule") if has_rule_kw else None
+        rule_val = (
+            _literal(rule_args[0][2:])
+            if len(rule_args) == 1 and len(rule_args[0]) == 3
+            else None
+        )
         if (has_pos and not url) or (has_path_kw and not path_val) or (has_rule_kw and not rule_val):
             return None
         candidates = [v for v in (url, path_val, rule_val) if v]
