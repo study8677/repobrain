@@ -382,6 +382,7 @@ def _http(
     owner = receiver.lower()
     url = _literal(args[0])
     role = "client"
+    class_only = False
     if name == "fetch":
         if len(args) == 1:
             method = "GET"
@@ -397,7 +398,8 @@ def _http(
         url = url or _field(body, "path") or ""
     elif name.endswith("Mapping") and decorated:
         role, method = "server", name[:-7].upper()
-        url = url or _field(body, "value", "path") or ""
+        named = _field(body, "value", "path") if not url else None
+        url = url or (named or "")
         if name == "RequestMapping":
             verbs = [
                 tokens[4]
@@ -408,6 +410,10 @@ def _http(
             if len(verbs) != 1:
                 return None
             method = verbs[0]
+        # Attributes without a handler path resolve to the literal class-level
+        # prefix, trailing slash and root included; a dynamic or absent child
+        # path still yields nothing (#445).
+        class_only = not url and named is None and args[0][1:2] == ["="]
     elif name == "HandleFunc" and " " in url:
         role = "server"
         method, url = url.split(" ", 1)
@@ -450,7 +456,9 @@ def _http(
         return None
     if role == "server" and prefix is None:
         return None
-    if role == "server" and prefix and url:
+    if role == "server" and prefix and class_only and not url:
+        url = prefix
+    elif role == "server" and prefix and url:
         url = prefix.rstrip("/") + "/" + url.lstrip("/")
     if method not in _VERBS or not url.startswith(("/", "http://", "https://")):
         return None
