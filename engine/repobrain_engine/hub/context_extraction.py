@@ -520,7 +520,6 @@ def _stub_service(name: str, receiver: str) -> str:
 def _proto(tokens: list[str], lines: list[int], pairs: dict[int, int]) -> list[dict]:
     package = ""
     depth = 0
-    records = []
     for i, word in enumerate(tokens):
         if word == "{":
             depth += 1
@@ -531,7 +530,11 @@ def _proto(tokens: list[str], lines: list[int], pairs: dict[int, int]) -> list[d
             while end < len(tokens) and tokens[end] != ";":
                 end += 1
             package = "".join(tokens[i + 1 : end])
-        elif word == "service" and i + 2 in pairs and tokens[i + 2] == "{":
+            break
+
+    records = []
+    for i, word in enumerate(tokens):
+        if word == "service" and i + 2 in pairs and tokens[i + 2] == "{":
             service = f"{package}.{tokens[i + 1]}" if package else tokens[i + 1]
             for j in range(i + 3, pairs[i + 2] - 1):
                 if tokens[j] == "rpc" and tokens[j + 2] == "(":

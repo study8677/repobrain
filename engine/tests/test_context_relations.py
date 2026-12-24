@@ -401,6 +401,27 @@ service Shipping {{
     assert [r["index"] for r in impact_relations(records, links, [1])] == [0]
 
 
+@pytest.mark.parametrize("package_first", [True, False])
+def test_proto_package_position_preserves_qualified_rpc_links(package_first):
+    package = "package shipping.v1;"
+    service = """message TrackRequest { string package = 1; }
+service Shipping { rpc Track (TrackRequest) returns (TrackResponse); }
+message TrackResponse { string status = 1; }"""
+    proto = f"{package}\n{service}" if package_first else f"{service}\n{package}"
+    records = [
+        *_rows("v1", "main.py", "channel.unary_unary('/shipping.v1.Shipping/Track')"),
+        *_rows("v2", "main.py", "channel.unary_unary('/shipping.v2.Shipping/Track')"),
+        *_rows("srv", "shipping.proto", proto),
+    ]
+    assert records[2]["key"] == "shipping.v1.Shipping/Track"
+    assert records[2]["symbol"] == "shipping.v1.Shipping.Track"
+    links = link_relations(records)
+    assert [(e["source"], e["target"], e["confidence"]) for e in links] == [
+        (0, 2, "matched"),
+    ]
+    assert [r["index"] for r in impact_relations(records, links, [2])] == [0]
+
+
 def test_proto_message_field_named_package_without_file_package():
     proto = """syntax = "proto3";
 
