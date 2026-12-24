@@ -519,9 +519,14 @@ def _stub_service(name: str, receiver: str) -> str:
 
 def _proto(tokens: list[str], lines: list[int], pairs: dict[int, int]) -> list[dict]:
     package = ""
+    depth = 0
     records = []
     for i, word in enumerate(tokens):
-        if word == "package":
+        if word == "{":
+            depth += 1
+        elif word == "}":
+            depth = max(0, depth - 1)
+        elif word == "package" and depth == 0:
             end = i + 1
             while end < len(tokens) and tokens[end] != ";":
                 end += 1
