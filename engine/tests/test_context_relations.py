@@ -401,6 +401,38 @@ service Shipping {{
     assert [r["index"] for r in impact_relations(records, links, [1])] == [0]
 
 
+def test_proto_package_after_service_still_qualifies_rpc_relations():
+    proto = """syntax = "proto3";
+
+service Shipping {
+  rpc Track (TrackRequest) returns (TrackResponse);
+}
+
+package shipping.v1;
+
+message TrackRequest {
+  string id = 1;
+}
+
+message TrackResponse {
+  string status = 1;
+}
+"""
+    extracted = extract_relations("shipping.proto", proto)
+    assert [(r["kind"], r["role"], r["key"], r["symbol"]) for r in extracted] == [
+        ("rpc", "server", "shipping.v1.Shipping/Track", "shipping.v1.Shipping.Track"),
+    ]
+    records = [
+        *_rows("v1", "main.py", "channel.unary_unary('/shipping.v1.Shipping/Track')"),
+        *_rows("v2", "main.py", "channel.unary_unary('/shipping.v2.Shipping/Track')"),
+        *_rows("srv", "shipping.proto", proto),
+    ]
+    links = link_relations(records)
+    assert [(e["source"], e["target"], e["confidence"]) for e in links] == [
+        (0, 2, "matched"),
+    ]
+
+
 def test_proto_message_field_named_package_without_file_package():
     proto = """syntax = "proto3";
 
