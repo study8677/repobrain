@@ -159,6 +159,8 @@ def _field(tokens: list[str], *keys: str) -> str | None:
         if j < len(tokens) and tokens[j] in ("[", "{"):
             if tokens[j + 2 : j + 3] not in (["]"], ["}"]):
                 return ""
+            if tokens[j + 3 : j + 4] not in ([], [","], ["}"], ["]"]):
+                return ""  # part of an expression, ["post"].includes(verb)
             j += 1
         if j + 1 < len(tokens) and tokens[j + 1] not in (",", "}", "]"):
             return ""

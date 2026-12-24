@@ -413,6 +413,23 @@ def test_url_keyword_is_never_guessed(path, text):
         ("client.ts", "axios({ url: '/x', ...config })"),
         ("client.ts", "axios({ url: '/x', method })"),
         ("client.ts", "axios({ url: '/x', method: verb })"),
+        (
+            "client.ts",
+            "axios('/x', { method: ['post'].includes(verb) ? 'post' : 'get' })",
+        ),
+        (
+            "client.ts",
+            "axios({ url: '/x', method: ['post'].includes(verb) ? 'post' : 'get' })",
+        ),
+        (
+            "client.ts",
+            "fetch('/x', { method: ['POST'].includes(verb) ? 'POST' : 'GET' })",
+        ),
+        ("client.ts", "axios('/x', { ['method']: ['post'][index] })"),
+        ("client.ts", "axios('/x', { method: ['post'] || verb, timeout: 5 })"),
+        ("client.ts", "axios('/x', { method: verb ? 'post' : 'get' })"),
+        ("client.ts", "axios('/x', { method: 'post' && verb })"),
+        ("client.ts", "axios('/x', { method: ('post', verb) })"),
         ("client.ts", "axios('/x', { [key]: 'post' })"),
         ("client.ts", "axios('/x', { ['me' + rest]: 'post' })"),
         ("client.ts", "axios('/x', { method: 'post', [key]: 'put' })"),
