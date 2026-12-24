@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Suggest Python tests that call a matched symbol through an explicit
+  module-level import alias in `context.v2` checks (#432).
 - Rank a definition above calls that share a line with another declaration, such
   as `const result = computeTotal(order)`. Only the declared name gets the
   definition bonus (#461).
