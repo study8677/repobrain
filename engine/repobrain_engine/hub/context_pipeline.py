@@ -70,6 +70,28 @@ def _file_keys(files: list[str], scope: dict[str, Path]) -> set[tuple[str, str]]
     return selected
 
 
+def _literal_score(text: str, found: re.Match, path: str) -> int:
+    """Score one occurrence of an anchor on a source line."""
+    before = text[: found.start()]
+    score = 10
+    if _DEFINITION.search(before) or re.match(
+        r"\s*(?:raise |except |@)", text
+    ):
+        score += 35
+    if text[found.end() :].lstrip().startswith(("(", "=", ":")):
+        score += 15
+    if text.strip().startswith(("#", "//", "import ", "from ")):
+        score -= 8
+    if "test" in path.lower() or path.endswith(".md"):
+        score -= 10
+    if re.fullmatch(r"[A-Za-z_]\w*", found.group()):
+        if (before and (before[-1].isalnum() or before[-1] == "_")) or (
+            found.end() < len(text) and re.match(r"\w", text[found.end()])
+        ):
+            score -= 25
+    return score
+
+
 def _literal_hits(
     checkouts: dict[str, Checkout], terms: list[str], files: set[tuple[str, str]]
 ) -> list[tuple[int, _LOCATION]]:
@@ -91,28 +113,18 @@ def _literal_hits(
             if files and (name, path) not in files:
                 continue
             for line, text in enumerate(lines, 1):
-                found = needle.search(text)
-                if not found:
+                # A partial identifier earlier on the line must not hide an exact
+                # call after it: the line counts with its strongest occurrence.
+                best = max(
+                    ((_literal_score(text, found, path), found.group()) for found in needle.finditer(text)),
+                    key=lambda scored: scored[0],
+                    default=None,
+                )
+                if best is None:
                     continue
-                before = text[: found.start()]
-                score = 10
-                if _DEFINITION.search(before) or re.match(
-                    r"\s*(?:raise |except |@)", text
-                ):
-                    score += 35
-                if text[found.end() :].lstrip().startswith(("(", "=", ":")):
-                    score += 15
-                if text.strip().startswith(("#", "//", "import ", "from ")):
-                    score -= 8
-                if "test" in path.lower() or path.endswith(".md"):
-                    score -= 10
-                if re.fullmatch(r"[A-Za-z_]\w*", found.group()):
-                    if (before and (before[-1].isalnum() or before[-1] == "_")) or (
-                        found.end() < len(text) and re.match(r"\w", text[found.end()])
-                    ):
-                        score -= 25
+                score, matched = best
                 # Prefer source diversity over repeated matches in a single file.
-                key = (name, path, found.group().casefold(), score)
+                key = (name, path, matched.casefold(), score)
                 hits.append((score - min(12, frequencies[key]), (name, path, line)))
                 frequencies[key] += 1
     return sorted(hits, key=lambda hit: (-hit[0], hit[1]))

@@ -518,6 +518,19 @@ def test_prefix_anchor_does_not_demote_a_matching_definition(tmp_path, commit_wo
         assert [row["path"] for row in doc["evidence"]] == ["orders.py", "calls.py"]
 
 
+def test_partial_identifier_does_not_hide_a_later_exact_call(tmp_path, commit_workspace):
+    repo = tmp_path / "repo"
+    atomic_write_text(repo / "a_partial_then_call.py", "payload = load()\n")
+    atomic_write_text(repo / "b_call.py", "data = load()\n")
+    atomic_write_text(repo / "c_comment.py", "# load()\n")
+    commit_workspace(repo)
+
+    doc = query_context(repo, anchors=["load"])
+    paths = [row["path"] for row in doc["evidence"]]
+    # The call after `payload` scores as the same call without it, above the comment.
+    assert paths[:3] == ["a_partial_then_call.py", "b_call.py", "c_comment.py"]
+
+
 def test_nonblank_task_without_usable_terms_suggests_exact_anchor(tmp_path, commit_workspace):
     repo = tmp_path / "repo"
     atomic_write_text(repo / "main.py", "ID = 1\ndef run(): return ID\n")
