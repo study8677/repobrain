@@ -128,6 +128,26 @@ Regístralo en `mcp_servers.json`:
 }
 ```
 
+### Enviar Encabezados a un Servidor HTTP
+
+Agrega `headers` a una entrada `http`, `streamable-http` o `sse`. Se envían en
+cada solicitud a ese servidor:
+
+```json
+{
+  "name": "team-tools",
+  "transport": "http",
+  "url": "https://mcp.example.com/mcp",
+  "headers": {
+    "X-Workspace": "demo"
+  },
+  "enabled": true
+}
+```
+
+Los valores se envían tal cual, igual que los de `env`: los marcadores
+`${VAR_NAME}` no se resuelven.
+
 ## 🔐 Consideraciones de Seguridad
 
 - Usa variables de entorno para credenciales sensibles.
