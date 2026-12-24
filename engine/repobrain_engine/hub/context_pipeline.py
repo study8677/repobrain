@@ -70,24 +70,39 @@ def _file_keys(files: list[str], scope: dict[str, Path]) -> set[tuple[str, str]]
     return selected
 
 
-def _literal_score(text: str, found: re.Match, path: str) -> int:
-    """Score one occurrence of an anchor on a source line."""
-    before = text[: found.start()]
+_AFTER_HIT = re.compile(r"\s*[(=:]")
+_WORD = re.compile(r"\w")
+
+
+def _line_score(text: str, path: str) -> tuple[int, bool, int | None]:
+    """The parts of a line's score that do not depend on where the anchor is.
+
+    Returns the base score, whether the line raises, catches or decorates, and
+    the position from which a definition keyword counts as written before an
+    occurrence (None when the line has none).
+    """
     score = 10
-    if _DEFINITION.search(before) or re.match(
-        r"\s*(?:raise |except |@)", text
-    ):
-        score += 35
-    if text[found.end() :].lstrip().startswith(("(", "=", ":")):
-        score += 15
     if text.strip().startswith(("#", "//", "import ", "from ")):
         score -= 8
     if "test" in path.lower() or path.endswith(".md"):
         score -= 10
+    # `_DEFINITION` needs its keyword and one whitespace character before the
+    # occurrence; the first match on the line is the earliest place that holds.
+    first = _DEFINITION.search(text)
+    definition_from = first.start() + len(first.group(1)) + 1 if first else None
+    return score, bool(re.match(r"\s*(?:raise |except |@)", text)), definition_from
+
+
+def _literal_score(text: str, found: re.Match, line: tuple[int, bool, int | None]) -> int:
+    """Score one occurrence of an anchor on a source line, without copying it."""
+    score, keyword_line, definition_from = line
+    if keyword_line or (definition_from is not None and definition_from <= found.start()):
+        score += 35
+    if _AFTER_HIT.match(text, found.end()):
+        score += 15
     if re.fullmatch(r"[A-Za-z_]\w*", found.group()):
-        if (before and (before[-1].isalnum() or before[-1] == "_")) or (
-            found.end() < len(text) and re.match(r"\w", text[found.end()])
-        ):
+        start = found.start()
+        if (start and (text[start - 1].isalnum() or text[start - 1] == "_")) or _WORD.match(text, found.end()):
             score -= 25
     return score
 
@@ -115,8 +130,12 @@ def _literal_hits(
             for line, text in enumerate(lines, 1):
                 # A partial identifier earlier on the line must not hide an exact
                 # call after it: the line counts with its strongest occurrence.
+                line_score = _line_score(text, path)
                 best = max(
-                    ((_literal_score(text, found, path), found.group()) for found in needle.finditer(text)),
+                    (
+                        (_literal_score(text, found, line_score), found.group())
+                        for found in needle.finditer(text)
+                    ),
                     key=lambda scored: scored[0],
                     default=None,
                 )

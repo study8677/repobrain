@@ -1,6 +1,7 @@
 """Exercise real Git worktrees and the public context command without a provider."""
 
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -529,6 +530,31 @@ def test_partial_identifier_does_not_hide_a_later_exact_call(tmp_path, commit_wo
     paths = [row["path"] for row in doc["evidence"]]
     # The call after `payload` scores as the same call without it, above the comment.
     assert paths[:3] == ["a_partial_then_call.py", "b_call.py", "c_comment.py"]
+
+
+def test_dense_line_is_scored_in_linear_time_and_keeps_its_best_occurrence(tmp_path, commit_workspace):
+    import time
+
+    from repobrain_engine.hub.context_pipeline import _line_score, _literal_score
+
+    # Thousands of weak occurrences, then a definition near the end: the line must
+    # score as the definition, so the fix cannot just stop after a few matches.
+    line = "x.payload_load();" * 4000 + " def load(): pass"
+    needle = re.compile("load")
+    started = time.perf_counter()
+    base = _line_score(line, "calls.py")
+    best = max(_literal_score(line, found, base) for found in needle.finditer(line))
+    elapsed = time.perf_counter() - started
+    assert best == 10 + 35 + 15
+    assert elapsed < 0.5, f"{elapsed:.2f}s for one dense line"
+
+    # End to end on a line short enough for the evidence to show it.
+    repo = tmp_path / "repo"
+    atomic_write_text(repo / "dense.py", "x.payload_load();" * 200 + " def load(): pass\n")
+    atomic_write_text(repo / "plain.py", "data = load()\n")
+    commit_workspace(repo)
+    paths = [row["path"] for row in query_context(repo, anchors=["load"])["evidence"]]
+    assert paths[:2] == ["dense.py", "plain.py"]
 
 
 def test_nonblank_task_without_usable_terms_suggests_exact_anchor(tmp_path, commit_workspace):
