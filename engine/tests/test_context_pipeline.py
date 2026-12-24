@@ -518,6 +518,49 @@ def test_prefix_anchor_does_not_demote_a_matching_definition(tmp_path, commit_wo
         assert [row["path"] for row in doc["evidence"]] == ["orders.py", "calls.py"]
 
 
+def test_production_filenames_containing_test_substring_are_not_demoted(
+    tmp_path, commit_workspace
+):
+    repo = tmp_path / "repo"
+    prod_paths = [
+        "src/normal.py",
+        "src/latest.py",
+        "src/contest.py",
+        "src/protest.py",
+    ]
+    test_paths = [
+        "tests/load.py",
+        "test/load.py",
+        "src/__tests__/load.py",
+        "src/test_load.py",
+        "src/load_test.py",
+        "src/load.test.py",
+        "src/load.spec.py",
+    ]
+    for path in [*prod_paths, *test_paths]:
+        atomic_write_text(repo / path, "load()\n")
+    atomic_write_text(repo / "src/comment.py", "# load()\n")
+    atomic_write_text(repo / "docs/notes.md", "load()\n")
+    commit_workspace(repo)
+
+    from repobrain_engine.hub.context_index import load_checkout
+    from repobrain_engine.hub.context_pipeline import _literal_hits
+
+    checkout = load_checkout("repo", repo, ["load"])
+    scored = {
+        path: score
+        for score, (_, path, _) in _literal_hits({"repo": checkout}, ["load"], set())
+    }
+    for path in prod_paths:
+        assert scored[path] == 25, path
+    assert scored["src/comment.py"] == 17
+    for path in test_paths:
+        assert scored[path] == 15, path
+    assert scored["docs/notes.md"] == 15
+    assert all(scored[path] > scored["src/comment.py"] for path in prod_paths)
+
+
+
 def test_nonblank_task_without_usable_terms_suggests_exact_anchor(tmp_path, commit_workspace):
     repo = tmp_path / "repo"
     atomic_write_text(repo / "main.py", "ID = 1\ndef run(): return ID\n")
