@@ -18,8 +18,17 @@ from .project_scope import resolve_scope
 from .context_packing import _pack, _size as _size
 
 _LOCATION = tuple[str, str, int]
+# Matches the text before an anchor only when the anchor is in the declared
+# name, not when it is used later on the same line as another declaration.
 _DEFINITION = re.compile(
-    r"\b(def|function|class|func|interface|type|struct|enum|const|export)\s+"
+    r"""\b(?:
+        (?:def|function|class|func|interface|type|struct|enum|const|export)\s+\w*
+      | function\s*\*\s*\w*
+      | func\s*\([^()]*\)\s*\w*                        # Go method receiver
+      | (?:const|export)\s+(?!default\b)[\w<>]+(?:::[\w<>]+)*[\s*&]+\w*  # const int X, export let x
+      | (?:const|export|type)\s*\{[^{}]*               # const { x } = y, export { x }
+    )$""",
+    re.X,
 )
 _STOP = set(
     "the and for from with this what where how does call called which find why are used that into".split()

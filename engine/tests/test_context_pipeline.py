@@ -518,6 +518,38 @@ def test_prefix_anchor_does_not_demote_a_matching_definition(tmp_path, commit_wo
         assert [row["path"] for row in doc["evidence"]] == ["orders.py", "calls.py"]
 
 
+@pytest.mark.parametrize(
+    "suffix, definition",
+    [
+        ("js", "function computeTotal(order) { return 0; }"),
+        ("ts", "export async function* computeTotal(order) {}"),
+        ("ts", "export let computeTotal = null;"),
+        ("js", "const { subtotal, computeTotal } = totals;"),
+        ("go", "func (s *Store) computeTotal(order Order) int { return 0 }"),
+        ("c", "static const int computeTotal = 0;"),
+    ],
+)
+def test_definition_ranks_above_calls_beside_another_declaration(
+    tmp_path, commit_workspace, suffix, definition
+):
+    repo = tmp_path / "repo"
+    calls = {
+        "a_assigned.js": "const result = computeTotal(order);\n",
+        "b_wrapped.js": "function wrap() { return computeTotal(order); }\n",
+        "c_exported.js": "export default computeTotal(order);\n",
+        "d_plain.js": "computeTotal(order);\n",
+    }
+    for name, text in calls.items():
+        atomic_write_text(repo / name, text)
+    path = f"z_definition.{suffix}"
+    atomic_write_text(repo / path, definition + "\n")
+    commit_workspace(repo)
+
+    doc = query_context(repo, anchors=["computeTotal"])
+
+    assert [row["path"] for row in doc["evidence"]] == [path, *calls]
+
+
 def test_nonblank_task_without_usable_terms_suggests_exact_anchor(tmp_path, commit_workspace):
     repo = tmp_path / "repo"
     atomic_write_text(repo / "main.py", "ID = 1\ndef run(): return ID\n")
