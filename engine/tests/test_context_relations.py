@@ -697,6 +697,56 @@ class HealthController {
             ["POST /shop"],
         ),
         (
+            "api.java",
+            """@RequestMapping("/orders")
+class ShopController {
+    @GetMapping(produces = "application/json")
+    public List<Order> orders() { }
+}
+""",
+            ["GET /orders"],
+        ),
+        (
+            "api.java",
+            """@RequestMapping("/orders")
+class ShopController {
+    @RequestMapping(method = RequestMethod.GET)
+    public List<Order> orders() { }
+}
+""",
+            ["GET /orders"],
+        ),
+        (
+            "api.java",
+            """@RequestMapping("/orders")
+class ShopController {
+    @GetMapping("/summary")
+    public Order summary() { }
+}
+""",
+            ["GET /orders/summary"],
+        ),
+        (
+            "api.java",
+            """@RequestMapping("/orders")
+class ShopController {
+    @GetMapping("/" + orderId)
+    public Order order() { }
+}
+""",
+            [],
+        ),
+        (
+            "api.java",
+            """@RequestMapping("/orders")
+class ShopController {
+    @RequestMapping(produces = "application/json")
+    public List<Order> orders() { }
+}
+""",
+            [],
+        ),
+        (
             "a.ts",
             """fetch('/x', {body: JSON.stringify({method: 'PUT'})});""",
             ["GET /x"],
