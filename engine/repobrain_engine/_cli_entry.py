@@ -271,9 +271,20 @@ def ask_main(argv: Sequence[str] | None = None) -> None:
             validate_profile_settings(profile, runner_settings)
         partial = None
         if args.project:
+            from contextlib import nullcontext
+
+            from repobrain_engine.config import use_request_settings
             from repobrain_engine.hub.task_context import project_answer
 
-            answer_text, partial = project_answer(workspace, args.question, args.project, args.repos)
+            profile_scope = (
+                use_request_settings(runner_settings)
+                if runner_settings is not None
+                else nullcontext()
+            )
+            with profile_scope:
+                answer_text, partial = project_answer(
+                    workspace, args.question, args.project, args.repos
+                )
         elif runner_settings is not None:
             answer_text = _run_ask_pipeline(
                 workspace, args.question, runner_settings=runner_settings
