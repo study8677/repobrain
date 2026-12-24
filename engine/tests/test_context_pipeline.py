@@ -524,7 +524,8 @@ def test_prefix_anchor_does_not_demote_a_matching_definition(tmp_path, commit_wo
         ("js", "function computeTotal(order) { return 0; }"),
         ("ts", "export async function* computeTotal(order) {}"),
         ("ts", "export let computeTotal = null;"),
-        ("js", "const { subtotal, computeTotal } = totals;"),
+        ("js", "const { computeTotal } = data;"),
+        ("js", "const { rate = tax(order, 2), computeTotal } = data;"),
         ("go", "func (s *Store) computeTotal(order Order) int { return 0 }"),
         ("c", "static const int computeTotal = 0;"),
     ],
@@ -537,7 +538,10 @@ def test_definition_ranks_above_calls_beside_another_declaration(
         "a_assigned.js": "const result = computeTotal(order);\n",
         "b_wrapped.js": "function wrap() { return computeTotal(order); }\n",
         "c_exported.js": "export default computeTotal(order);\n",
-        "d_plain.js": "computeTotal(order);\n",
+        "d_default.js": "const { total = computeTotal(order) } = data;\n",
+        "e_nested.js": "const { total = round(2, computeTotal(order)) } = data;\n",
+        "f_plain.js": "computeTotal(order);\n",
+        "g_renamed.js": "const { computeTotal: renamed } = data;\n",
     }
     for name, text in calls.items():
         atomic_write_text(repo / name, text)

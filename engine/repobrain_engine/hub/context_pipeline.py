@@ -26,10 +26,20 @@ _DEFINITION = re.compile(
       | function\s*\*\s*\w*
       | func\s*\([^()]*\)\s*\w*                        # Go method receiver
       | (?:const|export)\s+(?!default\b)[\w<>]+(?:::[\w<>]+)*[\s*&]+\w*  # const int X, export let x
-      | (?:const|export|type)\s*\{[^{}]*               # const { x } = y, export { x }
     )$""",
     re.X,
 )
+# The same for a name listed in braces: const { a = 1, x } = y, export { x }.
+# Commas inside a call do not separate names, and a default value after "=" is
+# an expression, not a declared name.
+_LISTED_NAME = re.compile(
+    r"""\b(?:const|export|type)\s*\{
+        (?:(?:[^{}()\[\],]|\([^()]*\))*,)*
+        [^{}()\[\],=]*$""",
+    re.X,
+)
+# const { x: y } and export { x as y } declare y.
+_RENAMED = re.compile(r"\w*(?:\s*:|\s+as\b)")
 _STOP = set(
     "the and for from with this what where how does call called which find why are used that into".split()
 )
@@ -105,9 +115,11 @@ def _literal_hits(
                     continue
                 before = text[: found.start()]
                 score = 10
-                if _DEFINITION.search(before) or re.match(
-                    r"\s*(?:raise |except |@)", text
-                ):
+                declared = _DEFINITION.search(before) or (
+                    _LISTED_NAME.search(before)
+                    and not _RENAMED.match(text, found.end())
+                )
+                if declared or re.match(r"\s*(?:raise |except |@)", text):
                     score += 35
                 if text[found.end() :].lstrip().startswith(("(", "=", ":")):
                     score += 15
