@@ -466,7 +466,8 @@ Input Schema:
         """
         _diagnostic("🔌 Shutting down MCP connections...")
 
-        for name, connection in self.servers.items():
+        # Last opened, first closed: any other order cancels the calling task.
+        for name, connection in reversed(self.servers.items()):
             try:
                 if connection.session is not None:
                     await connection.session.__aexit__(None, None, None)
