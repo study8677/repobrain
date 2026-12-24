@@ -394,7 +394,15 @@ def _http(
         role = "server"
         verbs = _field(body, "methods")
         method = (verbs if verbs is not None else "GET").upper()
-        url = url or _field(body, "path") or ""
+        path_val = _field(body, "path")
+        rule_val = _field(body, "rule")
+        has_rule_kw = any(arg[:2] == ["rule", "="] for arg in args)
+        if has_rule_kw and rule_val is None:
+            return None
+        candidates = [v for v in (url, path_val, rule_val) if v]
+        if len(set(candidates)) > 1:
+            return None
+        url = candidates[0] if candidates else ""
     elif name.endswith("Mapping") and decorated:
         role, method = "server", name[:-7].upper()
         url = url or _field(body, "value", "path") or ""

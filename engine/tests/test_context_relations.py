@@ -602,6 +602,27 @@ def health(): pass
         ),
         (
             "api.py",
+            """@app.route(rule='/orders', methods=['POST'])
+def create_order(): pass
+""",
+            ["POST /orders"],
+        ),
+        (
+            "api.py",
+            """@app.route(rule=dynamic_rule, methods=['POST'])
+def create_order(): pass
+""",
+            [],
+        ),
+        (
+            "api.py",
+            """@app.route('/orders', rule='/other', methods=['POST'])
+def create_order(): pass
+""",
+            [],
+        ),
+        (
+            "api.py",
             """router = APIRouter(prefix='/v1')
 @router.post(path=dynamic_path)
 def handler(): pass

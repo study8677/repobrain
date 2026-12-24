@@ -107,3 +107,30 @@ def test_context_index_reextracts_python_path_kwarg_from_v6(tmp_path, commit_wor
     rebuilt = context_index.build_context_index(api, snapshot["file_hashes"], snapshot)
     assert rebuilt["version"] > 6
     assert [r["key"] for r in rebuilt["records"]["routes.py"]] == ["POST /v1/shop"]
+
+def test_context_index_reextracts_python_rule_kwarg_from_v7(tmp_path, commit_workspace):
+    ui, api = tmp_path / "ui", tmp_path / "api"
+    atomic_write_text(ui / "orders.ts", "export function create() { return fetch('/orders', {method: 'POST'}) }\n")
+    atomic_write_text(
+        api / "routes.py",
+        "@app.route(rule='/orders', methods=['POST'])\ndef create_order(): pass\n",
+    )
+    commit_workspace(ui)
+    commit_workspace(api)
+
+    assert not refresh_project([ui, api], scan_only=True)["partial"]
+    path = knowledge_root(api) / "snapshot.json"
+    snapshot = json.loads(path.read_text(encoding="utf-8"))
+    cache = snapshot["context_index"]
+    cache["version"] = 7
+    cache["records"]["routes.py"] = []
+    atomic_write_json(path, snapshot)
+    before = path.read_bytes()
+
+    result = query_context([ui, api], anchors=["/orders"], impact=True)
+    assert not result["partial"]
+    assert [item["key"] for item in result["links"]] == ["POST /orders"]
+    assert path.read_bytes() == before
+    rebuilt = context_index.build_context_index(api, snapshot["file_hashes"], snapshot)
+    assert rebuilt["version"] > 7
+    assert [r["key"] for r in rebuilt["records"]["routes.py"]] == ["POST /orders"]
