@@ -15,7 +15,7 @@ from .storage import control_root, use_knowledge_root
 from .versions import workspace_head
 
 # Bump whenever extraction semantics change, including previously empty results.
-_INDEX_VERSION = 7
+_INDEX_VERSION = 8
 _MAX_BYTES = 2 * 1024 * 1024
 _EXTENSIONS = SOURCE_CODE_EXTS | {
     ".proto",

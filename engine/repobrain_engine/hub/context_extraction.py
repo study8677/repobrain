@@ -397,7 +397,18 @@ def _http(
         url = url or _field(body, "path") or ""
     elif name.endswith("Mapping") and decorated:
         role, method = "server", name[:-7].upper()
-        url = url or _field(body, "value", "path") or ""
+        if not url:
+            value = _field(body, "value", "path")
+            if value is None and args[0][1:2] in (["="], [":"]):
+                # No handler path: the class prefix is the whole route.
+                if not prefix:
+                    return None
+                url = prefix.rstrip("/") or "/"
+                prefix = ""
+            else:
+                # A named path ("" when dynamic) or positional non-literal
+                # path expression leaves the route unresolved.
+                url = value or ""
         if name == "RequestMapping":
             verbs = [
                 tokens[4]

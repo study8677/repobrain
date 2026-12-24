@@ -107,3 +107,39 @@ def test_context_index_reextracts_python_path_kwarg_from_v6(tmp_path, commit_wor
     rebuilt = context_index.build_context_index(api, snapshot["file_hashes"], snapshot)
     assert rebuilt["version"] > 6
     assert [r["key"] for r in rebuilt["records"]["routes.py"]] == ["POST /v1/shop"]
+
+
+def test_context_index_reextracts_spring_class_path_from_v7(tmp_path, commit_workspace):
+    api, ui = tmp_path / "api", tmp_path / "ui"
+    atomic_write_text(
+        api / "OrderController.java",
+        '@RequestMapping("/orders")\n'
+        'class OrderController {\n'
+        '    @GetMapping(produces="application/json")\n'
+        '    public List<Order> list() { }\n'
+        '}\n',
+    )
+    atomic_write_text(
+        ui / "orders.ts",
+        "export function list() { return fetch('/orders') }\n",
+    )
+    commit_workspace(api)
+    commit_workspace(ui)
+    assert not refresh_project([ui, api], scan_only=True)["partial"]
+    path = knowledge_root(api) / "snapshot.json"
+    snapshot = json.loads(path.read_text(encoding="utf-8"))
+    cache = snapshot["context_index"]
+    cache["version"] = 7
+    # v7 dropped Spring handlers that set only mapping attributes.
+    cache["records"]["OrderController.java"] = []
+    atomic_write_json(path, snapshot)
+    before = path.read_bytes()
+
+    result = query_context([ui, api], anchors=["/orders"], impact=True)
+    assert not result["partial"]
+    assert [item["key"] for item in result["links"]] == ["GET /orders"]
+    assert path.read_bytes() == before
+    rebuilt = context_index.build_context_index(api, snapshot["file_hashes"], snapshot)
+    assert rebuilt["version"] > 7
+    keys = [row["key"] for row in rebuilt["records"]["OrderController.java"]]
+    assert keys == ["GET /orders"]

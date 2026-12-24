@@ -697,6 +697,54 @@ class HealthController {
             ["POST /shop"],
         ),
         (
+            # A handler without a path uses the class-level mapping.
+            "api.java",
+            """@RequestMapping("/orders")
+class OrderController {
+    @GetMapping(produces="application/json")
+    public List<Order> list() { }
+}
+""",
+            ["GET /orders"],
+        ),
+        (
+            "api.java",
+            """@RequestMapping("/orders")
+class OrderController {
+    @RequestMapping(method=RequestMethod.GET)
+    public Order getOrder() { }
+}
+""",
+            ["GET /orders"],
+        ),
+        (
+            "api.java",
+            """@RequestMapping("/orders")
+class OrderController {
+    @GetMapping("/summary")
+    public Order summary() { }
+}
+""",
+            ["GET /orders/summary"],
+        ),
+        (
+            # Dynamic and ambiguous handler paths stay unresolved.
+            "api.java",
+            """@RequestMapping("/orders")
+class OrderController {
+    @GetMapping(path=dynamic_path)
+    public Order dynamic() { }
+    @GetMapping(dynamic_path)
+    public Order positional() { }
+    @GetMapping(value={"/a", "/b"})
+    public Order ambiguous() { }
+    @RequestMapping(method={RequestMethod.GET, RequestMethod.POST})
+    public Order multiple() { }
+}
+""",
+            [],
+        ),
+        (
             "a.ts",
             """fetch('/x', {body: JSON.stringify({method: 'PUT'})});""",
             ["GET /x"],
