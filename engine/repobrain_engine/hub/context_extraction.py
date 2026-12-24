@@ -358,6 +358,26 @@ def _class_body(tokens: list[str], pairs: dict[int, int], pos: int) -> int | Non
     return None
 
 
+def _is_kwarg(arg: list[str]) -> bool:
+    return len(arg) >= 2 and arg[0].isidentifier() and arg[1] == "="
+
+
+def _keyword_arg(args: list[list[str]], key: str) -> str | None:
+    """Return literal value for Python keyword arg `key=`, None if absent, '' if dynamic/conflicting."""
+    value: str | None = None
+    has_unpack = False
+    for arg in args:
+        if arg[:2] == ["*", "*"]:
+            has_unpack = True
+        elif len(arg) >= 2 and arg[0] == key and arg[1] == "=":
+            if value is not None:
+                return ""
+            value = _literal(arg[2:])
+    if value is not None and has_unpack:
+        return ""
+    return value
+
+
 def _http(
     name: str,
     receiver: str,
@@ -365,6 +385,7 @@ def _http(
     args: list[list[str]],
     body: list[str],
     prefix: str | None,
+    python: bool = False,
 ) -> tuple[str, str, str] | None:
     method = name.upper()
     owner = receiver.lower()
@@ -400,14 +421,28 @@ def _http(
         role = "server"
         method, url = url.split(" ", 1)
     elif name == "axios" or name == "request" and not url:
-        method = (_field(body, "method") or "").upper()
-        url = _field(body, "url") or ""
+        if python and name == "request":
+            if any(not _is_kwarg(arg) for arg in args):
+                return None
+            method = (_keyword_arg(args, "method") or "").upper()
+            url = _keyword_arg(args, "url") or ""
+        else:
+            method = (_field(body, "method") or "").upper()
+            url = _field(body, "url") or ""
     elif name in {"request", "NewRequest", "NewRequestWithContext"}:
         offset = int(name == "NewRequestWithContext")
         if len(args) < offset + 2:
             return None
         method = _literal(args[offset]).upper()
         url = _literal(args[offset + 1])
+        if python and name == "request":
+            if _keyword_arg(args, "method") is not None:
+                return None
+            kw_url = _keyword_arg(args, "url")
+            if kw_url is not None:
+                if not _is_kwarg(args[1]) or not kw_url:
+                    return None
+                url = kw_url
     elif method in _VERBS:
         if decorated or owner in {
             "app",
@@ -432,6 +467,12 @@ def _http(
             "session",
         }:
             return None
+        elif python:
+            kw_url = _keyword_arg(args, "url")
+            if kw_url is not None:
+                if not _is_kwarg(args[0]) or not kw_url:
+                    return None
+                url = kw_url
     else:
         return None
     if role == "server" and prefix is None:
@@ -694,7 +735,9 @@ def extract_relations(path: str, text: str) -> list[dict]:
             details = _event(name, receiver, args, body)
         else:
             prefix = class_prefix if i < class_end else prefixes.get(receiver, "")
-            details = _http(name, receiver, decorated, args, body, prefix)
+            details = _http(
+                name, receiver, decorated, args, body, prefix, python=ext == ".py"
+            )
         if not details:
             continue
         role, key, scope = details

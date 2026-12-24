@@ -248,6 +248,36 @@ def test_js_dynamic_handler_does_not_inherit_the_registration_function(chain):
             "client",
             "DELETE /x",
         ),
+        (
+            "api.py",
+            "requests.get(url='https://api.example/orders')",
+            "client",
+            "GET /orders",
+        ),
+        (
+            "api.py",
+            "httpx.post(url='https://api.example/orders', json=data)",
+            "client",
+            "POST /orders",
+        ),
+        (
+            "api.py",
+            "session.put(json=data, url='https://api.example/orders')",
+            "client",
+            "PUT /orders",
+        ),
+        (
+            "api.py",
+            "requests.request('POST', url='https://api.example/orders')",
+            "client",
+            "POST /orders",
+        ),
+        (
+            "api.py",
+            "httpx.request(method='PATCH', url='https://api.example/orders')",
+            "client",
+            "PATCH /orders",
+        ),
         ("server.ts", "router.put('/x', put)", "server", "PUT /x"),
         ("service.java", '@PostMapping(value="/x")', "server", "POST /x"),
         ("service.go", 'http.HandleFunc("GET /x", handle)', "server", "GET /x"),
@@ -301,6 +331,24 @@ def test_adapter_examples(path, text, role, key):
     assert (row["role"], row["key"]) == (role, key)
 
 
+def test_python_http_keyword_url_preserves_scope():
+    rows = extract_relations(
+        "client.py",
+        "\n".join(
+            [
+                "requests.get(url='https://api.example/orders')",
+                "httpx.post(url='https://api.example/orders', json=data)",
+                "requests.request('DELETE', url='https://api.example/orders')",
+            ]
+        ),
+    )
+    assert [(row["role"], row["key"], row.get("scope")) for row in rows] == [
+        ("client", "GET /orders", "api.example"),
+        ("client", "POST /orders", "api.example"),
+        ("client", "DELETE /orders", "api.example"),
+    ]
+
+
 @pytest.mark.parametrize(
     ("path", "text"),
     [
@@ -312,6 +360,14 @@ def test_adapter_examples(path, text, role, key):
         ("api.py", 'topic = "refund"\npublish(topic, payload)'),
         ("api.py", 'publish("refund." + version, payload)'),
         ("api.py", 'publish(f"refund.{version}", payload)'),
+        ("api.py", "requests.get(url=target_url)"),
+        ("api.py", "httpx.post(url='https://api.example/' + suffix)"),
+        ("api.py", "requests.get('https://api.example/a', url='https://api.example/b')"),
+        ("api.py", "requests.get(target_url, url='https://api.example/b')"),
+        ("api.py", "requests.get(url='https://api.example/a', url='https://api.example/b')"),
+        ("api.py", "requests.get(url='https://api.example/a', **kwargs)"),
+        ("api.py", "requests.request('POST', 'https://api.example/a', url='https://api.example/b')"),
+        ("api.py", "requests.request('POST', method='GET', url='https://api.example/a')"),
         ("app.py", '# requests.post("/x")\nsample = """publish("refund", payload)"""'),
         (
             "test.ts",
