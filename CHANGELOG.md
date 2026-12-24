@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Suggest Python tests that call a matched symbol through an explicit
+  module-level import alias in `context.v2` checks (#432).
 - Keep the first evidence, link or impact row in a `context.v1` response when it
   fits the budget exactly, instead of charging it for a separator (#381).
 - Recognize trailing line comments on Go import-block delimiters without

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import re
+from collections import Counter
 from dataclasses import dataclass
 
 from ._utils import redact_secrets
@@ -213,18 +214,51 @@ def add_claims(
     return rows
 
 
+def _import_aliases(tree: ast.Module) -> dict[str, str]:
+    """Map module-level ``from x import name as alias`` aliases to their original names.
+
+    An alias that the file also binds anywhere else is ambiguous and left out.
+    """
+    bound: Counter[str | None] = Counter()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.alias):
+            bound[node.asname or node.name.split(".")[0]] += 1
+        elif isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+            bound[node.id] += 1
+        elif isinstance(node, ast.arg):
+            bound[node.arg] += 1
+        elif isinstance(node, ast.MatchMapping):
+            bound[node.rest] += 1
+        elif isinstance(
+            node,
+            ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | ast.ExceptHandler | ast.MatchAs | ast.MatchStar,
+        ):
+            bound[node.name] += 1
+    return {
+        item.asname: item.name
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom)
+        for item in node.names
+        if item.asname and bound[item.asname] == 1
+    }
+
+
 def _python_test_calls(source: str, symbols: set[str]) -> dict[str, int]:
     """Find actual call expressions. Comments and string examples are not tests."""
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError):
         return {}
+    aliases = _import_aliases(tree)
     found = {}
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         fn = node.func
-        name = fn.id if isinstance(fn, ast.Name) else fn.attr if isinstance(fn, ast.Attribute) else None
+        if isinstance(fn, ast.Name):
+            name = aliases.get(fn.id, fn.id)
+        else:
+            name = fn.attr if isinstance(fn, ast.Attribute) else None
         if name in symbols:
             found.setdefault(name, node.lineno)
     return found
