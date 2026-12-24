@@ -107,3 +107,15 @@ def test_context_index_reextracts_python_path_kwarg_from_v6(tmp_path, commit_wor
     rebuilt = context_index.build_context_index(api, snapshot["file_hashes"], snapshot)
     assert rebuilt["version"] > 6
     assert [r["key"] for r in rebuilt["records"]["routes.py"]] == ["POST /v1/shop"]
+
+
+def test_context_index_reextracts_annotated_stub_from_v9(tmp_path):
+    atomic_write_text(
+        tmp_path / "client.py",
+        'client: "pb.ShippingStub" = pb.ShippingStub(channel)\nclient.Track(req)\n',
+    )
+    hashes = {"client.py": "unchanged"}
+    previous = {"context_index": {"version": 9, "records": {}}, "file_hashes": hashes}
+    rebuilt = context_index.build_context_index(tmp_path, hashes, previous)
+    assert rebuilt["version"] > 9
+    assert [r["key"] for r in rebuilt["records"]["client.py"]] == ["Shipping/Track"]
