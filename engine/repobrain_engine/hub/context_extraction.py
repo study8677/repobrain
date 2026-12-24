@@ -417,14 +417,25 @@ def _http(
     elif name == "HandleFunc" and " " in url:
         role = "server"
         method, url = url.split(" ", 1)
+    elif name == "axios" and url:
+        # axios(url) and axios(url, {...}); the method defaults to GET.
+        if len(args) > 1 and (args[1][:1] != ["{"] or args[1][-1:] != ["}"]):
+            return None
+        explicit = _field(args[1], "method") if len(args) > 1 else None
+        method = (explicit if explicit is not None else "GET").upper()
     elif name == "axios" or name == "request" and not url:
-        method = (_field(body, "method") or "").upper()
+        explicit = _field(body, "method")
+        if explicit is None and "axios" in (name, owner) and args[0][:1] == ["{"]:
+            explicit = "GET"
+        method = (explicit or "").upper()
         url = _field(body, "url") or ""
     elif name in {"request", "NewRequest", "NewRequestWithContext"}:
         offset = int(name == "NewRequestWithContext")
         if len(args) < offset + 2:
             return None
         method = _literal(args[offset]).upper()
+        if name != "request" and args[offset] in (['""'], ["``"]):
+            method = "GET"  # net/http: an empty method means GET
         url = _python_url(args, 1) if python else _literal(args[offset + 1])
     elif method in _VERBS:
         if decorated or owner in {
