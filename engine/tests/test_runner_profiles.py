@@ -232,6 +232,65 @@ def test_ask_main_with_profile_applies_runner_for_one_call(
     assert seen[0]["model"] == "configured-model"
 
 
+def test_project_answer_with_profile_applies_runner_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--project answers must see the --profile runner, not the configured default."""
+
+    from repobrain_engine import _cli_entry
+    from repobrain_engine.config import get_settings, reset_settings
+    from repobrain_engine.hub import host_runner
+
+    path = _write_profiles(
+        tmp_path,
+        {
+            "agy": {
+                "runner": "generic",
+                "command": "agy exec --prompt {prompt_file}",
+                "output_mode": "stdout",
+            }
+        },
+    )
+    monkeypatch.setenv(PROFILES_PATH_ENV, str(path))
+    monkeypatch.setenv("RB_HOST_RUNNER", "codex")
+    monkeypatch.setenv("RB_HOST_MODEL", "configured-model")
+    reset_settings()
+
+    seen: list[dict[str, object]] = []
+
+    def _fake_project_answer(workspace: Path, question: str, project: str, repos) -> tuple:
+        effective = get_settings()
+        seen.append(
+            {
+                "runner": effective.RB_HOST_RUNNER,
+                "command": effective.RB_HOST_COMMAND,
+            }
+        )
+        return "answer", False
+
+    def _fail_default_backend(*args: object, **kwargs: object) -> None:
+        raise AssertionError("the default host runner backend was called")
+
+    monkeypatch.setattr(
+        "repobrain_engine.hub.task_context.project_answer", _fake_project_answer
+    )
+    monkeypatch.setattr(host_runner, "run_host_runner", _fail_default_backend)
+
+    _cli_entry.ask_main(
+        [
+            "Where is auth?",
+            "--project",
+            str(tmp_path / "manifest.json"),
+            "--profile",
+            "agy",
+            "--workspace",
+            str(tmp_path),
+        ]
+    )
+
+    assert seen == [{"runner": "generic", "command": "agy exec --prompt {prompt_file}"}]
+
+
 def test_ask_main_with_unknown_profile_exits_with_message(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
