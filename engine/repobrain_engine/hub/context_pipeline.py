@@ -21,6 +21,11 @@ _LOCATION = tuple[str, str, int]
 _DEFINITION = re.compile(
     r"\b(def|function|class|func|interface|type|struct|enum|const|export)\s+"
 )
+_TEST_PATH = re.compile(
+    r"(?:^|/)(?:tests?|__tests__|specs?)/"
+    r"|(?:^|/)(?:test_[^/]*|[^/]*(?:_test|_spec|\.(?:test|spec))\.[^/]+)$",
+    re.I,
+)
 _STOP = set(
     "the and for from with this what where how does call called which find why are used that into".split()
 )
@@ -70,6 +75,10 @@ def _file_keys(files: list[str], scope: dict[str, Path]) -> set[tuple[str, str]]
     return selected
 
 
+def _is_test_path(path: str) -> bool:
+    return bool(_TEST_PATH.search(path.replace("\\", "/")))
+
+
 def _literal_hits(
     checkouts: dict[str, Checkout], terms: list[str], files: set[tuple[str, str]]
 ) -> list[tuple[int, _LOCATION]]:
@@ -104,7 +113,7 @@ def _literal_hits(
                     score += 15
                 if text.strip().startswith(("#", "//", "import ", "from ")):
                     score -= 8
-                if "test" in path.lower() or path.endswith(".md"):
+                if _is_test_path(path) or path.endswith(".md"):
                     score -= 10
                 if re.fullmatch(r"[A-Za-z_]\w*", found.group()):
                     if (before and (before[-1].isalnum() or before[-1] == "_")) or (
