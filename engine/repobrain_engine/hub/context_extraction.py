@@ -410,8 +410,9 @@ def _http(
             if len(verbs) != 1:
                 return None
             method = verbs[0]
-        # Attributes without a handler path resolve to the class-level prefix;
-        # a dynamic or absent child path still yields nothing (#445).
+        # Attributes without a handler path resolve to the literal class-level
+        # prefix, trailing slash and root included; a dynamic or absent child
+        # path still yields nothing (#445).
         class_only = not url and named is None and args[0][1:2] == ["="]
     elif name == "HandleFunc" and " " in url:
         role = "server"
@@ -456,7 +457,7 @@ def _http(
     if role == "server" and prefix is None:
         return None
     if role == "server" and prefix and class_only and not url:
-        url = prefix.rstrip("/")
+        url = prefix
     elif role == "server" and prefix and url:
         url = prefix.rstrip("/") + "/" + url.lstrip("/")
     if method not in _VERBS or not url.startswith(("/", "http://", "https://")):

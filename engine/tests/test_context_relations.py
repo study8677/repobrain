@@ -708,6 +708,26 @@ class ShopController {
         ),
         (
             "api.java",
+            """@RequestMapping("/orders/")
+class ShopController {
+    @GetMapping(produces = "application/json")
+    public List<Order> orders() { }
+}
+""",
+            ["GET /orders/"],
+        ),
+        (
+            "api.java",
+            """@RequestMapping("/")
+class ShopController {
+    @GetMapping(produces = "application/json")
+    public List<Order> orders() { }
+}
+""",
+            ["GET /"],
+        ),
+        (
+            "api.java",
             """@RequestMapping("/orders")
 class ShopController {
     @RequestMapping(method = RequestMethod.GET)
