@@ -518,6 +518,26 @@ def test_prefix_anchor_does_not_demote_a_matching_definition(tmp_path, commit_wo
         assert [row["path"] for row in doc["evidence"]] == ["orders.py", "calls.py"]
 
 
+def test_partial_identifier_does_not_mask_an_exact_call(tmp_path, commit_workspace):
+    repo = tmp_path / "repo"
+    atomic_write_text(repo / "payload_call.py", "payload = load()\n")
+    atomic_write_text(repo / "plain_call.py", "data = load()\n")
+    atomic_write_text(repo / "notes.md", "# load()\n")
+    atomic_write_text(repo / "partial_only.py", "print(payload)\n")
+    commit_workspace(repo)
+
+    doc = query_context(repo, anchors=["load"])
+    paths = [row["path"] for row in doc["evidence"]]
+
+    # The "load" inside "payload" is a partial identifier; the real call later
+    # on the same line must still rank like the unshadowed call, above the
+    # comment. A line with only the partial identifier keeps its penalty.
+    assert set(paths[:2]) == {"payload_call.py", "plain_call.py"}
+    assert paths.index("notes.md") > 1
+    assert "partial_only.py" in paths
+    assert paths.index("partial_only.py") > paths.index("notes.md")
+
+
 def test_nonblank_task_without_usable_terms_suggests_exact_anchor(tmp_path, commit_workspace):
     repo = tmp_path / "repo"
     atomic_write_text(repo / "main.py", "ID = 1\ndef run(): return ID\n")

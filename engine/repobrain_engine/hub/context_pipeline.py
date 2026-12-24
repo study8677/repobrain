@@ -91,26 +91,32 @@ def _literal_hits(
             if files and (name, path) not in files:
                 continue
             for line, text in enumerate(lines, 1):
-                found = needle.search(text)
-                if not found:
-                    continue
-                before = text[: found.start()]
-                score = 10
-                if _DEFINITION.search(before) or re.match(
-                    r"\s*(?:raise |except |@)", text
-                ):
-                    score += 35
-                if text[found.end() :].lstrip().startswith(("(", "=", ":")):
-                    score += 15
-                if text.strip().startswith(("#", "//", "import ", "from ")):
-                    score -= 8
-                if "test" in path.lower() or path.endswith(".md"):
-                    score -= 10
-                if re.fullmatch(r"[A-Za-z_]\w*", found.group()):
-                    if (before and (before[-1].isalnum() or before[-1] == "_")) or (
-                        found.end() < len(text) and re.match(r"\w", text[found.end()])
+                best: tuple[int, re.Match[str]] | None = None
+                for found in needle.finditer(text):
+                    # Score every occurrence: a partial identifier must not mask
+                    # an exact call later on the same line.
+                    before = text[: found.start()]
+                    score = 10
+                    if _DEFINITION.search(before) or re.match(
+                        r"\s*(?:raise |except |@)", text
                     ):
-                        score -= 25
+                        score += 35
+                    if text[found.end() :].lstrip().startswith(("(", "=", ":")):
+                        score += 15
+                    if text.strip().startswith(("#", "//", "import ", "from ")):
+                        score -= 8
+                    if "test" in path.lower() or path.endswith(".md"):
+                        score -= 10
+                    if re.fullmatch(r"[A-Za-z_]\w*", found.group()):
+                        if (before and (before[-1].isalnum() or before[-1] == "_")) or (
+                            found.end() < len(text) and re.match(r"\w", text[found.end()])
+                        ):
+                            score -= 25
+                    if best is None or score > best[0]:
+                        best = (score, found)
+                if best is None:
+                    continue
+                score, found = best
                 # Prefer source diversity over repeated matches in a single file.
                 key = (name, path, found.group().casefold(), score)
                 hits.append((score - min(12, frequencies[key]), (name, path, line)))
