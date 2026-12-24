@@ -209,7 +209,10 @@ def validate_profile_settings(profile: RunnerProfile, resolved: "Settings") -> N
     A profile is an explicit request to answer with a named local runner. If the
     resolved settings name no supported runner, or name the generic runner with
     no command, the ask would silently fall through to the configured API
-    backend instead. This check runs before any backend is invoked.
+    backend instead. A profile that selects the generic runner must also name
+    its own ``command``: inheriting the workspace ``RB_HOST_COMMAND`` would run
+    a command the profile never chose. This check runs before any backend is
+    invoked.
 
     Args:
         profile: Profile selected on the command line.
@@ -237,6 +240,15 @@ def validate_profile_settings(profile: RunnerProfile, resolved: "Settings") -> N
             f"Runner profile {profile.name!r} resolves to the unsupported runner "
             f"{runner!r}. Supported values: {supported}."
         )
+    if runner == "generic":
+        own_command = str(profile.values.get("command") or "").strip()
+        if not own_command:
+            raise RunnerProfileError(
+                f"Runner profile {profile.name!r} selects the generic runner but does not "
+                f"set its own \"command\". The workspace RB_HOST_COMMAND is not inherited by "
+                f"a profile that selects the generic runner. Add \"command\" to the profile, "
+                f"for example \"agy exec --prompt {{prompt_file}}\"."
+            )
     command = str(getattr(resolved, "RB_HOST_COMMAND", "") or "").strip()
     if runner == "generic" and not command:
         raise RunnerProfileError(
@@ -262,7 +274,9 @@ def settings_with_profile(
 
     Returns:
         A new :class:`repobrain_engine.config.Settings` carrying the profile's
-        overrides and the configured values for every other field.
+        overrides and the configured values for every other field. The one
+        exception is a profile that selects the generic runner: it must name its
+        own ``command``, which :func:`validate_profile_settings` enforces.
     """
 
     from repobrain_engine.config import get_settings
