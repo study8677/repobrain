@@ -210,6 +210,20 @@ def test_list_directory_skips_pycache(tmp_path: Path) -> None:
     assert "main.py" in result
 
 
+def test_list_directory_lists_entries_beside_a_broken_symlink(tmp_path: Path) -> None:
+    (tmp_path / "app.py").write_text("x = 1", encoding="utf-8")
+    try:
+        (tmp_path / "current").symlink_to(tmp_path / "missing")
+    except OSError as exc:
+        pytest.skip(f"Cannot create symlinks here: {exc}")
+
+    result = _make_tools(tmp_path)["list_directory"](".")
+
+    assert not result.startswith("Error")
+    assert "app.py  (5 bytes)" in result
+    assert "current  (unavailable: " in result
+
+
 def test_list_directory_rejects_traversal(tmp_path: Path) -> None:
     tools = _make_tools(tmp_path)
     result = tools["list_directory"]("../../")
