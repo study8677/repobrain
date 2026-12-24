@@ -328,6 +328,47 @@ def test_never_guess_dynamic_or_comment_calls(path, text):
     assert extract_relations(path, text) == []
 
 
+@pytest.mark.parametrize(
+    ("call", "key"),
+    [
+        ("requests.get(url='https://api.example/orders')", "GET /orders"),
+        ("httpx.post(json=data, url='https://api.example/orders')", "POST /orders"),
+        ("self.client.put(url='https://api.example/orders', **opts)", "PUT /orders"),
+        (
+            "requests.request('PATCH', url='https://api.example/orders')",
+            "PATCH /orders",
+        ),
+        (
+            "requests.request(url='https://api.example/orders', method='DELETE')",
+            "DELETE /orders",
+        ),
+    ],
+)
+def test_python_client_url_keyword(call, key):
+    [row] = extract_relations("client.py", call)
+    assert (row["role"], row["key"], row["scope"]) == ("client", key, "api.example")
+
+
+@pytest.mark.parametrize(
+    ("path", "text"),
+    [
+        ("client.py", "requests.get(url=endpoint)"),
+        ("client.py", "requests.get(url='/orders/' + order_id)"),
+        ("client.py", "requests.get(url=f'/orders/{order_id}')"),
+        ("client.py", "requests.get('/orders', url='/refunds')"),
+        ("client.py", "requests.get(*args, url='/orders')"),
+        ("client.py", "requests.get(url='/orders', url='/refunds')"),
+        ("client.py", "requests.get(params=dict(url='/orders'))"),
+        ("client.py", "requests.request('GET', '/orders', url='/refunds')"),
+        ("client.py", "requests.request(verb, url='/orders')"),
+        ("app.py", "app.get(url='/orders')"),
+        ("client.ts", "axios.get(url = '/orders')"),
+    ],
+)
+def test_url_keyword_is_never_guessed(path, text):
+    assert extract_relations(path, text) == []
+
+
 def test_rpc_qualified_paths_prevent_collisions_and_disclose_declarations():
     records = [
         *_rows(
