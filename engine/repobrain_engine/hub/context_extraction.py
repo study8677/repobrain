@@ -50,6 +50,10 @@ _RPC_LITERAL = {
     "call",
     "rpc",
 }
+_EVENT_SCOPES = ("namespace", "cluster", "broker")
+# HTTP records use "scope" for the host. Event records keep each field they name,
+# with an empty value when it is not a plain literal.
+SCOPE_FIELDS = ("scope", *_EVENT_SCOPES)
 _CALLS = (
     _EVENTS.keys()
     | _RPC_LITERAL
@@ -377,7 +381,7 @@ def _http(
     body: list[str],
     prefix: str | None,
     python: bool,
-) -> tuple[str, str, str] | None:
+) -> tuple[str, str, dict[str, str]] | None:
     method = name.upper()
     owner = receiver.lower()
     url = _literal(args[0])
@@ -460,12 +464,13 @@ def _http(
         return None
     if "@" in parts.netloc or any(c.isspace() for c in parts.path + parts.netloc):
         return None
-    return role, f"{method} {parts.path or '/'}", parts.netloc.lower()
+    host = parts.netloc.lower()
+    return role, f"{method} {parts.path or '/'}", {"scope": host} if host else {}
 
 
 def _event(
     name: str, receiver: str, args: list[list[str]], body: list[str]
-) -> tuple[str, str, str] | None:
+) -> tuple[str, str, dict[str, str]] | None:
     lower = name.lower()
     role = _EVENTS.get(lower)
     if lower == "send" and re.search(
@@ -484,17 +489,22 @@ def _event(
         topic = _literal(args[1])
     if not topic or not re.fullmatch(r"[\w./:-]+", topic):
         return None
-    scope = _field(body, "namespace", "cluster", "broker") or ""
-    if "://" in scope:
-        try:
-            parts = urlsplit(scope)
-        except ValueError:
-            return None
-        if not parts.netloc or "@" in parts.netloc:
-            return None
-        scope = parts.scheme + "://" + parts.netloc.lower() + parts.path
-    elif re.search(r"[@/?\s]", scope):
-        scope = ""
+    scope = {}
+    for field in _EVENT_SCOPES:
+        value = _field(body, field)
+        if value is None:
+            continue
+        if "://" in value:
+            try:
+                parts = urlsplit(value)
+            except ValueError:
+                return None
+            if not parts.netloc or "@" in parts.netloc:
+                return None
+            value = parts.scheme + "://" + parts.netloc.lower() + parts.path
+        elif re.search(r"[@/?\s]", value):
+            value = ""
+        scope[field] = value
     return role, topic, scope
 
 
@@ -689,20 +699,20 @@ def extract_relations(path: str, text: str) -> list[dict]:
         if rpc_stub:
             kind = "rpc"
             method = name[0].upper() + name[1:] if ext in {".java", ".kt"} else name
-            details = ("client", rpc_stub + "/" + method, "")
+            details = ("client", rpc_stub + "/" + method, {})
         elif name.lower() in _RPC_LITERAL:
             arg = args[1] if name == "Invoke" and len(args) > 1 else args[0]
             match = _RPC_PATH.fullmatch(_literal(arg))
             if match:
                 kind = "rpc"
-                details = ("client", match[1] + "/" + match[2], "")
+                details = ("client", match[1] + "/" + match[2], {})
         elif (
             name in ("GrpcMethod", "GrpcStreamMethod") and decorated and len(args) == 2
         ):
             key = _literal(args[0]) + "/" + _literal(args[1])
             if _RPC_PATH.fullmatch(key):
                 kind = "rpc"
-                details = ("server", key, "")
+                details = ("server", key, {})
         elif name.lower() in _EVENTS or name.lower() == "send":
             kind = "event"
             details = _event(name, receiver, args, body)
@@ -712,14 +722,13 @@ def extract_relations(path: str, text: str) -> list[dict]:
         if not details:
             continue
         role, key, scope = details
-        if redact_secrets(key) != key or redact_secrets(scope) != scope:
+        if any(redact_secrets(value) != value for value in (key, *scope.values())):
             continue
         record = dict(kind=kind, role=role, key=key, line=lines[i], end=lines[close])
         records.append(record)
         if decorated:
             record["_decorator"] = True
-        if scope:
-            record["scope"] = scope
+        record.update(scope)
         while js_bodies and i >= js_bodies[-1][1]:
             js_bodies.pop()
         if role in ("server", "subscriber") and not decorated and len(args) > 1:

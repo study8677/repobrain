@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
 
-from .context_extraction import extract_relations as extract_relations
+from .context_extraction import SCOPE_FIELDS, extract_relations as extract_relations
 
 
 def _group_key(row: dict) -> tuple[str, str]:
@@ -14,15 +14,22 @@ def _group_key(row: dict) -> tuple[str, str]:
 
 
 def _same_domain(source: dict, target: dict) -> bool:
-    if (
-        source.get("scope")
-        and target.get("scope")
-        and source["scope"] != target["scope"]
+    if any(
+        source.get(field) and target.get(field) and source[field] != target[field]
+        for field in SCOPE_FIELDS
     ):
         return False
     if source["kind"] == "rpc" and "." in source["key"] and "." in target["key"]:
         return source["key"] == target["key"]
     return True
+
+
+def _same_scope(source: dict, target: dict) -> bool:
+    """Whether every scope field given on either side is known and equal on both."""
+    fields = [field for field in SCOPE_FIELDS if field in source or field in target]
+    return bool(fields) and all(
+        source.get(field) and source[field] == target.get(field) for field in fields
+    )
 
 
 def _link(records: list[dict], i: int, j: int, count: int) -> dict:
@@ -34,7 +41,7 @@ def _link(records: list[dict], i: int, j: int, count: int) -> dict:
     if count > 1:
         confidence = "ambiguous"
         reason = f"{count} possible targets for this {kind} contract"
-    elif qualified or source.get("scope") and target.get("scope"):
+    elif qualified or _same_scope(source, target):
         confidence = "matched"
         reason = "Matching static contract and scope"
     else:
@@ -42,7 +49,7 @@ def _link(records: list[dict], i: int, j: int, count: int) -> dict:
         reason = {
             "http": "Same method and path; service routing unverified",
             "rpc": "Same service and method; RPC package unverified",
-            "event": "Same topic; broker and payload schema unverified",
+            "event": "Same topic; broker scope and payload schema unverified",
         }[kind]
     if target.get("declaration"):
         reason += " (declaration only)"
@@ -115,7 +122,11 @@ def scoped_links(
                     continue
                 if len(edges) >= limit:
                     return list(edges.values()), True
-                signature = source["kind"], source["key"], source.get("scope")
+                signature = (
+                    source["kind"],
+                    source["key"],
+                    *(source.get(field) for field in SCOPE_FIELDS),
+                )
                 if signature not in counts:
                     files = Counter(
                         (records[k]["repo"], records[k]["path"])

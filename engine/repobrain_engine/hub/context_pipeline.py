@@ -11,6 +11,7 @@ from pathlib import Path
 from ._utils import redact_secrets
 from .context_index import Checkout, load_checkout
 from .context_evidence import EvidenceSet, source_item
+from .context_extraction import SCOPE_FIELDS
 from .context_relations import scoped_links, impact_relations
 from .context_knowledge import Match, add_claims, add_test_locations, rank_claims
 from .context_response import Page, pack_task
@@ -212,8 +213,9 @@ def _collect(
         end = min(line + 6, max(r["end"] + 1, line + 1))
         item = source_item(checkouts[repo], path, start, end, r["role"])
         item["contract"] = r["key"]
-        if page and r.get("scope"):
-            item["scope"] = r["scope"]
+        scope = " ".join(r[field] for field in SCOPE_FIELDS if r.get(field))
+        if page and scope:
+            item["scope"] = scope
         if idx not in linked:
             item["gap"] = "No matching counterpart verified in selected scope"
         if r.get("symbol"):
