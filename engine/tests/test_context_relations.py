@@ -369,6 +369,55 @@ def test_url_keyword_is_never_guessed(path, text):
     assert extract_relations(path, text) == []
 
 
+@pytest.mark.parametrize("field_name", ["parcel", "package"])
+def test_proto_message_field_named_package_preserves_rpc_relations(field_name):
+    proto = f"""syntax = "proto3";
+package shipping.v1;
+
+message TrackRequest {{
+  string {field_name} = 1;
+}}
+
+message TrackResponse {{
+  string status = 1;
+}}
+
+service Shipping {{
+  rpc Track (TrackRequest) returns (TrackResponse);
+}}
+"""
+    extracted = extract_relations("shipping.proto", proto)
+    assert [(r["kind"], r["role"], r["key"], r["symbol"]) for r in extracted] == [
+        ("rpc", "server", "shipping.v1.Shipping/Track", "shipping.v1.Shipping.Track"),
+    ]
+    records = [
+        *_rows("cli", "main.py", "channel.unary_unary('/shipping.v1.Shipping/Track')"),
+        *_rows("srv", "shipping.proto", proto),
+    ]
+    links = link_relations(records)
+    assert [(e["source"], e["target"], e["confidence"]) for e in links] == [
+        (0, 1, "matched"),
+    ]
+    assert [r["index"] for r in impact_relations(records, links, [1])] == [0]
+
+
+def test_proto_message_field_named_package_without_file_package():
+    proto = """syntax = "proto3";
+
+message TrackRequest {
+  string package = 1;
+}
+
+service Shipping {
+  rpc Track (TrackRequest) returns (TrackResponse);
+}
+"""
+    extracted = extract_relations("shipping.proto", proto)
+    assert [(r["kind"], r["role"], r["key"], r["symbol"]) for r in extracted] == [
+        ("rpc", "server", "Shipping/Track", "Shipping.Track"),
+    ]
+
+
 def test_rpc_qualified_paths_prevent_collisions_and_disclose_declarations():
     records = [
         *_rows(
