@@ -538,6 +538,23 @@ def test_partial_identifier_does_not_mask_an_exact_call(tmp_path, commit_workspa
     assert paths.index("partial_only.py") > paths.index("notes.md")
 
 
+def test_dense_line_scores_the_strongest_occurrence(tmp_path, commit_workspace):
+    repo = tmp_path / "repo"
+    atomic_write_text(repo / "dense.js", "load;" * 2000 + "load()" + "\n")
+    atomic_write_text(repo / "weak.js", "# load()\n")
+    commit_workspace(repo)
+
+    # A budget big enough that the packer does not clip the dense row.
+    doc = query_context(repo, anchors=["load"], budget=100000)
+    paths = [row["path"] for row in doc["evidence"]]
+
+    # The call at the end of the dense line is its strongest hit, so the
+    # dense file must outrank the commented call (score 17). Scoring only the
+    # first occurrence would leave the dense line at 10 and lose.
+    assert paths[0] == "dense.js"
+    assert paths.index("weak.js") > 0
+
+
 def test_nonblank_task_without_usable_terms_suggests_exact_anchor(tmp_path, commit_workspace):
     repo = tmp_path / "repo"
     atomic_write_text(repo / "main.py", "ID = 1\ndef run(): return ID\n")

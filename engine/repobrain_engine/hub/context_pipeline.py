@@ -91,25 +91,37 @@ def _literal_hits(
             if files and (name, path) not in files:
                 continue
             for line, text in enumerate(lines, 1):
+                # Line-wide modifiers are shared by every occurrence: rescanning
+                # the prefix and re-slicing the suffix per hit was quadratic on
+                # dense lines (minified bundles).
+                definition = _DEFINITION.search(text)
+                header = bool(re.match(r"\s*(?:raise |except |@)", text))
+                demoted = text.lstrip().startswith(("#", "//", "import ", "from "))
+                test_file = "test" in path.lower() or path.endswith(".md")
                 best: tuple[int, re.Match[str]] | None = None
                 for found in needle.finditer(text):
                     # Score every occurrence: a partial identifier must not mask
                     # an exact call later on the same line.
-                    before = text[: found.start()]
                     score = 10
-                    if _DEFINITION.search(before) or re.match(
-                        r"\s*(?:raise |except |@)", text
-                    ):
+                    if (definition and definition.start() < found.start()) or header:
                         score += 35
-                    if text[found.end() :].lstrip().startswith(("(", "=", ":")):
+                    next_char = found.end()
+                    while next_char < len(text) and text[next_char].isspace():
+                        next_char += 1
+                    if next_char < len(text) and text[next_char] in "(:=":
                         score += 15
-                    if text.strip().startswith(("#", "//", "import ", "from ")):
+                    if demoted:
                         score -= 8
-                    if "test" in path.lower() or path.endswith(".md"):
+                    if test_file:
                         score -= 10
                     if re.fullmatch(r"[A-Za-z_]\w*", found.group()):
-                        if (before and (before[-1].isalnum() or before[-1] == "_")) or (
-                            found.end() < len(text) and re.match(r"\w", text[found.end()])
+                        start = found.start()
+                        if (
+                            start > 0
+                            and (text[start - 1].isalnum() or text[start - 1] == "_")
+                        ) or (
+                            found.end() < len(text)
+                            and (text[found.end()].isalnum() or text[found.end()] == "_")
                         ):
                             score -= 25
                     if best is None or score > best[0]:
