@@ -112,9 +112,12 @@ def run_git(
     cwd: Path | str,
     timeout: float | None = 15.0,
 ) -> subprocess.CompletedProcess[str]:
-    """Run a Git command with explicit UTF-8 decoding (safe on Windows)."""
+    """Run a Git command with explicit UTF-8 decoding (safe on Windows).
+
+    Non-ASCII paths come back as written, not as quoted octal escapes.
+    """
     return subprocess.run(
-        ["git", *args],
+        ["git", "-c", "core.quotePath=false", *args],
         cwd=str(cwd),
         stdin=subprocess.DEVNULL,
         capture_output=True,
