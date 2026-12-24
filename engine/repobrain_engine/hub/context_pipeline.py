@@ -103,7 +103,9 @@ def _literal_hits(
                     # Score every occurrence: a partial identifier must not mask
                     # an exact call later on the same line.
                     score = 10
-                    if (definition and definition.start() < found.start()) or header:
+                    # The keyword and its trailing whitespace must end before
+                    # the match: "port" inside "export" gets no bonus.
+                    if (definition and definition.end() <= found.start()) or header:
                         score += 35
                     next_char = found.end()
                     while next_char < len(text) and text[next_char].isspace():

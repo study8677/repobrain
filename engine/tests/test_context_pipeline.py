@@ -538,6 +538,22 @@ def test_partial_identifier_does_not_mask_an_exact_call(tmp_path, commit_workspa
     assert paths.index("partial_only.py") > paths.index("notes.md")
 
 
+def test_definition_keyword_must_fully_precede_the_match(tmp_path, commit_workspace):
+    repo = tmp_path / "repo"
+    atomic_write_text(repo / "exact.js", "connect(port);\n")
+    atomic_write_text(repo / "partial.js", 'export const name = "demo";\n')
+    commit_workspace(repo)
+
+    doc = query_context(repo, anchors=["port"])
+    paths = [row["path"] for row in doc["evidence"]]
+
+    # "port" inside "export" is a partial identifier and the definition
+    # keyword does not precede it, so it must keep its penalty (-15) and
+    # stay below the exact call (10).
+    assert paths[0] == "exact.js"
+    assert paths.index("partial.js") > 0
+
+
 def test_dense_line_scores_the_strongest_occurrence(tmp_path, commit_workspace):
     repo = tmp_path / "repo"
     atomic_write_text(repo / "dense.js", "load;" * 2000 + "load()" + "\n")
