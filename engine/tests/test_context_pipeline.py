@@ -507,6 +507,28 @@ def test_file_hint_accepts_leading_dot_slash_and_deduplicates(shop):
         query_context(shop, files=["unknown:./entry.ts"])
 
 
+def test_definition_bonus_requires_matching_declared_identifier(tmp_path, commit_workspace):
+    repo = tmp_path / "repo"
+    atomic_write_text(
+        repo / "ranking.js",
+        "const result = computeTotal(order)\n"
+        "function wrap() { return computeTotal(order); }\n"
+        "function computeTotal(order) {}\n"
+        "computeTotal(order)\n",
+    )
+    commit_workspace(repo)
+
+    doc = query_context(repo, anchors=["computeTotal"])
+    assert doc["evidence"]
+    assert doc["evidence"][0]["lines"][0] == 3
+    covered = {
+        line
+        for row in doc["evidence"]
+        for line in range(row["lines"][0], row["lines"][1] + 1)
+    }
+    assert covered == {1, 2, 3, 4}
+
+
 def test_prefix_anchor_does_not_demote_a_matching_definition(tmp_path, commit_workspace):
     repo = tmp_path / "repo"
     atomic_write_text(repo / "calls.py", "refund()\n")
