@@ -518,6 +518,32 @@ def test_prefix_anchor_does_not_demote_a_matching_definition(tmp_path, commit_wo
         assert [row["path"] for row in doc["evidence"]] == ["orders.py", "calls.py"]
 
 
+@pytest.mark.parametrize("schema", ["context.v1", "context.v2"])
+def test_repeated_task_words_count_as_one_inferred_term(tmp_path, commit_workspace, schema):
+    repo = tmp_path / "repo"
+    atomic_write_text(repo / "main.py", "def loadItems():\n    pass\n")
+    commit_workspace(repo)
+
+    doc = query_context(repo, task="loadItems " * 33, schema=schema)
+    assert [row["path"] for row in doc["evidence"]] == ["main.py"]
+
+
+def test_v1_anchor_limit_counts_distinct_inferred_terms(tmp_path, commit_workspace):
+    repo = tmp_path / "repo"
+    atomic_write_text(repo / "main.py", "def term_0():\n    pass\n")
+    commit_workspace(repo)
+    words = [f"term_{i}" for i in range(33)]
+
+    doc = query_context(repo, task=" ".join(words[:32] * 2))
+    assert [row["path"] for row in doc["evidence"]] == ["main.py"]
+
+    with pytest.raises(ValueError, match="at most 32"):
+        query_context(repo, task=" ".join(words))
+    # Explicit anchors keep their own limit, repeated or not.
+    with pytest.raises(ValueError, match="at most 32"):
+        query_context(repo, anchors=["term_0"] * 33)
+
+
 def test_nonblank_task_without_usable_terms_suggests_exact_anchor(tmp_path, commit_workspace):
     repo = tmp_path / "repo"
     atomic_write_text(repo / "main.py", "ID = 1\ndef run(): return ID\n")
