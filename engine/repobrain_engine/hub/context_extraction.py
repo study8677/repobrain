@@ -103,6 +103,19 @@ def _literal(tokens: list[str]) -> str:
     return value
 
 
+def _closing_bracket(tokens: list[str], start: int) -> int:
+    """Index of the bracket that closes the one at start, or the last index."""
+    depth = 0
+    for i in range(start, len(tokens)):
+        if tokens[i] in ("(", "[", "{"):
+            depth += 1
+        elif tokens[i] in (")", "]", "}"):
+            depth -= 1
+            if not depth:
+                return i
+    return len(tokens) - 1
+
+
 def _field(tokens: list[str], *keys: str) -> str | None:
     """Inspect outer arguments or a flat options object, never nested payloads.
 
@@ -113,12 +126,25 @@ def _field(tokens: list[str], *keys: str) -> str | None:
     depth = 0
     value = None
     for i, t in enumerate(tokens):
+        starts_entry = not depth and (not i or tokens[i - 1] == ",")
         if t in ("(", "[", "{"):
             depth += 1
         elif t in (")", "]", "}"):
             depth -= 1
-        if depth or i and tokens[i - 1] != ",":
+        if not starts_entry:
             continue
+        colon = i + 1
+        if t == "[":
+            # A computed key, ["method"]: "POST". A list argument has no colon.
+            close = _closing_bracket(tokens, i)
+            if tokens[close + 1 : close + 2] != [":"]:
+                continue
+            t = _literal(tokens[i + 1 : close])
+            if not t:
+                return ""  # a dynamic key can be any of the keys
+            colon = close + 1
+        elif t == "get" and tokens[i + 1 : i + 2] not in ([], [","], [":"], ["="]):
+            return ""  # a getter computes the value of its key
         if (
             tokens[i : i + 3] == [".", ".", "."]
             or t == "*"
@@ -127,9 +153,9 @@ def _field(tokens: list[str], *keys: str) -> str | None:
             return ""
         if t.strip("'\"") not in keys:
             continue
-        if value is not None or i + 1 >= len(tokens) or tokens[i + 1] not in ("=", ":"):
+        if value is not None or tokens[colon : colon + 1] not in (["="], [":"]):
             return ""
-        j = i + 2
+        j = colon + 1
         if j < len(tokens) and tokens[j] in ("[", "{"):
             if tokens[j + 2 : j + 3] not in (["]"], ["}"]):
                 return ""
