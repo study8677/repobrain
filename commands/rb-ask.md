@@ -59,7 +59,9 @@ rb-ask "Where does the cart reject a duplicate request?"
 
 A profile accepts `runner`, `model`, `command`, `output_mode`,
 `timeout_seconds` and `max_context_chars`; fields it leaves out keep their
-configured values. The last call above uses the unchanged defaults, and
+configured values, with one exception: a profile that selects `generic` must
+name its own `command`, because the workspace `RB_HOST_COMMAND` is not
+inherited for it. The last call above uses the unchanged defaults, and
 `rb-refresh` is never affected. The file is user-owned and holds no
 credentials: it only selects a local CLI you have already installed.
 
@@ -67,7 +69,8 @@ credentials: it only selects a local CLI you have already installed.
 `~/.config/repobrain/profiles.json`（用 `RB_RUNNER_PROFILES` 改路径）里定义命名
 profile，然后加 `--profile`。profile 支持 `runner`、`model`、`command`、
 `output_mode`、`timeout_seconds`、`max_context_chars`，没写的字段沿用原有配置；
-不带 `--profile` 的调用和 `rb-refresh` 都不受影响。
+例外是选了 `generic` 的 profile 必须自己写 `command`，不会沿用工作区的
+`RB_HOST_COMMAND`。不带 `--profile` 的调用和 `rb-refresh` 都不受影响。
 
 使用 Bash：
 
