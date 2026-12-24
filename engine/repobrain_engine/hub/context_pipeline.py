@@ -21,9 +21,18 @@ _LOCATION = tuple[str, str, int]
 _DEFINITION = re.compile(
     r"\b(def|function|class|func|interface|type|struct|enum|const|export)\s+"
 )
+_DECLARED_NAME = re.compile(r"[A-Za-z_]\w*")
 _STOP = set(
     "the and for from with this what where how does call called which find why are used that into".split()
 )
+
+
+def _declares_anchor(text: str, anchor: str) -> bool:
+    for match in _DEFINITION.finditer(text):
+        declared = _DECLARED_NAME.match(text, match.end())
+        if declared and declared.group().casefold() == anchor.casefold():
+            return True
+    return False
 
 
 class _InvalidMember(ValueError):
@@ -96,7 +105,7 @@ def _literal_hits(
                     continue
                 before = text[: found.start()]
                 score = 10
-                if _DEFINITION.search(before) or re.match(
+                if _declares_anchor(text, found.group()) or re.match(
                     r"\s*(?:raise |except |@)", text
                 ):
                     score += 35
