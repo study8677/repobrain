@@ -558,6 +558,56 @@ def test_generic_profile_without_command_is_rejected() -> None:
     assert "command" in str(excinfo.value)
 
 
+def test_generic_profile_must_name_its_own_command() -> None:
+    """A generic profile cannot borrow the workspace command."""
+
+    from repobrain_engine.config import Settings
+    from repobrain_engine.hub.runner_profiles import (
+        settings_with_profile,
+        validate_profile_settings,
+    )
+
+    base = Settings(PROJECT_ROOT="/tmp/profile-validate")
+    base.RB_HOST_RUNNER = "codex"
+    base.RB_HOST_COMMAND = "workspace-cli --prompt {prompt_file}"
+    profile = RunnerProfile(name="agy", values={"runner": "generic"})
+    resolved = settings_with_profile(profile, base)
+
+    with pytest.raises(RunnerProfileError) as excinfo:
+        validate_profile_settings(profile, resolved)
+
+    message = str(excinfo.value)
+    assert "agy" in message
+    assert "not inherited" in message
+
+
+def test_generic_profile_with_a_workspace_command_never_runs_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A populated workspace command is not a substitute for the profile's own."""
+
+    from repobrain_engine import _cli_entry
+    from repobrain_engine.config import reset_settings
+
+    path = _write_profiles(tmp_path, {"agy": {"runner": "generic"}})
+    monkeypatch.setenv(PROFILES_PATH_ENV, str(path))
+    monkeypatch.setenv("RB_HOST_RUNNER", "generic")
+    monkeypatch.setenv("RB_HOST_COMMAND", "workspace-cli --prompt {prompt_file}")
+    reset_settings()
+    calls = _record_backends(monkeypatch)
+
+    with pytest.raises(SystemExit) as excinfo:
+        _cli_entry.ask_main(
+            ["Where is auth?", "--profile", "agy", "--workspace", str(tmp_path)]
+        )
+
+    assert excinfo.value.code == 1
+    assert calls == []
+    message = capsys.readouterr().err
+    assert "agy" in message
+    assert "not inherited" in message
+
+
 def test_incomplete_profile_returns_an_error_without_calling_a_backend(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -585,6 +635,26 @@ def test_incomplete_profile_returns_an_error_without_calling_a_backend(
     message = capsys.readouterr().err
     assert "codex" in message
     assert "runner" in message
+
+
+def test_unprofiled_call_keeps_the_workspace_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a profile the workspace command is still what runs."""
+
+    from repobrain_engine import _cli_entry
+    from repobrain_engine.config import reset_settings
+
+    monkeypatch.setenv(PROFILES_PATH_ENV, str(tmp_path / "unused.json"))
+    monkeypatch.setenv("RB_HOST_RUNNER", "generic")
+    monkeypatch.setenv("RB_HOST_COMMAND", "workspace-cli --prompt {prompt_file}")
+    reset_settings()
+    seen = _capture_ask_settings(monkeypatch)
+
+    _cli_entry.ask_main(["Where is auth?", "--workspace", str(tmp_path)])
+
+    assert seen[0]["runner"] == "generic"
+    assert seen[0]["command"] == "workspace-cli --prompt {prompt_file}"
 
 
 def test_unprofiled_call_still_uses_the_configured_backend(
