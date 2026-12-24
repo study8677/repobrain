@@ -26,6 +26,10 @@ if TYPE_CHECKING:
     from repobrain_engine.hub.host_runner import HostRunnerModel
 
 
+# Sent when a custom endpoint is configured without a key.
+_NO_API_KEY = "no-key-required"
+
+
 def create_model(settings: "Settings") -> "Model | HostRunnerModel":
     """Bind credentials and endpoint to this operation, including on failover."""
     from repobrain_engine.hub._providers import current_provider_override
@@ -34,10 +38,20 @@ def create_model(settings: "Settings") -> "Model | HostRunnerModel":
     if override is not None or settings.OPENAI_BASE_URL:
         from agents.extensions.models.litellm_model import LitellmModel
 
+        custom_base_url = override.base_url if override else settings.OPENAI_BASE_URL
+        api_key = (override.api_key if override else settings.OPENAI_API_KEY) or None
+        if api_key is None and custom_base_url:
+            # The OpenAI client refuses to send a request without a key, so a
+            # blank key ("Leave blank if not required") failed with "Missing
+            # credentials" before reaching a keyless server such as Ollama or
+            # vLLM. Such servers ignore the value; one that needs a key still
+            # rejects the request.
+            api_key = _NO_API_KEY
+
         return LitellmModel(
             model=f"openai/{override.model if override else settings.OPENAI_MODEL}",
-            base_url=(override.base_url or "https://api.openai.com/v1") if override else settings.OPENAI_BASE_URL,
-            api_key=(override.api_key if override else settings.OPENAI_API_KEY) or None,
+            base_url=custom_base_url or "https://api.openai.com/v1",
+            api_key=api_key,
         )
 
     if settings.OPENAI_API_KEY:
