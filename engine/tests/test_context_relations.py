@@ -600,6 +600,22 @@ def health(): pass
 """,
             ["GET /health"],
         ),
+        # #4: literal path= + dynamic rule= -> must return []
+        (
+            "api.py",
+            """@app.route(path='/orders', rule=dynamic_rule, methods=['POST'])
+def create_order(): pass
+""",
+            [],
+        ),
+        # #5: dynamic path= + literal rule= -> must return []
+        (
+            "api.py",
+            """@app.route(path=dynamic_path, rule='/orders', methods=['POST'])
+def create_order(): pass
+""",
+            [],
+        ),
         (
             "api.py",
             """@app.route(rule='/orders', methods=['POST'])
