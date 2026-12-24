@@ -10,7 +10,7 @@ import pytest
 from repobrain_engine import _cli_entry
 from repobrain_engine.hub import context_index
 from repobrain_engine.hub._utils import run_git
-from repobrain_engine.hub.context_pipeline import _pack, _size, query_context
+from repobrain_engine.hub.context_pipeline import _pack, _size, _terms, query_context
 from repobrain_engine.hub.project_scope import resolve_scope
 from repobrain_engine.hub.project_pipeline import (
     project_status,
@@ -1109,3 +1109,11 @@ def test_ripgrep_literal_search_on_eligible_checkout_files(tmp_path, commit_work
             actual = {p.removeprefix("./") for p in result.stdout.split("\0") if p}
             assert actual == eligible_paths
             assert actual - set(checkout.matches) == {"tracked.py"}
+
+def test_repeated_task_terms_count_once_before_the_anchor_limit():
+    assert _terms("loadItems " * 33, []) == ["loadItems"]
+    assert _terms("loadItems " * 33, [], bounded_task=True) == ["loadItems"]
+
+    with pytest.raises(ValueError) as raised:
+        _terms(" ".join(f"symbol{n}" for n in range(33)), [])
+    assert "at most 32" in str(raised.value)
