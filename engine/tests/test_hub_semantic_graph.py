@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from repobrain_engine.hub.knowledge_graph import build_knowledge_graph
+from repobrain_engine.hub.language_adapters.go_adapter import GoLanguageAdapter
 from repobrain_engine.hub.module_grouping import build_file_dependency_graph, group_files, load_module_files
 from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
 from repobrain_engine.hub.scanner import full_scan
@@ -461,6 +462,72 @@ def test_javascript_adapter_extracts_commonjs_and_export_symbols(tmp_path: Path)
         "App": "class",
         "VERSION": "constant",
     }
+
+
+def test_typescript_adapter_reads_generators_and_every_base(tmp_path: Path) -> None:
+    """Heritage clauses are split into single bases, also after generic parameters."""
+    path = tmp_path / "shapes.ts"
+    _write_text(
+        path,
+        (
+            "export class Circle extends Shape implements Drawable, Sized<A, B> {\n}\n"
+            "class Point implements Drawable {\n}\n"
+            "export class Box<T extends Record<string, () => void>> extends Base<T> {\n}\n"
+            "export interface Tree<T extends Node<T>> extends Base<T>, Sized {\n}\n"
+            "class View extends React.Component<{ title: string }> implements Drawable {\n}\n"
+            "class Pick extends Base<T extends Foo ? A : B> implements Sized {\n}\n"
+            "class Mixed extends mix({ a: 1 }, B), extendsLike.Base {\n}\n"
+            "class Long extends React.Component<{\n  title: string;\n}> {\n}\n"
+            "export interface Price$ extends Money {\n}\n"
+            "class Line$ extends Order$ implements Row$ {\n}\n"
+            "class $ extends extends$ {\n}\n"
+            "class Plain {\n}\n"
+            "export default class extends Shape {\n}\n"
+            "export function* walk(tree: Tree) {\n}\n"
+            "export async function* stream<T>() {\n}\n"
+            "function *list() {\n}\n"
+            "function*each() {\n}\n"
+            "function$(1);\n"
+            "function$helper(x);\n"
+            "class Last extends$ {\n}\n"
+        ),
+    )
+
+    semantics = analyze_source_file(tmp_path, path)
+
+    assert [(symbol.kind, symbol.name, symbol.bases) for symbol in semantics.symbols] == [
+        ("class", "Circle", ["Shape", "Drawable", "Sized<A, B>"]),
+        ("class", "Point", ["Drawable"]),
+        ("class", "Box", ["Base<T>"]),
+        ("interface", "Tree", ["Base<T>", "Sized"]),
+        ("class", "View", ["React.Component<{ title: string }>", "Drawable"]),
+        ("class", "Pick", ["Base<T extends Foo ? A : B>", "Sized"]),
+        ("class", "Mixed", ["mix({ a: 1 }, B)", "extendsLike.Base"]),
+        ("class", "Long", ["React.Component"]),
+        ("interface", "Price$", ["Money"]),
+        ("class", "Line$", ["Order$", "Row$"]),
+        ("class", "$", ["extends$"]),
+        ("class", "Plain", []),
+        ("function", "walk", []),
+        ("function", "stream", []),
+        ("function", "list", []),
+        ("function", "each", []),
+        ("class", "Last", []),
+    ]
+
+
+def test_typescript_adapter_keeps_names_that_end_in_a_dollar_sign(tmp_path: Path) -> None:
+    """Types, enums and constants keep a trailing "$" as well."""
+    path = tmp_path / "names.ts"
+    _write_text(
+        path,
+        "export type Id$ = string;\nexport enum Kind$ { A }\nexport const enum Flag$ { A }\n"
+        "export const total$ = 1;\n",
+    )
+
+    names = [symbol.name for symbol in analyze_source_file(tmp_path, path).symbols]
+
+    assert names == ["Id$", "Kind$", "Flag$", "total$"]
 
 
 def test_typescript_adapter_ignores_import_like_text_inside_strings(
@@ -1022,6 +1089,71 @@ def _write_text(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
 
 
+def test_python_adapter_keeps_whole_signatures(tmp_path: Path) -> None:
+    """A definition that spans several lines keeps its parameters and return type."""
+    path = tmp_path / "jobs.py"
+    _write_text(
+        path,
+        (
+            "def run(\n    name: str,  # :)\n    sep: str = \"):\",\n    key=lambda x: x,\n"
+            ") -> dict[str, int]:\n    return {}\n\n"
+            "def short(a: int) -> int: return a\n\n"
+            "class Job(\n    Base,\n):\n"
+            "    async def wait(\n        self,\n        seconds: float,\n    ) -> None:\n        pass\n"
+        ),
+    )
+
+    semantics = analyze_source_file(tmp_path, path)
+
+    run = 'def run(\n    name: str,  # :)\n    sep: str = "):",\n    key=lambda x: x,\n) -> dict[str, int]:'
+    assert [symbol.signature for symbol in semantics.symbols] == [
+        run,
+        "def short(a: int) -> int: return a",
+        "class Job(\n    Base,\n):",
+    ]
+    assert run in semantics.signature_summary
+    assert (
+        "    async def wait(\n        self,\n        seconds: float,\n    ) -> None:"
+        in semantics.signature_summary
+    )
+
+
+@pytest.mark.parametrize("separator", ["\x0b", "\x0c", "\x1c", "\x85", "\u2028", "\u2029"])
+def test_python_adapter_splits_lines_like_the_parser(tmp_path: Path, separator: str) -> None:
+    """Characters that only str.splitlines treats as line breaks must not shift signatures."""
+    path = tmp_path / "text.py"
+    _write_text(
+        path,
+        (
+            f'TEXT = """a{separator}b\n"""\n\n'
+            f'def split(sep="{separator}"):\n    return sep\n\n'
+            "class Page:\n    def number(self) -> int:\n        return 1\n"
+        ),
+    )
+
+    semantics = analyze_source_file(tmp_path, path)
+
+    assert [symbol.signature for symbol in semantics.symbols] == [
+        f'def split(sep="{separator}"):',
+        "class Page:",
+    ]
+    assert "    def number(self) -> int:" in semantics.signature_summary
+
+
+def test_python_adapter_keeps_a_lambda_in_the_return_annotation(tmp_path: Path) -> None:
+    """The colon of a lambda does not end the signature."""
+    path = tmp_path / "annotations.py"
+    nested = "def nested() -> lambda x=lambda: 1: (\n    x\n):"
+    _write_text(path, f"def f(x) -> lambda y: (\n    y\n):\n    pass\n\n{nested}\n    pass\n")
+
+    semantics = analyze_source_file(tmp_path, path)
+
+    assert [symbol.signature for symbol in semantics.symbols] == [
+        "def f(x) -> lambda y: (\n    y\n):",
+        nested,
+    ]
+
+
 def test_typescript_adapter_preserves_nested_test_target_paths(tmp_path: Path) -> None:
     """Removing __tests__ must keep nested subdirectories in inferred target paths."""
     from repobrain_engine.hub.language_adapters.typescript_adapter import TypeScriptLanguageAdapter
@@ -1051,3 +1183,56 @@ def test_typescript_adapter_preserves_nested_test_target_paths(tmp_path: Path) -
         _write_text(file_path, content)
         record = adapter.analyze(workspace, file_path, rel_path, content)
         assert record.test_targets == expected, f"{rel_path}: {record.test_targets!r} != {expected!r}"
+
+
+def test_go_adapter_indexes_grouped_type_declarations(tmp_path: Path) -> None:
+    """Types inside ``type ( ... )`` are indexed, their fields and methods are not."""
+    content = """package demo
+
+type ( // grouped
+\tUser struct {
+\t\tID int
+\t}
+\tRepo interface {
+\t\tGet(id int) User
+\t}
+\tID = int
+)
+
+type Plain struct{}
+"""
+    path = tmp_path / "demo.go"
+    path.write_text(content, encoding="utf-8")
+
+    semantics = GoLanguageAdapter().analyze(tmp_path, path, "demo.go", content)
+
+    assert [(s.name, s.kind, s.line) for s in semantics.symbols] == [
+        ("User", "struct", 4),
+        ("Repo", "interface", 7),
+        ("ID", "type", 10),
+        ("Plain", "struct", 13),
+    ]
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        "type (User struct{ ID int; Age int }; Repo interface{ Get(); Put() })",
+        "type (\n\tUser struct{}; Repo interface{}\n)",
+        "type (User struct{}\n\tRepo interface{})",
+        "type (User struct{}; /* a; b) */ Repo interface{};)",
+    ],
+)
+def test_go_adapter_splits_grouped_types_on_semicolons(tmp_path: Path, block: str) -> None:
+    """Grouped types sharing a line are all indexed, nested members are not."""
+    content = f"package demo\n\n{block}\n\ntype Plain struct{{}}\n"
+    path = tmp_path / "demo.go"
+    path.write_text(content, encoding="utf-8")
+
+    semantics = GoLanguageAdapter().analyze(tmp_path, path, "demo.go", content)
+
+    assert [(s.name, s.kind) for s in semantics.symbols] == [
+        ("User", "struct"),
+        ("Repo", "interface"),
+        ("Plain", "struct"),
+    ]

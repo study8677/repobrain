@@ -9,6 +9,7 @@ import pytest
 
 from repobrain_engine import config
 from repobrain_engine.hub import agents as backend, ask_pipeline as ask, host_runner
+from repobrain_engine.hub.ask_evidence import _citations, _ground_sources
 from repobrain_engine.hub.ask_result import AnswerResult
 from repobrain_engine.hub.storage import atomic_write_text, knowledge_root
 
@@ -141,6 +142,52 @@ async def test_untrusted_inline_citation_cannot_override_current_evidence(
     assert "phantom.py:123" not in str(answer)
     assert not answer.sources
     assert any("unverified" in note for note in answer.limitations)
+
+
+@pytest.mark.parametrize("expression", [
+    "matrix[0][1]",
+    "matrix[0][90]",
+    "`matrix[0][1][90]`",
+    "`matrix[0][90]`",
+])
+def test_nested_numeric_indexes_are_not_citations(packet, expression):
+    result = _ground_sources(
+        AnswerResult(f"Use {expression}. See [0]."), _citations(packet["evidence"]), []
+    )
+    assert result.answer == f"Use {expression}. See api:main.py:1-3."
+    assert result.sources == ["api:main.py:1-3"]
+    assert not result.limitations
+
+
+def test_adjacent_inline_citations_and_unsupported_reference(packet):
+    result = _ground_sources(
+        AnswerResult("See [0][1] and [90]."), _citations(packet["evidence"]), []
+    )
+    assert result.answer == "See api:main.py:1-3jobs:main.py:1-1 and [unverified citation]."
+    assert result.sources == ["api:main.py:1-3", "jobs:main.py:1-1"]
+    assert any("outside the supplied evidence" in note for note in result.limitations)
+
+
+@pytest.mark.parametrize(
+    ("reference", "rendered", "sources", "unverified"),
+    [
+        ("参考[0][1]", "参考api:main.py:1-3jobs:main.py:1-1",
+         ["api:main.py:1-3", "jobs:main.py:1-1"], False),
+        ("参考[0][90]", "参考api:main.py:1-3[unverified citation]",
+         ["api:main.py:1-3"], True),
+    ],
+)
+def test_non_ascii_prose_adjacent_inline_citations(
+    packet, reference, rendered, sources, unverified
+):
+    result = _ground_sources(
+        AnswerResult(reference), _citations(packet["evidence"]), []
+    )
+    assert result.answer == rendered
+    assert result.sources == sources
+    assert bool(result.limitations) == unverified
+    if unverified:
+        assert any("outside the supplied evidence" in note for note in result.limitations)
 
 
 @pytest.mark.asyncio

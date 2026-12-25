@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import ast
+import re
+import tokenize
 from pathlib import Path
 
 from repobrain_engine.hub.language_adapters.base import FileSemantics, SymbolDef
@@ -64,7 +66,7 @@ class PythonLanguageAdapter:
         imports: list[str] = []
         symbols: list[SymbolDef] = []
         entrypoints: list[str] = []
-        source_lines = content.splitlines()
+        source_lines = self._source_lines(content)
 
         for node in ast.iter_child_nodes(tree):
             if isinstance(node, ast.ImportFrom):
@@ -82,7 +84,7 @@ class PythonLanguageAdapter:
                         kind="function",
                         qualified_name=node.name,
                         line=getattr(node, "lineno", None),
-                        signature=self._line_at(source_lines, getattr(node, "lineno", 1)),
+                        signature=self._signature(source_lines, node),
                         is_entrypoint=is_entrypoint,
                     )
                 )
@@ -96,7 +98,7 @@ class PythonLanguageAdapter:
                         kind="class",
                         qualified_name=node.name,
                         line=getattr(node, "lineno", None),
-                        signature=self._line_at(source_lines, getattr(node, "lineno", 1)),
+                        signature=self._signature(source_lines, node),
                         bases=bases,
                     )
                 )
@@ -195,22 +197,22 @@ class PythonLanguageAdapter:
     ) -> str:
         """Build a compact signature summary preserving prior Python behavior."""
         lines: list[str] = [f"# Signatures from {rel_path}\n"]
-        source_lines = content.splitlines()
+        source_lines = self._source_lines(content)
 
         for node in ast.iter_child_nodes(tree):
             if isinstance(node, ast.ClassDef):
-                lines.append(self._line_at(source_lines, getattr(node, "lineno", 1)) or f"class {node.name}:")
+                lines.append(self._signature(source_lines, node) or f"class {node.name}:")
                 doc = ast.get_docstring(node)
                 if doc:
                     lines.append(f'    """{doc.splitlines()[0].strip()}"""')
                 for item in ast.iter_child_nodes(node):
                     if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        method_sig = self._line_at(source_lines, getattr(item, "lineno", 1))
+                        method_sig = self._signature(source_lines, item)
                         if method_sig:
                             lines.append(f"    {method_sig.strip()}")
                 lines.append("")
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                func_sig = self._line_at(source_lines, getattr(node, "lineno", 1))
+                func_sig = self._signature(source_lines, node)
                 if func_sig:
                     lines.append(func_sig)
                 doc = ast.get_docstring(node)
@@ -226,11 +228,38 @@ class PythonLanguageAdapter:
         lines = content.splitlines()[:100]
         return f"# Signatures from {rel_path}\n\n" + "\n".join(lines)
 
-    def _line_at(self, lines: list[str], line_no: int) -> str:
-        """Return a line by 1-based number or an empty string."""
-        if 1 <= line_no <= len(lines):
-            return lines[line_no - 1]
-        return ""
+    def _source_lines(self, content: str) -> list[str]:
+        """Split where the Python parser does, so that ``node.lineno`` stays aligned.
+
+        ``str.splitlines`` also splits on form feeds and Unicode line separators.
+        """
+        return re.split(r"\r\n|\r|\n", content)
+
+    def _signature(
+        self,
+        lines: list[str],
+        node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef,
+    ) -> str:
+        """Return a definition's source up to the line whose colon ends its header."""
+        start = node.lineno - 1
+        depth = 0
+        lambdas = 0
+        source = (f"{line}\n" for line in lines[start:])
+        for token in tokenize.generate_tokens(lambda: next(source, "")):
+            if token.string == "lambda" and depth == 0:
+                lambdas += 1
+            if token.type != tokenize.OP:
+                continue
+            if token.string in "([{":
+                depth += 1
+            elif token.string in ")]}":
+                depth -= 1
+            elif token.string == ":" and depth == 0:
+                if lambdas:  # A lambda in the return annotation has its own colon.
+                    lambdas -= 1
+                    continue
+                return "\n".join(lines[start : start + token.start[0]])
+        return lines[start]
 
     def _dedupe(self, values: list[str]) -> list[str]:
         """Deduplicate strings while preserving order."""

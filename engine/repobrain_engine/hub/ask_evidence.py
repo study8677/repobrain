@@ -33,8 +33,12 @@ _INSTRUCTIONS = (
 
 # The source array is authoritative. Also handle conventional Markdown
 # citations in model prose so an invented location cannot look like a source.
+# Match the citation lookbehind: only ASCII identifier-attached index chains
+# are exempt from grounding adjacent citations.
 _INLINE_CITATION = re.compile(
-    r"(?<![A-Za-z_0-9])\[(\d+)\]|(?<![\w./-])(?:[\w.-]{1,128}:)?"
+    r"(?<![A-Za-z_0-9])\[(\d+)\]|"
+    r"(?P<indexing>(?<![A-Za-z_0-9])[A-Za-z_0-9]+(?:\[\d+\]){2,})|"
+    r"(?<![\w./-])(?:[\w.-]{1,128}:)?"
     r"[\w./-]{1,1024}\.[\w]{1,20}(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)"
 )
 
@@ -75,7 +79,7 @@ def _ground_sources(
     gaps: list[str],
 ) -> AnswerResult:
     """Resolve references in supplied evidence only. Keep gaps even if the model omits them."""
-    sources = []
+    sources: dict[str, None] = {}
     unsupported = False
 
     def resolve(value: str) -> str | None:
@@ -83,14 +87,16 @@ def _ground_sources(
         location = references.get(value)
         if location is None:
             unsupported = True
-        elif location not in sources:
-            sources.append(location)
+        else:
+            sources[location] = None
         return location
 
     for source in answer.sources:
         resolve(source)
 
     def inline(match: re.Match) -> str:
+        if match.group("indexing"):
+            return match.group()
         location = resolve(match.group(1) or match.group())
         return location if location else "[unverified citation]"
 
@@ -99,7 +105,7 @@ def _ground_sources(
         gaps.append("A generated citation was outside the supplied evidence and was omitted.")
     if not sources:
         gaps.append("No matching source was cited. The generated explanation is unverified.")
-    return AnswerResult(body, sources, answer.limitations).with_limitations(gaps)
+    return AnswerResult(body, list(sources), answer.limitations).with_limitations(gaps)
 
 
 async def _evidence_reply(settings: Settings, question: str, context: str) -> AnswerResult:
