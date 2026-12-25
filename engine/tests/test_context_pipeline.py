@@ -554,6 +554,85 @@ def test_definition_ranks_above_calls_beside_another_declaration(
     assert [row["path"] for row in doc["evidence"]] == [path, *calls]
 
 
+def test_partial_identifier_does_not_mask_an_exact_call(tmp_path, commit_workspace):
+    repo = tmp_path / "repo"
+    atomic_write_text(repo / "payload_call.py", "payload = load()\n")
+    atomic_write_text(repo / "plain_call.py", "data = load()\n")
+    atomic_write_text(repo / "notes.md", "# load()\n")
+    atomic_write_text(repo / "partial_only.py", "print(payload)\n")
+    commit_workspace(repo)
+
+    doc = query_context(repo, anchors=["load"])
+    paths = [row["path"] for row in doc["evidence"]]
+
+    # The "load" inside "payload" is a partial identifier; the real call later
+    # on the same line must still rank like the unshadowed call, above the
+    # comment. A line with only the partial identifier keeps its penalty.
+    assert set(paths[:2]) == {"payload_call.py", "plain_call.py"}
+    assert paths.index("notes.md") > 1
+    assert "partial_only.py" in paths
+    assert paths.index("partial_only.py") > paths.index("notes.md")
+
+
+def test_definition_keyword_must_fully_precede_the_match(tmp_path, commit_workspace):
+    repo = tmp_path / "repo"
+    atomic_write_text(repo / "exact.js", "connect(port);\n")
+    atomic_write_text(repo / "partial.js", 'export const name = "demo";\n')
+    commit_workspace(repo)
+
+    doc = query_context(repo, anchors=["port"])
+    paths = [row["path"] for row in doc["evidence"]]
+
+    # "port" inside "export" is a partial identifier and the definition
+    # keyword does not precede it, so it must keep its penalty (-15) and
+    # stay below the exact call (10).
+    assert paths[0] == "exact.js"
+    assert paths.index("partial.js") > 0
+
+
+def test_dense_line_scores_the_strongest_occurrence(tmp_path, commit_workspace):
+    repo = tmp_path / "repo"
+    atomic_write_text(repo / "dense.js", "load;" * 2000 + "load()" + "\n")
+    atomic_write_text(repo / "weak.js", "# load()\n")
+    commit_workspace(repo)
+
+    # A budget big enough that the packer does not clip the dense row.
+    doc = query_context(repo, anchors=["load"], budget=100000)
+    paths = [row["path"] for row in doc["evidence"]]
+
+    # The call at the end of the dense line is its strongest hit, so the
+    # dense file must outrank the commented call (score 17). Scoring only the
+    # first occurrence would leave the dense line at 10 and lose.
+    assert paths[0] == "dense.js"
+    assert paths.index("weak.js") > 0
+
+
+@pytest.mark.parametrize("schema", ["context.v1", "context.v2"])
+def test_repeated_task_words_count_as_one_inferred_term(tmp_path, commit_workspace, schema):
+    repo = tmp_path / "repo"
+    atomic_write_text(repo / "main.py", "def loadItems():\n    pass\n")
+    commit_workspace(repo)
+
+    doc = query_context(repo, task="loadItems " * 33, schema=schema)
+    assert [row["path"] for row in doc["evidence"]] == ["main.py"]
+
+
+def test_v1_anchor_limit_counts_distinct_inferred_terms(tmp_path, commit_workspace):
+    repo = tmp_path / "repo"
+    atomic_write_text(repo / "main.py", "def term_0():\n    pass\n")
+    commit_workspace(repo)
+    words = [f"term_{i}" for i in range(33)]
+
+    doc = query_context(repo, task=" ".join(words[:32] * 2))
+    assert [row["path"] for row in doc["evidence"]] == ["main.py"]
+
+    with pytest.raises(ValueError, match="at most 32"):
+        query_context(repo, task=" ".join(words))
+    # Explicit anchors keep their own limit, repeated or not.
+    with pytest.raises(ValueError, match="at most 32"):
+        query_context(repo, anchors=["term_0"] * 33)
+
+
 def test_nonblank_task_without_usable_terms_suggests_exact_anchor(tmp_path, commit_workspace):
     repo = tmp_path / "repo"
     atomic_write_text(repo / "main.py", "ID = 1\ndef run(): return ID\n")

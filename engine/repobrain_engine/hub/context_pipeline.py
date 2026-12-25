@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+from bisect import bisect_right
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -18,28 +19,30 @@ from .project_scope import resolve_scope
 from .context_packing import _pack, _size as _size
 
 _LOCATION = tuple[str, str, int]
-# Matches the text before an anchor only when the anchor is in the declared
-# name, not when it is used later on the same line as another declaration.
-_DEFINITION = re.compile(
-    r"""\b(?:
-        (?:def|function|class|func|interface|type|struct|enum|const|export)\s+\w*
-      | function\s*\*\s*\w*
-      | func\s*\([^()]*\)\s*\w*                        # Go method receiver
-      | (?:const|export)\s+(?!default\b)[\w<>]+(?:::[\w<>]+)*[\s*&]+\w*  # const int X, export let x
-    )$""",
-    re.X,
+# Each pattern captures a name that a line declares. They are lookaheads, so that
+# "export function name" is also read from "function".
+_DECLARED_NAME = tuple(
+    map(
+        re.compile,
+        (
+            r"\b(?=(?:def|function|class|func|interface|type|struct|enum|const|export)"
+            r"\s+(\w*))",
+            r"\b(?=function\s*\*\s*(\w*))",
+            # Go method receiver: func (s *Store) name
+            r"\b(?=func\s*\([^()]*\)\s*(\w*))",
+            # const int name, export let name
+            r"\b(?=(?:const|export)\s+(?!default\b)[\w<>]+(?:::[\w<>]+)*[\s*&]+(\w*))",
+        ),
+    )
 )
-# The same for a name listed in braces: const { a = 1, x } = y, export { x }.
-# Commas inside a call do not separate names, and a default value after "=" is
-# an expression, not a declared name.
+# const { a, key: name, other = fallback(b, c) } = data, export { a as name }.
+# The last word before "=", "," or "}" is the declared name. A default value is
+# an expression, and commas inside a call there do not separate names.
+_NAME_LIST = re.compile(r"\b(?:const|export|type)\s*\{")
 _LISTED_NAME = re.compile(
-    r"""\b(?:const|export|type)\s*\{
-        (?:(?:[^{}()\[\],]|\([^()]*\))*,)*
-        [^{}()\[\],=]*$""",
-    re.X,
+    r"[^{}()\[\],=]*(?<!\w)(\w+)\s*(?=[=,}]|$)"
+    r"(?:=(?:[^{}()\[\],]|\([^()]*\))*)?(,)?"
 )
-# const { x: y } and export { x as y } declare y.
-_RENAMED = re.compile(r"\w*(?:\s*:|\s+as\b)")
 _STOP = set(
     "the and for from with this what where how does call called which find why are used that into".split()
 )
@@ -63,6 +66,9 @@ def _terms(task: str, anchors: list[str], *, bounded_task: bool = False) -> list
             # The full question still participates in model-knowledge ranking.
             # Keep the number of literal git grep arguments bounded.
             terms = list(dict.fromkeys(s[:256] for s in terms))[:32]
+        else:
+            # The anchor limit below counts a repeated word once.
+            terms = list(dict.fromkeys(terms))
     if len(terms) > 32 or any(
         not s or len(s) > 256 or any(c in s for c in "\n\r\0") for s in terms
     ):
@@ -89,6 +95,17 @@ def _file_keys(files: list[str], scope: dict[str, Path]) -> set[tuple[str, str]]
     return selected
 
 
+def _declared_names(text: str) -> list[tuple[int, int]]:
+    """Sorted spans of the names that *text* declares, not those it only uses."""
+    spans = {found.span(1) for name in _DECLARED_NAME for found in name.finditer(text)}
+    for names in _NAME_LIST.finditer(text):
+        listed = _LISTED_NAME.match(text, names.end())
+        while listed:
+            spans.add(listed.span(1))
+            listed = listed[2] and _LISTED_NAME.match(text, listed.end())
+    return sorted(spans)
+
+
 def _literal_hits(
     checkouts: dict[str, Checkout], terms: list[str], files: set[tuple[str, str]]
 ) -> list[tuple[int, _LOCATION]]:
@@ -110,28 +127,51 @@ def _literal_hits(
             if files and (name, path) not in files:
                 continue
             for line, text in enumerate(lines, 1):
-                found = needle.search(text)
-                if not found:
+                # Line-wide modifiers are shared by every occurrence: rescanning
+                # the prefix and re-slicing the suffix per hit was quadratic on
+                # dense lines (minified bundles).
+                if not needle.search(text):
                     continue
-                before = text[: found.start()]
-                score = 10
-                declared = _DEFINITION.search(before) or (
-                    _LISTED_NAME.search(before)
-                    and not _RENAMED.match(text, found.end())
-                )
-                if declared or re.match(r"\s*(?:raise |except |@)", text):
-                    score += 35
-                if text[found.end() :].lstrip().startswith(("(", "=", ":")):
-                    score += 15
-                if text.strip().startswith(("#", "//", "import ", "from ")):
-                    score -= 8
-                if "test" in path.lower() or path.endswith(".md"):
-                    score -= 10
-                if re.fullmatch(r"[A-Za-z_]\w*", found.group()):
-                    if (before and (before[-1].isalnum() or before[-1] == "_")) or (
-                        found.end() < len(text) and re.match(r"\w", text[found.end()])
+                declared = _declared_names(text)
+                header = bool(re.match(r"\s*(?:raise |except |@)", text))
+                demoted = text.lstrip().startswith(("#", "//", "import ", "from "))
+                test_file = "test" in path.lower() or path.endswith(".md")
+                best: tuple[int, re.Match[str]] | None = None
+                for found in needle.finditer(text):
+                    # Score every occurrence: a partial identifier must not mask
+                    # an exact call later on the same line.
+                    score = 10
+                    # The match must start in a declared name: "port" inside
+                    # "export" or a call beside a declaration gets no bonus.
+                    nearest = bisect_right(declared, (found.start(), len(text))) - 1
+                    if header or (
+                        nearest >= 0 and found.start() <= declared[nearest][1]
                     ):
-                        score -= 25
+                        score += 35
+                    next_char = found.end()
+                    while next_char < len(text) and text[next_char].isspace():
+                        next_char += 1
+                    if next_char < len(text) and text[next_char] in "(:=":
+                        score += 15
+                    if demoted:
+                        score -= 8
+                    if test_file:
+                        score -= 10
+                    if re.fullmatch(r"[A-Za-z_]\w*", found.group()):
+                        start = found.start()
+                        if (
+                            start > 0
+                            and (text[start - 1].isalnum() or text[start - 1] == "_")
+                        ) or (
+                            found.end() < len(text)
+                            and (text[found.end()].isalnum() or text[found.end()] == "_")
+                        ):
+                            score -= 25
+                    if best is None or score > best[0]:
+                        best = (score, found)
+                if best is None:
+                    continue
+                score, found = best
                 # Prefer source diversity over repeated matches in a single file.
                 key = (name, path, found.group().casefold(), score)
                 hits.append((score - min(12, frequencies[key]), (name, path, line)))
