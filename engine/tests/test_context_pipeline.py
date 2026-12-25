@@ -4,6 +4,7 @@ import json
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -1233,7 +1234,7 @@ def test_ripgrep_literal_search_on_eligible_checkout_files(tmp_path, commit_work
                 cwd=root, capture_output=True, text=True, check=False,
             )
             assert raw.returncode in (0, 1), raw.stderr
-            raw_paths = {p.removeprefix("./") for p in raw.stdout.split("\0") if p}
+            raw_paths = {Path(p).as_posix() for p in raw.stdout.split("\0") if p}
             assert raw_paths == git_hits
             # Explicit eligible files bypass rg's traversal ignore rules.
             paths = sorted(p for p in checkout.files if context_index.read_source(root, p) is not None)
@@ -1243,7 +1244,7 @@ def test_ripgrep_literal_search_on_eligible_checkout_files(tmp_path, commit_work
                 cwd=root, capture_output=True, text=True, check=False,
             )
             assert result.returncode in (0, 1), result.stderr
-            actual = {p.removeprefix("./") for p in result.stdout.split("\0") if p}
+            actual = {Path(p).as_posix() for p in result.stdout.split("\0") if p}
             assert actual == eligible_paths
             assert actual - set(checkout.matches) == {"tracked.py"}
 
