@@ -1,53 +1,51 @@
-"""Demo script to exercise the example tools and the agent.
+"""Offline demo script for the bundled ``repobrain_engine`` example tools.
+
+Prerequisite:
+    Install the engine package first (no API keys or network access required):
+
+        python3 -m pip install ./engine
 
 Run with:
     python3 scripts/demo_tools.py
-
-This script calls the tools directly, then via the agent's registry. It forces
-using local/dummy clients for the agent's network calls to avoid external API
-activity.
 """
 
-from src.tools.example_tool import (
+from __future__ import annotations
+
+import sys
+
+from repobrain_engine.tools.demo_tool import greet_user, reverse_text
+from repobrain_engine.tools.example_tool import (
     calculate_math,
+    get_stock_price,
     get_weather,
     send_email,
     web_search,
-    get_stock_price,
 )
-from src.agent import GeminiAgent
 
 
-def demo_direct_calls():
-    print("--- Direct tool calls ---")
+def demo_bundled_tools() -> None:
+    """Exercise the deterministic bundled tools offline."""
+    print("--- Bundled example tools (offline) ---")
     print("calculate_math('2 + 3*4') ->", calculate_math("2 + 3*4"))
+    print("calculate_math('(10 - 3) ** 2') ->", calculate_math("(10 - 3) ** 2"))
     print("get_weather('Bogota, Colombia') ->", get_weather("Bogota, Colombia"))
-    print("send_email('alice@example.com', 'Hola desde la demo') ->", send_email("alice@example.com", "Hola desde la demo"))
+    print(
+        "send_email('alice@example.com', 'Hello from RepoBrain') ->",
+        send_email("alice@example.com", "Hello from RepoBrain"),
+    )
     print("web_search('python testing') ->", web_search("python testing"))
     print("get_stock_price('GOOGL') ->", get_stock_price("GOOGL"))
 
+    print("\n--- Bundled demo tools (offline) ---")
+    print("greet_user('Developer') ->", greet_user("Developer"))
+    print("reverse_text('repobrain') ->", reverse_text("repobrain"))
 
-def demo_via_agent_registry():
-    print("\n--- Agent registry calls ---")
-    agent = GeminiAgent()
 
-    # To keep the demo deterministic and avoid external API calls, we call
-    # the registered tool functions directly through the agent's mapping.
-    print("agent.available_tools keys:", list(agent.available_tools.keys()))
-
-    # Call calculate_math via the agent
-    res_math = agent.available_tools["calculate_math"]("(10 - 3) ** 2")
-    print("agent.calculate_math('(10 - 3) ** 2') ->", res_math)
-
-    # Call get_weather via the agent
-    res_weather = agent.available_tools["get_weather"]("Medellin, Colombia")
-    print("agent.get_weather('Medellin, Colombia') ->", res_weather)
-
-    # Call send_email via the agent
-    res_email = agent.available_tools["send_email"]("bob@example.com", "Prueba desde agente")
-    print("agent.send_email(...) ->", res_email)
+def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    demo_bundled_tools()
 
 
 if __name__ == "__main__":
-    demo_direct_calls()
-    demo_via_agent_registry()
+    main()
