@@ -1117,3 +1117,18 @@ def test_repeated_task_terms_count_once_before_the_anchor_limit():
     with pytest.raises(ValueError) as raised:
         _terms(" ".join(f"symbol{n}" for n in range(33)), [])
     assert "at most 32" in str(raised.value)
+
+
+def test_v1_keeps_its_length_validation_for_inferred_terms():
+    # A 257-character inferred identifier is still rejected, not truncated.
+    overlong = "a" + "b" * 256
+    with pytest.raises(ValueError):
+        _terms(overlong, [])
+
+    # Two overlong terms that share their first 256 characters stay distinct and still raise.
+    longer = overlong + "c"
+    with pytest.raises(ValueError):
+        _terms(f"{overlong} {longer}", [])
+
+    # 32 distinct valid terms are still accepted.
+    assert len(_terms(" ".join(f"symbol{n}" for n in range(32)), [])) == 32
