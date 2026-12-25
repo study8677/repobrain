@@ -120,9 +120,14 @@ class TypeScriptLanguageAdapter:
             _EXPORT_FROM_RE,
         ):
             for match in pattern.finditer(searchable):
-                if not self._match_starts_in_code(code_mask, match.start()):
+                # A side-effect match can open with indentation, blank lines or
+                # stripped comments, so check where its keyword starts.
+                keyword_start = match.end() - len(match.group(0).lstrip())
+                if not self._match_starts_in_code(code_mask, keyword_start):
                     continue
-                matches.append((match.start(), match.group(1)))
+                # Without semicolons an import can share its start with the one
+                # after it; the specifiers are always in source order.
+                matches.append((match.start(1), match.group(1)))
 
         refs: list[_ImportRef] = []
         for _, raw in sorted(matches, key=lambda item: item[0]):
@@ -388,7 +393,8 @@ class TypeScriptLanguageAdapter:
         base_dir = posixpath.dirname(rel_path.replace("\\", "/"))
         normalized = posixpath.normpath(posixpath.join(base_dir, raw))
         if normalized == ".":
-            normalized = posixpath.basename(base_dir)
+            # The root has no directory name. Use the same key as an explicit index import.
+            return "index"
         return self._strip_module_suffix(normalized)
 
     def _is_test_file(self, rel_path: str) -> bool:
@@ -416,9 +422,10 @@ class TypeScriptLanguageAdapter:
             basename,
             re.IGNORECASE,
         )
-        if "__tests__" in normalized.split("/"):
-            parts = normalized.split("/")
-            test_index = parts.index("__tests__")
+        parts = normalized.split("/")
+        for test_index, part in enumerate(parts[:-1]):
+            if part.lower() != "__tests__":
+                continue
             target_dir = "/".join(parts[:test_index] + parts[test_index + 1 : -1])
             raw_name = match.group("name") if match else self._strip_module_suffix(basename)
             return posixpath.normpath(posixpath.join(target_dir, raw_name))

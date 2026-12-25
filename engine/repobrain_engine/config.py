@@ -4,7 +4,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Iterator, List, Optional
 from pydantic import Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, EnvSettingsSource, SettingsConfigDict
 
 # Optional user-level defaults (~/.config/repobrain/.env). Only these two
 # keys are honored, so the file cannot quietly widen its scope, and they apply
@@ -54,6 +54,19 @@ def _apply_user_env_defaults(settings: "Settings") -> None:
         setattr(settings, key, user_values[key])
 
 
+class _MCPServerEnvSource(EnvSettingsSource):
+    """Environment values for a server entry, without ``headers``.
+
+    Headers come only from the entry itself, so an unrelated ``HEADERS``
+    variable cannot add request headers or stop the file from loading.
+    """
+
+    def get_field_value(self, field, field_name):
+        if field_name == "headers":
+            return None, field_name, False
+        return super().get_field_value(field, field_name)
+
+
 class MCPServerConfig(BaseSettings):
     """Configuration for a single MCP server."""
 
@@ -71,9 +84,29 @@ class MCPServerConfig(BaseSettings):
     env: dict = Field(
         default_factory=dict, description="Environment variables for the server"
     )
+    headers: dict[str, str] = Field(
+        default_factory=dict,
+        description="HTTP headers sent with every request to an http/sse server",
+    )
     enabled: bool = Field(default=True, description="Whether this server is enabled")
 
     model_config = SettingsConfigDict(extra="ignore")
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls,
+        init_settings,
+        env_settings,
+        dotenv_settings,
+        file_secret_settings,
+    ):
+        return (
+            init_settings,
+            _MCPServerEnvSource(settings_cls),
+            dotenv_settings,
+            file_secret_settings,
+        )
 
 
 class Settings(BaseSettings):
@@ -277,6 +310,25 @@ def use_workspace_settings(workspace: Path) -> Iterator[None]:
     """Bind one operation to its workspace, including nested tool calls."""
     root = workspace.resolve()
     scoped = Settings(PROJECT_ROOT=str(root), _env_file=str(root / ".env"))
+    token = _request_settings.set(scoped)
+    try:
+        yield
+    finally:
+        _request_settings.reset(token)
+
+
+@contextmanager
+def use_request_settings(scoped: Settings) -> Iterator[None]:
+    """Bind settings for one call without touching the cached CLI instance.
+
+    ``rb-ask --profile`` uses this so a named runner profile applies to a single
+    answer: the process-wide defaults that ``rb-refresh`` reads are left
+    unchanged, and a later call in the same interpreter sees them again.
+
+    Args:
+        scoped: Settings to expose through :func:`get_settings` inside the block.
+    """
+
     token = _request_settings.set(scoped)
     try:
         yield

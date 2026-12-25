@@ -25,6 +25,7 @@ _EXTS = {
     ".mjs",
     ".cjs",
     ".mts",
+    ".cts",
     ".go",
     ".java",
     ".kt",
@@ -73,7 +74,7 @@ _CONTRACT_HINT = re.compile(
     + r"|\w*Mapping|\w*Stub|New\w+Client|APIRouter)\s*\(",
     re.I,
 )
-_JS_EXTS = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts"}
+_JS_EXTS = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"}
 _WORD = r"[A-Za-z_]\w*"
 _RPC_PATH = re.compile(rf"/?((?:{_WORD}\.)*{_WORD})/({_WORD})")
 _QUOTED = r""""(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`[^`]*`"""
@@ -333,6 +334,42 @@ def _fetch_wrappers(
     return set(found) - rejected
 
 
+def _class_body(tokens: list[str], pairs: dict[int, int], pos: int) -> int | None:
+    """Return the opening brace of the class annotated just before `pos`.
+
+    Other annotations and modifiers may come before `class`. A constructor and
+    supertypes may come before the body. Anything else is not a class header.
+    """
+    while tokens[pos : pos + 1] != ["class"]:
+        if tokens[pos : pos + 1] == ["@"]:
+            pos += 2
+            while tokens[pos : pos + 1] == ["."]:
+                pos += 2
+            if tokens[pos : pos + 1] == ["("]:
+                pos = pairs.get(pos, pos) + 1
+        elif pos < len(tokens) and tokens[pos].isidentifier():
+            pos += 1
+        else:
+            return None
+    pos += 1
+    while pos < len(tokens) and tokens[pos] not in ("class", "fun", ";", "}"):
+        if tokens[pos] == "{":
+            return pos
+        pos = pairs.get(pos, pos) + 1
+    return None
+
+
+def _python_url(args: list[list[str]], index: int) -> str:
+    """Return a client URL given at `index` or as `url=`, but never as both."""
+    named = [arg[2:] for arg in args if arg[:2] == ["url", "="]]
+    if not named:
+        return _literal(args[index])
+    positional = [arg for arg in args if arg[1:2] != ["="] and arg[:2] != ["*", "*"]]
+    if len(named) > 1 or len(positional) != index:
+        return ""
+    return _literal(named[0])
+
+
 def _http(
     name: str,
     receiver: str,
@@ -340,11 +377,13 @@ def _http(
     args: list[list[str]],
     body: list[str],
     prefix: str | None,
+    python: bool,
 ) -> tuple[str, str, str] | None:
     method = name.upper()
     owner = receiver.lower()
     url = _literal(args[0])
     role = "client"
+    class_only = False
     if name == "fetch":
         if len(args) == 1:
             method = "GET"
@@ -357,9 +396,11 @@ def _http(
         role = "server"
         verbs = _field(body, "methods")
         method = (verbs if verbs is not None else "GET").upper()
+        url = url or _field(body, "path") or ""
     elif name.endswith("Mapping") and decorated:
         role, method = "server", name[:-7].upper()
-        url = url or _field(body, "value", "path") or ""
+        named = _field(body, "value", "path") if not url else None
+        url = url or (named or "")
         if name == "RequestMapping":
             verbs = [
                 tokens[4]
@@ -370,6 +411,10 @@ def _http(
             if len(verbs) != 1:
                 return None
             method = verbs[0]
+        # Attributes without a handler path resolve to the literal class-level
+        # prefix, trailing slash and root included; a dynamic or absent child
+        # path still yields nothing (#445).
+        class_only = not url and named is None and args[0][1:2] == ["="]
     elif name == "HandleFunc" and " " in url:
         role = "server"
         method, url = url.split(" ", 1)
@@ -381,7 +426,7 @@ def _http(
         if len(args) < offset + 2:
             return None
         method = _literal(args[offset]).upper()
-        url = _literal(args[offset + 1])
+        url = _python_url(args, 1) if python else _literal(args[offset + 1])
     elif method in _VERBS:
         if decorated or owner in {
             "app",
@@ -394,6 +439,8 @@ def _http(
             "r",
         }:
             role = "server"
+            if decorated:
+                url = url or _field(body, "path") or ""
         elif owner not in {
             "requests",
             "httpx",
@@ -404,11 +451,15 @@ def _http(
             "session",
         }:
             return None
+        elif python:
+            url = _python_url(args, 0)
     else:
         return None
     if role == "server" and prefix is None:
         return None
-    if role == "server" and prefix and url:
+    if role == "server" and prefix and class_only and not url:
+        url = prefix
+    elif role == "server" and prefix and url:
         url = prefix.rstrip("/") + "/" + url.lstrip("/")
     if method not in _VERBS or not url.startswith(("/", "http://", "https://")):
         return None
@@ -469,9 +520,14 @@ def _stub_service(name: str, receiver: str) -> str:
 
 def _proto(tokens: list[str], lines: list[int], pairs: dict[int, int]) -> list[dict]:
     package = ""
+    depth = 0
     records = []
     for i, word in enumerate(tokens):
-        if word == "package":
+        if word == "{":
+            depth += 1
+        elif word == "}":
+            depth = max(0, depth - 1)
+        elif word == "package" and depth == 0:
             end = i + 1
             while end < len(tokens) and tokens[end] != ";":
                 end += 1
@@ -622,9 +678,8 @@ def extract_relations(path: str, text: str) -> list[dict]:
             continue
         if name == "RequestMapping" and decorated:
             # A Spring class-level mapping changes all method paths inside its body.
-            following = tokens[close + 1 : close + 10]
-            if "class" in following and "{" in following:
-                brace = close + 1 + following.index("{")
+            brace = _class_body(tokens, pairs, close + 1)
+            if brace is not None:
                 class_end = pairs.get(brace, brace)
                 options = tokens[i + 2 : close]
                 class_prefix = (
@@ -667,7 +722,7 @@ def extract_relations(path: str, text: str) -> list[dict]:
             details = _event(name, receiver, args, body)
         else:
             prefix = class_prefix if i < class_end else prefixes.get(receiver, "")
-            details = _http(name, receiver, decorated, args, body, prefix)
+            details = _http(name, receiver, decorated, args, body, prefix, ext == ".py")
         if not details:
             continue
         role, key, scope = details
