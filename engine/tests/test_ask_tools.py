@@ -455,3 +455,29 @@ def test_git_diff_merge_commit_preserves_first_parent_patch(tmp_path: Path) -> N
     assert "+def greet():" in result
     assert "+    return 'hi'" in result
     assert "Error:" not in result
+
+# ---------------------------------------------------------------------------
+# search_by_type
+# ---------------------------------------------------------------------------
+
+
+def test_search_by_type_code_includes_c_and_cpp_headers(tmp_path: Path) -> None:
+    for name in ("api.h", "types.HPP", "main.cpp", "shell.sh", "site.css", "notes.md"):
+        (tmp_path / name).write_text("synthetic\n", encoding="utf-8")
+    tools = _make_tools(tmp_path)
+    result = tools["search_by_type"]("code")
+    for name in ("api.h", "types.HPP", "main.cpp", "shell.sh", "site.css"):
+        assert name in result
+    assert "notes.md" not in result
+
+
+def test_search_by_type_code_keeps_exclusions_and_limit(tmp_path: Path) -> None:
+    vendored = tmp_path / "node_modules" / "pkg"
+    vendored.mkdir(parents=True)
+    (vendored / "vendored.h").write_text("synthetic\n", encoding="utf-8")
+    for name in ("a.h", "b.hpp", "c.cpp"):
+        (tmp_path / name).write_text("synthetic\n", encoding="utf-8")
+    tools = _make_tools(tmp_path)
+    result = tools["search_by_type"]("code", limit=2)
+    assert "vendored.h" not in result
+    assert result.startswith("Found 2 file(s) for type 'code':")
