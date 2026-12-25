@@ -107,3 +107,43 @@ def test_context_index_reextracts_python_path_kwarg_from_v6(tmp_path, commit_wor
     rebuilt = context_index.build_context_index(api, snapshot["file_hashes"], snapshot)
     assert rebuilt["version"] > 6
     assert [r["key"] for r in rebuilt["records"]["routes.py"]] == ["POST /v1/shop"]
+
+
+def test_context_index_reextracts_combined_event_scope_from_v9(tmp_path, commit_workspace):
+    shop, blue, green = roots = [tmp_path / name for name in ("shop", "blue", "green")]
+    scope = "namespace='orders', broker='{}'"
+    atomic_write_text(
+        shop / "events.py", f"bus.publish('orders.new', order, {scope.format('blue')})\n"
+    )
+    for root in (blue, green):
+        atomic_write_text(
+            root / "events.py",
+            f"@bus.subscribe('orders.new', {scope.format(root.name)})\ndef handle(event): pass\n",
+        )
+    for root in roots:
+        commit_workspace(root)
+
+    assert not refresh_project(roots, scan_only=True)["partial"]
+    before = {}
+    for root in roots:
+        path = knowledge_root(root) / "snapshot.json"
+        snapshot = json.loads(path.read_text(encoding="utf-8"))
+        cache = snapshot["context_index"]
+        cache["version"] = 9
+        # v9 dropped every scope field when a call named more than one.
+        for row in cache["records"]["events.py"]:
+            row.pop("namespace", None)
+            row.pop("broker", None)
+        atomic_write_json(path, snapshot)
+        before[path] = path.read_bytes()
+
+    result = query_context(roots, anchors=["orders.new"], impact=True, schema="context.v2")
+    assert not result["partial"]
+    [link] = result["links"]
+    assert link["confidence"] == "matched"
+    ends = [result["evidence"][link[side]] for side in ("source", "target")]
+    assert [(row["repo"], row["scope"]) for row in ends] == [
+        ("shop", "orders blue"),
+        ("blue", "orders blue"),
+    ]
+    assert all(path.read_bytes() == content for path, content in before.items())

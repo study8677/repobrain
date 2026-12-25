@@ -872,6 +872,153 @@ def test_conflicting_brokers_never_create_a_cross_domain_link():
     assert link_relations(records) == []
 
 
+def _publisher(repo, options):
+    return _rows(repo, "publish.py", f"bus.publish('orders.new', order, {options})")
+
+
+def _subscriber(repo, options):
+    return _rows(
+        repo,
+        "worker.py",
+        f"@bus.subscribe('orders.new', {options})\ndef handle(event): pass",
+    )
+
+
+@pytest.mark.parametrize(
+    "shared", ["", "namespace='orders', ", "namespace='orders', cluster='eu', "]
+)
+def test_broker_separates_consumers_beside_other_scope_fields(shared):
+    records = [
+        *_publisher("shop", shared + "broker='blue'"),
+        *_subscriber("blue", shared + "broker='blue'"),
+        *_subscriber("green", shared + "broker='green'"),
+    ]
+    for seed in (0, 1):
+        [edge], limited = scoped_links(records, [seed], max_hops=1)
+        assert not limited
+        assert (edge["source"], edge["target"], edge["confidence"]) == (0, 1, "matched")
+    assert scoped_links(records, [2], max_hops=1) == ([], False)
+
+
+@pytest.mark.parametrize(
+    "left, right",
+    [
+        ("broker='blue'", "broker='green'"),
+        ("namespace='orders', broker='blue'", "broker='green'"),
+        ("namespace='orders', broker='blue'", "namespace='billing', broker='blue'"),
+        ("namespace='orders', broker=BROKER", "namespace='billing', broker=BROKER"),
+        ("cluster='eu', broker='blue'", "broker='blue', cluster='us'"),
+        (
+            "namespace='orders', broker='amqp://blue/x'",
+            "namespace='orders', broker='amqp://green/x'",
+        ),
+    ],
+)
+def test_contradictory_event_scope_field_excludes_the_relation(left, right):
+    for source, target in ((left, right), (right, left)):
+        records = [*_publisher("shop", source), *_subscriber("jobs", target)]
+        assert len(records) == 2
+        for seed in (0, 1):
+            assert scoped_links(records, [seed], max_hops=1) == ([], False)
+
+
+@pytest.mark.parametrize(
+    "left, right",
+    [
+        ("namespace='orders', broker='blue'", "namespace='orders'"),
+        ("namespace='orders', broker='blue'", "broker='blue'"),
+        ("namespace='orders', broker='blue'", "retry=3"),
+        ("namespace='orders'", "broker='blue'"),
+        ("namespace='orders', broker=BROKER", "namespace='orders'"),
+        ("namespace='orders', broker=BROKER", "namespace='orders', broker=BROKER"),
+        (
+            "namespace='orders', broker='blue', broker='green'",
+            "namespace='orders', broker='blue'",
+        ),
+        ("namespace='orders', **options", "namespace='orders'"),
+        *(
+            (f"namespace='orders', broker='blue', {unpacked}", "namespace='orders', broker='blue'")
+            for unpacked in (
+                "**{'retry': 3, **options}",
+                "**{'retry': 3} | options",
+                "**{KEY: 'green'}",
+                "**{f'{name}': 'green'}",
+                "**{'broker': 'green'}",
+            )
+        ),
+    ],
+)
+def test_event_scope_known_on_one_side_only_stays_a_candidate(left, right):
+    for source, target in ((left, right), (right, left)):
+        records = [*_publisher("shop", source), *_subscriber("jobs", target)]
+        for seed in (0, 1):
+            [edge], limited = scoped_links(records, [seed], max_hops=1)
+            assert not limited
+            assert (edge["source"], edge["target"]) == (0, 1)
+            assert edge["confidence"] == "candidate"
+            assert "unverified" in edge["reason"]
+
+
+@pytest.mark.parametrize(
+    "blue",
+    [
+        "namespace='orders', broker='blue', retry=3",
+        "namespace='orders', broker='blue', **{'retry': 3}",
+        "**{'retry': 3}, namespace='orders', broker='blue'",
+        "namespace='orders', broker='blue', **{'retry': 3, 'headers': {'broker': 'green'},}",
+        "namespace='orders', broker='blue', **{**{'retry': 3}, 'delay': 1}",
+        "namespace='orders', **{'retry': 3, 'broker': 'blue'}",
+    ],
+)
+def test_literal_unpack_keeps_the_scope_fields_around_it(blue):
+    plain, green = (f"namespace='orders', broker='{name}'" for name in ("blue", "green"))
+    for source, target in ((blue, plain), (plain, blue)):
+        records = [
+            *_publisher("shop", source),
+            *_subscriber("blue", target),
+            *_subscriber("green", green),
+        ]
+        for seed in (0, 1):
+            [edge], limited = scoped_links(records, [seed], max_hops=1)
+            assert not limited
+            assert (edge["source"], edge["target"], edge["confidence"]) == (0, 1, "matched")
+        assert scoped_links(records, [2], max_hops=1) == ([], False)
+
+
+@pytest.mark.parametrize(
+    "spread, brokers",
+    [
+        ("...{ retry: 3, 'x-delay': 1, trace }", ["blue"]),
+        ("...{ broker: 'green' }", [""]),
+        # These may replace the topic too.
+        ("...{ retry: 3, ...options }", []),
+        ("...{ [key]: 'green' }", []),
+        ("...options", []),
+    ],
+)
+def test_javascript_literal_spread_keeps_the_fields_around_it(spread, brokers):
+    text = f"bus.publish({{ topic: 'orders.new', broker: 'blue', {spread} }});"
+    assert [row["broker"] for row in _rows("shop", "publish.ts", text)] == brokers
+
+
+def test_event_targets_are_counted_per_publisher_scope():
+    records = [
+        *_publisher("shop", "namespace='orders', broker='blue'"),
+        *_publisher("legacy", "namespace='orders'"),
+        *_subscriber("blue", "namespace='orders', broker='blue'"),
+        *_subscriber("green", "namespace='orders', broker='green'"),
+    ]
+    assert [
+        (edge["source"], edge["target"], edge["confidence"])
+        for edge in link_relations(records)
+    ] == [(0, 2, "matched"), (1, 2, "ambiguous"), (1, 3, "ambiguous")]
+
+
+def test_combined_event_scope_rejects_broker_credentials():
+    options = "namespace='orders', broker='amqp://user:secret-pass@blue/x'"
+    assert _publisher("shop", options) == []
+
+
 @pytest.fixture
 def refund_fanout_records():
     return [

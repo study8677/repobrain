@@ -10,12 +10,13 @@ from typing import Mapping
 
 from ._constants import SOURCE_CODE_EXTS, SKIP_DIRS
 from ._utils import redact_secrets, run_git, worktree_is_dirty
+from .context_extraction import SCOPE_FIELDS
 from .context_relations import extract_relations
 from .storage import control_root, use_knowledge_root
 from .versions import workspace_head
 
 # Bump whenever extraction semantics change, including previously empty results.
-_INDEX_VERSION = 9
+_INDEX_VERSION = 10
 _MAX_BYTES = 2 * 1024 * 1024
 _EXTENSIONS = SOURCE_CODE_EXTS | {
     ".proto",
@@ -92,7 +93,7 @@ def _valid_record(row: object) -> bool:
         and row.get("role") in ("client", "server", "publisher", "subscriber")
         and isinstance(row.get("key"), str)
         and bool(row["key"])
-        and all(isinstance(row.get(k, ""), str) for k in ("symbol", "scope"))
+        and all(isinstance(row.get(k, ""), str) for k in ("symbol", *SCOPE_FIELDS))
         and all(type(row.get(k, 1)) is int for k in ("line", "end", "owner"))
         and 1 <= row.get("line", 0) <= row.get("end", 0)
         and row.get("owner", 1) >= 1
