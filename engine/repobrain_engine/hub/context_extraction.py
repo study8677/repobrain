@@ -507,7 +507,9 @@ def _event(
     return role, topic, scope
 
 
-def _stub_target(tokens: list[str], lines: list[int], eq: int, python: bool) -> str:
+def _stub_target(
+    tokens: list[str], lines: list[int], eq: int, python: bool, openings: dict[int, int]
+) -> str:
     """Use the same assignment target for binding and invalidation."""
     pos = eq - 1
     if tokens[pos] == ":":
@@ -516,7 +518,16 @@ def _stub_target(tokens: list[str], lines: list[int], eq: int, python: bool) -> 
         # Only a name at the start of the statement can introduce an annotation.
         # In particular, "else: client = ..." still binds client.
         start = pos
-        while start and lines[start - 1] == lines[pos] and tokens[start - 1] not in (";", "="):
+        while True:
+            # A balanced annotation can span physical lines. Jump to its
+            # opening delimiter before looking for the statement's start.
+            start = openings.get(start, start)
+            if (
+                not start
+                or lines[start - 1] != lines[start]
+                or tokens[start - 1] in (";", "=")
+            ):
+                break
             start -= 1
         if start + 1 < pos and tokens[start + 1] == ":" and not keyword.iskeyword(tokens[start]):
             pos = start
@@ -663,6 +674,7 @@ def extract_relations(path: str, text: str) -> list[dict]:
     js_bodies = []  # Active token ranges, innermost registration last.
     js_handlers = []  # Each group starts with its route, followed by calls in its body.
     stubs = {}
+    openings = {close: start for start, close in pairs.items()} if ext == ".py" else {}
     owners = None
     prefixes = {}
     class_prefix, class_end = "", -1
@@ -671,7 +683,7 @@ def extract_relations(path: str, text: str) -> list[dict]:
         wrappers = _fetch_wrappers(tokens, lines, pairs)
     for i, name in enumerate(tokens):
         if owners is not None and name == "=" and i:
-            target = _stub_target(tokens, lines, i, ext == ".py")
+            target = _stub_target(tokens, lines, i, ext == ".py", openings)
             stubs.pop((owners.get(lines[i]), target), None)
         if i + 1 not in pairs or tokens[i + 1] != "(" or not name.isidentifier():
             continue
@@ -681,7 +693,7 @@ def extract_relations(path: str, text: str) -> list[dict]:
         close = pairs[i + 1]
         service = _stub_service(name, receiver)
         if service and root >= 2 and tokens[root - 1] == "=":
-            target = _stub_target(tokens, lines, root - 1, ext == ".py")
+            target = _stub_target(tokens, lines, root - 1, ext == ".py", openings)
             if target:
                 if owners is None:
                     owners = _functions(text, ext == ".py", tokens, lines, pairs)
