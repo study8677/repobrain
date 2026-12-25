@@ -26,6 +26,8 @@ _EXPORT_FROM_RE = re.compile(
     re.MULTILINE,
 )
 _IDENTIFIER_RE = r"[A-Za-z_$][A-Za-z0-9_$]*"
+# "\b" would end a name before a trailing "$".
+_IDENTIFIER_END_RE = r"(?![A-Za-z0-9_$])"
 _TEST_FILE_RE = re.compile(r"\.(?:test|spec)\.(?:ts|tsx|js|jsx)$")
 _MODULE_SUFFIXES = (".tsx", ".ts", ".jsx", ".js", ".mjs", ".cjs")
 _LANGUAGE_BY_SUFFIX = {
@@ -186,7 +188,7 @@ class TypeScriptLanguageAdapter:
         subject, exported = self._strip_modifiers(normalized)
 
         if subject.startswith("const enum "):
-            enum_match = re.match(rf"const\s+enum\s+(?P<name>{_IDENTIFIER_RE})\b", subject)
+            enum_match = re.match(rf"const\s+enum\s+(?P<name>{_IDENTIFIER_RE}){_IDENTIFIER_END_RE}", subject)
             if enum_match:
                 return [
                     SymbolDef(
@@ -199,7 +201,7 @@ class TypeScriptLanguageAdapter:
                 ]
 
         function_match = re.match(
-            rf"(?:async\s+)?function\s+(?P<name>{_IDENTIFIER_RE})\s*(?:<|\()",
+            rf"(?:async\s+)?function{_IDENTIFIER_END_RE}\s*\*?\s*(?P<name>{_IDENTIFIER_RE})\s*(?:<|\()",
             subject,
         )
         if function_match:
@@ -216,9 +218,10 @@ class TypeScriptLanguageAdapter:
                 )
             ]
 
+        # An unnamed "export default class extends Base" has no symbol to record.
         class_match = re.match(
-            rf"class\s+(?P<name>{_IDENTIFIER_RE})(?:\s*<[^>]+>)?"
-            r"(?:\s+extends\s+(?P<bases>[^{]+))?",
+            rf"class\s+(?!(?:extends|implements){_IDENTIFIER_END_RE})"
+            rf"(?P<name>{_IDENTIFIER_RE}){_IDENTIFIER_END_RE}",
             subject,
         )
         if class_match:
@@ -230,15 +233,11 @@ class TypeScriptLanguageAdapter:
                     qualified_name=name,
                     line=line,
                     signature=signature,
-                    bases=self._parse_bases(class_match.group("bases")),
+                    bases=self._parse_bases(subject[class_match.end():]),
                 )
             ]
 
-        interface_match = re.match(
-            rf"interface\s+(?P<name>{_IDENTIFIER_RE})(?:\s*<[^>]+>)?"
-            r"(?:\s+extends\s+(?P<bases>[^{]+))?",
-            subject,
-        )
+        interface_match = re.match(rf"interface\s+(?P<name>{_IDENTIFIER_RE}){_IDENTIFIER_END_RE}", subject)
         if interface_match:
             name = interface_match.group("name")
             return [
@@ -248,11 +247,11 @@ class TypeScriptLanguageAdapter:
                     qualified_name=name,
                     line=line,
                     signature=signature,
-                    bases=self._parse_bases(interface_match.group("bases")),
+                    bases=self._parse_bases(subject[interface_match.end():]),
                 )
             ]
 
-        type_match = re.match(rf"type\s+(?P<name>{_IDENTIFIER_RE})\b", subject)
+        type_match = re.match(rf"type\s+(?P<name>{_IDENTIFIER_RE}){_IDENTIFIER_END_RE}", subject)
         if type_match:
             name = type_match.group("name")
             return [
@@ -265,7 +264,7 @@ class TypeScriptLanguageAdapter:
                 )
             ]
 
-        enum_match = re.match(rf"enum\s+(?P<name>{_IDENTIFIER_RE})\b", subject)
+        enum_match = re.match(rf"enum\s+(?P<name>{_IDENTIFIER_RE}){_IDENTIFIER_END_RE}", subject)
         if enum_match:
             name = enum_match.group("name")
             return [
@@ -470,7 +469,7 @@ class TypeScriptLanguageAdapter:
         """Extract simple identifier names from an exported variable declaration."""
         names: list[str] = []
         for piece in self._split_top_level_commas(body):
-            match = re.match(rf"\s*(?P<name>{_IDENTIFIER_RE})\b", piece)
+            match = re.match(rf"\s*(?P<name>{_IDENTIFIER_RE}){_IDENTIFIER_END_RE}", piece)
             if match:
                 names.append(match.group("name"))
         return self._dedupe(names)
@@ -491,16 +490,51 @@ class TypeScriptLanguageAdapter:
         pieces.append(body[start:])
         return pieces
 
-    def _parse_bases(self, raw_bases: str | None) -> list[str]:
-        """Parse class/interface base clauses into compact names."""
-        if not raw_bases:
+    def _parse_bases(self, heritage: str) -> list[str]:
+        """Parse the ``extends`` and ``implements`` clauses after a declared name."""
+        rest = heritage.lstrip()
+        if rest.startswith("<"):
+            rest = rest[self._type_parameters_end(rest) :]
+        if not re.match(rf"\s*(?:extends|implements){_IDENTIFIER_END_RE}", rest):
             return []
-        cleaned = raw_bases.strip().rstrip("{").strip()
-        return [
-            item.strip()
-            for item in self._split_top_level_commas(cleaned)
-            if item.strip()
-        ]
+        bases: list[str] = []
+        start = depth = opened = 0
+        end = len(rest)
+        # Only a comma, a keyword or a brace outside brackets ends a base: type
+        # arguments may hold object types and conditional types.
+        for match in re.finditer(
+            r"=>|[(\[{<)\]}>,]|(?<![\w$.])(?:extends|implements)(?![\w$])", rest
+        ):
+            token = match.group()
+            if token == "=>":
+                continue
+            if token == "{" and depth == 0:
+                end = match.start()
+                break
+            if token in "([{<":
+                if depth == 0:
+                    opened = match.start()
+                depth += 1
+            elif token in ")]}>":
+                depth = max(0, depth - 1)
+            elif depth == 0:
+                bases.append(rest[start : match.start()])
+                start = match.end()
+        # The signature can stop inside type arguments that span lines.
+        bases.append(rest[start : opened if depth else end])
+        return [base.strip() for base in bases if base.strip()]
+
+    def _type_parameters_end(self, text: str) -> int:
+        """Return the index after the type parameter list that opens ``text``."""
+        depth = 0
+        for index, char in enumerate(text):
+            if char == "<":
+                depth += 1
+            elif char == ">" and text[index - 1] != "=":
+                depth -= 1
+                if depth == 0:
+                    return index + 1
+        return len(text)
 
     def _has_main_guard(self, masked_content: str) -> bool:
         """Detect common JS/TS script entrypoint guards outside comments and strings."""
