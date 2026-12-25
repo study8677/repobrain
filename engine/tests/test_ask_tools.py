@@ -263,6 +263,18 @@ def test_git_file_history_with_repo(tmp_path: Path) -> None:
     assert "initial version" in result
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
+@pytest.mark.parametrize("bad_limit", [0, -1, -50])
+def test_git_file_history_clamps_non_positive_limit(tmp_path: Path, bad_limit: int) -> None:
+    _init_git_repo_with_commits(tmp_path)
+    tools = _make_tools(tmp_path)
+
+    result = tools["git_file_history"]("app.py", limit=bad_limit)
+    assert "Git history for app.py:" in result
+    assert "second version" in result
+    assert "initial version" not in result
+
+
 def test_search_code_records_retrieval_graph_artifacts(tmp_path: Path, monkeypatch) -> None:
     """Tool calls should persist retrieval graph artifacts for later reuse.
 
