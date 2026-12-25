@@ -158,7 +158,7 @@ def load_module_files(module_path: Path, workspace: Path) -> list[SourceFile]:
             continue
 
         try:
-            content = fpath.read_text(encoding="utf-8", errors="replace")
+            content = fpath.read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
             continue
 

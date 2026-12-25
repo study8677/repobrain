@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from repobrain_engine.config import use_workspace_settings
 from repobrain_engine.hub.context_pipeline import query_context, _size
+from repobrain_engine.hub.fact_extraction import fact_prompt
+from repobrain_engine.hub.module_grouping import FileGroup, load_module_files
 from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
 from repobrain_engine.hub.storage import (
     atomic_write_json,
@@ -380,6 +383,19 @@ async def test_bom_prefixed_test_file_matches_plain_utf8_suggestions(
     assert plain[1][0][1] == "allow"
     assert plain[1][0][2] == [2, 4]
     assert "assert allow" in plain[1][0][3]
+
+
+def test_bom_prefixed_policy_keeps_fact_prompt_unchanged(tmp_path: Path) -> None:
+    body = "def allow(mode):\n    return mode == 'manual'\n"
+    policy = tmp_path / "policy.py"
+    policy.write_text(body, encoding="utf-8")
+    plain_group = FileGroup("policy", load_module_files(tmp_path, tmp_path))
+    plain = fact_prompt(tmp_path, plain_group, 1200)
+
+    policy.write_bytes(b"\xef\xbb\xbf" + body.encode("utf-8"))
+    bom_group = FileGroup("policy", load_module_files(tmp_path, tmp_path))
+    assert [f.content for f in bom_group.files] == [body]
+    assert fact_prompt(tmp_path, bom_group, 1200) == plain
 
 
 def test_depth_continuation_exposes_third_hop(members, commit_workspace):
