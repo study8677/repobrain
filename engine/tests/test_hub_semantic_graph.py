@@ -441,6 +441,67 @@ def test_typescript_adapter_ignores_import_like_text_inside_strings(
     assert semantics.imports == ["src/real", "src/lazy", "@scope/real"]
 
 
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param('  import "./setup";\n', ["src/setup"], id="spaces"),
+        pytest.param('\timport "./setup";\n', ["src/setup"], id="tab"),
+        pytest.param('\nimport "./setup";\n', ["src/setup"], id="blank-line"),
+        pytest.param('\r\nimport "./setup";\r\n', ["src/setup"], id="crlf-blank-line"),
+        pytest.param('// startup\nimport "./setup";\n', ["src/setup"], id="line-comment"),
+        pytest.param('/* startup */ import "./setup";\n', ["src/setup"], id="block-comment"),
+        pytest.param(
+            '/*\n * startup\n */\n\nimport "./setup";\n',
+            ["src/setup"],
+            id="multi-line-comment",
+        ),
+        pytest.param(
+            'import { start } from "./start";\n\n'
+            'import "./setup";\n\n'
+            '// patches\nimport "./polyfill";\n\n'
+            'import "./setup";\n',
+            ["src/start", "src/setup", "src/polyfill"],
+            id="source-order-without-duplicates",
+        ),
+        pytest.param(
+            'import "./setup"\n\nimport "./polyfill"\nimport React from "react"\n',
+            ["src/setup", "src/polyfill", "react"],
+            id="source-order-without-semicolons",
+        ),
+    ],
+)
+def test_typescript_adapter_reads_side_effect_imports_after_blank_space(
+    tmp_path: Path, source: str, expected: list[str]
+) -> None:
+    """Indentation, blank lines and comments should not hide a side-effect import."""
+    # Bytes, so that the CRLF case reaches the adapter as written.
+    main = tmp_path / "src" / "main.ts"
+    main.parent.mkdir(parents=True)
+    main.write_bytes(source.encode("utf-8"))
+
+    assert analyze_source_file(tmp_path, main).imports == expected
+
+
+def test_typescript_adapter_ignores_side_effect_imports_outside_code(tmp_path: Path) -> None:
+    """Blank space must not turn quoted or commented import text into edges."""
+    main = tmp_path / "src" / "main.ts"
+    _write_text(
+        main,
+        (
+            "const sample = `\n\n"
+            '  import "./template-fake";\n'
+            "`;\n\n"
+            '  // import "./line-comment-fake";\n\n'
+            "/*\n\n"
+            '  import "./block-comment-fake";\n'
+            "*/\n\n"
+            '  import "./real";\n'
+        ),
+    )
+
+    assert analyze_source_file(tmp_path, main).imports == ["src/real"]
+
+
 def test_go_knowledge_graph_contains_semantic_edges(tmp_path: Path) -> None:
     """A Go workspace should contribute non-zero semantic graph edges."""
     _write_go_workspace(tmp_path)
@@ -484,6 +545,7 @@ def test_typescript_knowledge_graph_contains_adapter_summary_and_import_edges(
         tmp_path / "src" / "service.ts",
         (
             'import { User } from "./types";\n\n'
+            'import "./setup";\n\n'
             "export function loadUser(id: string): User {\n"
             "    return { id };\n"
             "}\n"
@@ -498,6 +560,11 @@ def test_typescript_knowledge_graph_contains_adapter_summary_and_import_edges(
     assert {
         "from": "file:src/service.ts",
         "to": "module:src/types",
+        "type": "imports",
+    } in edges
+    assert {
+        "from": "file:src/service.ts",
+        "to": "module:src/setup",
         "type": "imports",
     } in edges
     assert {
