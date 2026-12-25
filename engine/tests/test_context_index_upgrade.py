@@ -108,7 +108,7 @@ def test_context_index_reextracts_python_path_kwarg_from_v6(tmp_path, commit_wor
     assert rebuilt["version"] > 6
     assert [r["key"] for r in rebuilt["records"]["routes.py"]] == ["POST /v1/shop"]
 
-def test_context_index_reextracts_python_rule_kwarg_from_v9(tmp_path, commit_workspace):
+def test_context_index_reextracts_python_rule_kwarg_from_v10(tmp_path, commit_workspace):
     ui, api = tmp_path / "ui", tmp_path / "api"
     atomic_write_text(ui / "orders.ts", "export function create() { return fetch('/orders', {method: 'POST'}) }\n")
     atomic_write_text(
@@ -122,7 +122,7 @@ def test_context_index_reextracts_python_rule_kwarg_from_v9(tmp_path, commit_wor
     path = knowledge_root(api) / "snapshot.json"
     snapshot = json.loads(path.read_text(encoding="utf-8"))
     cache = snapshot["context_index"]
-    cache["version"] = 9
+    cache["version"] = 10
     cache["records"]["routes.py"] = []
     atomic_write_json(path, snapshot)
     before = path.read_bytes()
@@ -132,5 +132,5 @@ def test_context_index_reextracts_python_rule_kwarg_from_v9(tmp_path, commit_wor
     assert [item["key"] for item in result["links"]] == ["POST /orders"]
     assert path.read_bytes() == before
     rebuilt = context_index.build_context_index(api, snapshot["file_hashes"], snapshot)
-    assert rebuilt["version"] > 9
+    assert rebuilt["version"] > 10
     assert [r["key"] for r in rebuilt["records"]["routes.py"]] == ["POST /orders"]
