@@ -356,6 +356,34 @@ def test_full_scan_detects_src_layout_entry_points_from_pyproject(tmp_path: Path
     assert "src/rb_cli/cli.py" in report.entry_points
 
 
+def test_full_scan_detects_package_init_entry_points_from_pyproject(tmp_path: Path) -> None:
+    """A console-script target defined in a package __init__.py is detected."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[project.scripts]\ndemo = "demo:main"\n', encoding="utf-8"
+    )
+    pkg_dir = tmp_path / "demo"
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text("def main():\n    pass\n", encoding="utf-8")
+
+    report = full_scan(tmp_path)
+
+    assert "demo/__init__.py" in report.entry_points
+
+
+def test_full_scan_detects_src_layout_package_init_entry_points(tmp_path: Path) -> None:
+    """A src-layout console-script target defined in a package __init__.py is detected."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[project.scripts]\ndemo = "demo:main"\n', encoding="utf-8"
+    )
+    pkg_dir = tmp_path / "src" / "demo"
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "__init__.py").write_text("def main():\n    pass\n", encoding="utf-8")
+
+    report = full_scan(tmp_path)
+
+    assert "src/demo/__init__.py" in report.entry_points
+
+
 def test_full_scan_detects_common_entry_files(tmp_path: Path) -> None:
     """Common entry-point filenames are detected as fallback."""
     (tmp_path / "main.py").write_text("if __name__ == '__main__': pass\n", encoding="utf-8")
