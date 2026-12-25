@@ -207,7 +207,9 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
     if project is None:
         instructions += (
             " Use ask_project for a separate model-generated answer. "
-            "Use refresh_project to update the knowledge base when requested."
+            "Use refresh_project to update the knowledge base when requested. "
+            "Use record_pitfall, record_decision, and check_guardrails to manage "
+            "and verify living project knowledge."
         )
     mcp = RepoBrainMCP("RepoBrain Knowledge Hub", instructions=instructions)
 
@@ -324,9 +326,159 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
             except Exception as exc:  # noqa: BLE001
                 return _format_tool_error("refresh_project", exc)
 
+    async def record_pitfall(
+        title: str,
+        symptom: str,
+        prevention_rule: str,
+        root_cause: str = "",
+        scope: list[str] | None = None,
+        anchors: list[str | dict[str, Any]] | None = None,
+        terms: list[str] | None = None,
+        expires_at: str | None = None,
+        pitfall_id: str | None = None,
+        forbidden_regex: str | None = None,
+        scope_glob: list[str] | None = None,
+        exclude_glob: list[str] | None = None,
+        case_sensitive: bool = True,
+        guardrail_message: str | None = None,
+        ctx: Context = None,
+    ) -> dict[str, Any]:
+        """Record a project pitfall in .repobrain/pitfalls.jsonl.
+
+        Merges matching recurrences and automatically graduates a pitfall to a
+        hard guardrail in .repobrain/guardrails.json on its second occurrence
+        (or immediately when an explicit forbidden_regex/scope_glob is given).
+
+        Anchors accept workspace-relative strings ("path", "path:line",
+        "path:start-end") or objects with file, line, end_line, quote, symbol.
+
+        Returns the verified pitfall record plus recording metadata
+        (action, match, similarity, escalated), recurrence_count, status, and
+        guardrail.
+        """
+        from repobrain_engine.hub.living_knowledge import (
+            record_pitfall as _record_pitfall,
+        )
+
+        target = await resolve(ctx)
+
+        def _run() -> dict[str, Any]:
+            with use_workspace_settings(target):
+                return _record_pitfall(
+                    target,
+                    title=title,
+                    symptom=symptom,
+                    prevention_rule=prevention_rule,
+                    root_cause=root_cause,
+                    scope=scope,
+                    anchors=anchors,
+                    terms=terms,
+                    expires_at=expires_at,
+                    pitfall_id=pitfall_id,
+                    forbidden_regex=forbidden_regex,
+                    scope_glob=scope_glob,
+                    exclude_glob=exclude_glob,
+                    case_sensitive=case_sensitive,
+                    guardrail_message=guardrail_message,
+                )
+
+        try:
+            return await asyncio.to_thread(_run)
+        except Exception as exc:  # MCP errors must not expose private diagnostics.
+            raise ValueError(_format_tool_error("record_pitfall", exc)) from None
+
+    async def record_decision(
+        decision: str,
+        rationale: str,
+        title: str | None = None,
+        invariants: list[str] | None = None,
+        scope: list[str] | None = None,
+        anchors: list[str | dict[str, Any]] | None = None,
+        expires_at: str | None = None,
+        decision_id: str | None = None,
+        also_append_log_md: bool = True,
+        ctx: Context = None,
+    ) -> dict[str, Any]:
+        """Record an architectural decision in .repobrain/decisions.jsonl.
+
+        Upserts by decision_id (or deterministic id derived from title and
+        decision) and mirrors new entries into .repobrain/decisions/log.md
+        when also_append_log_md is true.
+
+        Anchors accept workspace-relative strings ("path", "path:line",
+        "path:start-end") or objects with file, line, end_line, quote, symbol.
+
+        Returns the verified decision record plus recording metadata
+        (action: created/updated, log_md).
+        """
+        from repobrain_engine.hub.living_knowledge import (
+            record_decision as _record_decision,
+        )
+
+        target = await resolve(ctx)
+
+        def _run() -> dict[str, Any]:
+            with use_workspace_settings(target):
+                return _record_decision(
+                    target,
+                    decision=decision,
+                    rationale=rationale,
+                    title=title,
+                    invariants=invariants,
+                    scope=scope,
+                    anchors=anchors,
+                    expires_at=expires_at,
+                    decision_id=decision_id,
+                    also_append_log_md=also_append_log_md,
+                )
+
+        try:
+            return await asyncio.to_thread(_run)
+        except Exception as exc:  # MCP errors must not expose private diagnostics.
+            raise ValueError(_format_tool_error("record_decision", exc)) from None
+
+    async def check_guardrails(
+        target_paths: list[str] | None = None,
+        include_drifted: bool = True,
+        ctx: Context = None,
+    ) -> dict[str, Any]:
+        """Scan the workspace against graduated and manual RepoBrain guardrails.
+
+        Optionally restrict scanning to specific workspace-relative
+        target_paths. Set include_drifted=False to skip guardrails whose
+        source pitfall anchors have drifted.
+
+        Returns structured JSON with status ("PASS"/"FAIL"), passed,
+        exit_code, checked_guardrails, checked_files, violations (with file,
+        line, snippet, prevention_rule, message), and warnings.
+        """
+        from repobrain_engine.hub.living_knowledge import (
+            check_guardrails as _check_guardrails,
+        )
+
+        target = await resolve(ctx)
+
+        def _run() -> dict[str, Any]:
+            with use_workspace_settings(target):
+                return dict(
+                    _check_guardrails(
+                        target,
+                        target_paths=target_paths,
+                        include_drifted=include_drifted,
+                    )
+                )
+
+        try:
+            return await asyncio.to_thread(_run)
+        except Exception as exc:  # MCP errors must not expose private diagnostics.
+            raise ValueError(_format_tool_error("check_guardrails", exc)) from None
+
     if project is None:
         mcp.tool()(ask_project)
         mcp.tool()(refresh_project)
+        mcp.tool()(record_pitfall)
+        mcp.tool()(record_decision)
+        mcp.tool()(check_guardrails)
     mcp.run(transport="stdio")
 
 

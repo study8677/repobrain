@@ -30,7 +30,7 @@ from rb_cli.doctor_provider import (
     load_workspace_env as _load_workspace_env,
     provider_routes,
 )
-from rb_cli.reader import append_to_memory, append_decision
+from rb_cli.reader import append_to_memory
 from rich.panel import Panel
 from rich.text import Text
 from rich.tree import Tree
@@ -669,20 +669,388 @@ def report_cmd(
     console.print(f"[green]Logged report to {target.relative_to(workspace_path)}[/green]")
 
 
+def _import_living_knowledge():
+    """Import ``repobrain_engine.hub.living_knowledge`` or raise an actionable error."""
+    try:
+        from repobrain_engine.hub import living_knowledge
+
+        return living_knowledge
+    except ImportError as exc:
+        raise RuntimeError(
+            f"RepoBrain engine is not installed. Install: {_INSTALL_ENGINE_HINT}"
+        ) from exc
+
+
+def _redact_cli_error(message: str) -> str:
+    """Redact credential-like tokens from CLI error messages when the engine is present."""
+    try:
+        from repobrain_engine.hub._utils import redact_secrets
+
+        return redact_secrets(message)
+    except ImportError:
+        return message
+
+
+def _emit_cli_error(message: str, *, json_output: bool, exit_code: int) -> None:
+    """Print an actionable CLI error and exit with ``exit_code``."""
+    safe = _redact_cli_error(message)
+    if json_output:
+        typer.echo(json.dumps({"error": safe}, ensure_ascii=False), err=True)
+    else:
+        console.print(Text.assemble(("Error: ", "red"), safe), soft_wrap=True)
+    raise typer.Exit(code=exit_code)
+
+
+def _split_csv_options(values: list[str] | None) -> list[str]:
+    """Expand repeatable and comma-separated CLI option values."""
+    items: list[str] = []
+    for raw in values or []:
+        for part in raw.split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in items:
+                items.append(cleaned)
+    return items
+
+
 @app.command("log-decision")
 def log_decision_cmd(
     decision: str = typer.Argument(..., help="The decision made."),
     rationale: str = typer.Argument(..., help="Why this decision was made."),
+    title: str | None = typer.Option(
+        None,
+        "--title",
+        "-t",
+        help="Optional short decision title.",
+    ),
+    invariant: list[str] | None = typer.Option(
+        None,
+        "--invariant",
+        help="Architectural invariant enforced by this decision (repeatable).",
+    ),
+    scope: list[str] | None = typer.Option(
+        None,
+        "--scope",
+        help="Affected module, directory, or file scope (repeatable or comma-separated).",
+    ),
+    anchor: list[str] | None = typer.Option(
+        None,
+        "--anchor",
+        help="Source anchor as path, path:line, or path:start-end (repeatable).",
+    ),
+    expires_at: str | None = typer.Option(
+        None,
+        "--expires-at",
+        help="Optional expiry date (YYYY-MM-DD) or ISO-8601 UTC datetime.",
+    ),
+    decision_id: str | None = typer.Option(
+        None,
+        "--id",
+        help="Optional stable decision identifier.",
+    ),
     workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit the recorded decision and recording metadata as JSON.",
+    ),
 ) -> None:
-    """Log an architectural decision to .repobrain/decisions/log.md (no LLM needed)."""
+    """Log a structured architectural decision to .repobrain/decisions.jsonl and decisions/log.md."""
+    if not decision.strip():
+        _emit_cli_error(
+            "Decision cannot be empty or whitespace-only.",
+            json_output=json_output,
+            exit_code=2,
+        )
+    if not rationale.strip():
+        _emit_cli_error(
+            "Rationale cannot be empty or whitespace-only.",
+            json_output=json_output,
+            exit_code=2,
+        )
+
     workspace_path = Path(workspace).expanduser().resolve()
     try:
-        target = append_decision(workspace_path, decision, rationale)
-    except ValueError as exc:
-        console.print(f"[red]Error: {exc}[/red]")
-        raise typer.Exit(code=2) from exc
-    console.print(f"[green]Logged decision to {target.relative_to(workspace_path)}[/green]")
+        lk = _import_living_knowledge()
+    except RuntimeError as exc:
+        _emit_cli_error(str(exc), json_output=json_output, exit_code=1)
+
+    try:
+        result = lk.record_decision(
+            workspace_path,
+            decision=decision,
+            rationale=rationale,
+            title=title,
+            invariants=list(invariant) if invariant is not None else None,
+            scope=_split_csv_options(scope) or None,
+            anchors=list(anchor) if anchor is not None else None,
+            expires_at=expires_at,
+            decision_id=decision_id,
+            also_append_log_md=True,
+        )
+    except lk.LivingKnowledgeError as exc:
+        _emit_cli_error(str(exc), json_output=json_output, exit_code=1)
+    except (ValueError, FileNotFoundError) as exc:
+        _emit_cli_error(str(exc), json_output=json_output, exit_code=2)
+    except OSError as exc:
+        _emit_cli_error(str(exc), json_output=json_output, exit_code=1)
+
+    if json_output:
+        typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+
+    recording = result["recording"]
+    suffix = (
+        f" (mirrored to {recording['log_md']})"
+        if recording.get("log_md")
+        else ""
+    )
+    console.print(
+        Text.assemble(
+            (
+                f"Logged decision {result['id']} "
+                f"(action: {recording['action']}, status: {result['status']}) "
+                f"to {result['source']}{suffix}",
+                "green",
+            )
+        ),
+        soft_wrap=True,
+    )
+
+
+@app.command("log-pitfall")
+def log_pitfall_cmd(
+    title: str = typer.Option(..., "--title", "-t", help="Short pitfall title."),
+    symptom: str = typer.Option(
+        ...,
+        "--symptom",
+        "-s",
+        help="Observable failure mode or bug symptom.",
+    ),
+    prevention_rule: str = typer.Option(
+        ...,
+        "--prevention-rule",
+        "--rule",
+        "-r",
+        help="Actionable rule to prevent this pitfall.",
+    ),
+    root_cause: str = typer.Option(
+        "",
+        "--root-cause",
+        help="Underlying cause of the pitfall.",
+    ),
+    scope: list[str] | None = typer.Option(
+        None,
+        "--scope",
+        help="Affected module, directory, or file scope (repeatable or comma-separated).",
+    ),
+    anchor: list[str] | None = typer.Option(
+        None,
+        "--anchor",
+        help="Source anchor as path, path:line, or path:start-end (repeatable).",
+    ),
+    term: list[str] | None = typer.Option(
+        None,
+        "--term",
+        help="Domain keyword/term for retrieval matching (repeatable or comma-separated).",
+    ),
+    expires_at: str | None = typer.Option(
+        None,
+        "--expires-at",
+        help="Optional expiry date (YYYY-MM-DD) or ISO-8601 UTC datetime.",
+    ),
+    pitfall_id: str | None = typer.Option(
+        None,
+        "--id",
+        help="Optional stable pitfall identifier.",
+    ),
+    forbidden_regex: str | None = typer.Option(
+        None,
+        "--forbidden-regex",
+        help="Optional regex pattern to enforce as an explicit hard guardrail.",
+    ),
+    scope_glob: list[str] | None = typer.Option(
+        None,
+        "--scope-glob",
+        help="Optional glob scope for the guardrail check (repeatable or comma-separated).",
+    ),
+    exclude_glob: list[str] | None = typer.Option(
+        None,
+        "--exclude-glob",
+        help="Optional glob pattern excluded from the guardrail check (repeatable or comma-separated).",
+    ),
+    case_insensitive: bool = typer.Option(
+        False,
+        "--case-insensitive",
+        help="Match forbidden_regex case-insensitively.",
+    ),
+    guardrail_message: str | None = typer.Option(
+        None,
+        "--guardrail-message",
+        help="Optional custom message shown when the guardrail triggers.",
+    ),
+    workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit the recorded pitfall and recording metadata as JSON.",
+    ),
+) -> None:
+    """Record a recurring pitfall in .repobrain/pitfalls.jsonl (auto-graduates to guardrails.json on 2nd hit)."""
+    for label, value in (
+        ("Title", title),
+        ("Symptom", symptom),
+        ("Prevention rule", prevention_rule),
+    ):
+        if not value.strip():
+            _emit_cli_error(
+                f"{label} cannot be empty or whitespace-only.",
+                json_output=json_output,
+                exit_code=2,
+            )
+
+    workspace_path = Path(workspace).expanduser().resolve()
+    try:
+        lk = _import_living_knowledge()
+    except RuntimeError as exc:
+        _emit_cli_error(str(exc), json_output=json_output, exit_code=1)
+
+    try:
+        result = lk.record_pitfall(
+            workspace_path,
+            title=title,
+            symptom=symptom,
+            prevention_rule=prevention_rule,
+            root_cause=root_cause,
+            scope=_split_csv_options(scope) or None,
+            anchors=list(anchor) if anchor is not None else None,
+            terms=_split_csv_options(term) or None,
+            expires_at=expires_at,
+            pitfall_id=pitfall_id,
+            forbidden_regex=forbidden_regex,
+            scope_glob=_split_csv_options(scope_glob) or None,
+            exclude_glob=_split_csv_options(exclude_glob) or None,
+            case_sensitive=not case_insensitive,
+            guardrail_message=guardrail_message,
+        )
+    except lk.LivingKnowledgeError as exc:
+        _emit_cli_error(str(exc), json_output=json_output, exit_code=1)
+    except (ValueError, FileNotFoundError) as exc:
+        _emit_cli_error(str(exc), json_output=json_output, exit_code=2)
+    except OSError as exc:
+        _emit_cli_error(str(exc), json_output=json_output, exit_code=1)
+
+    if json_output:
+        typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+
+    recording = result["recording"]
+    console.print(
+        Text.assemble(
+            (
+                f"Logged pitfall {result['id']} "
+                f"(action: {recording['action']}, status: {result['status']}, "
+                f"recurrence_count: {result['recurrence_count']}) "
+                f"to {result['source']}",
+                "green",
+            )
+        ),
+        soft_wrap=True,
+    )
+    guardrail = result.get("guardrail")
+    if recording.get("escalated") and guardrail:
+        regex = guardrail.get("forbidden_regex")
+        scope_summary = ", ".join(guardrail.get("scope_glob") or ["**"])
+        if regex:
+            detail = f"pattern: {regex}; scope: {scope_summary}"
+        else:
+            detail = (
+                "no forbidden_regex derived; pass --forbidden-regex to enforce in CI"
+            )
+        console.print(
+            Text.assemble(
+                (
+                    f"Graduated to guardrail {guardrail['id']} in "
+                    f".repobrain/guardrails.json ({detail})",
+                    "bold yellow",
+                )
+            ),
+            soft_wrap=True,
+        )
+
+
+@app.command("check-guardrails")
+def check_guardrails_cmd(
+    workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
+    path: list[str] | None = typer.Option(
+        None,
+        "--path",
+        help="Optional target file or directory inside the workspace to scan (repeatable).",
+    ),
+    include_drifted: bool = typer.Option(
+        True,
+        "--include-drifted/--no-drifted",
+        help="Include guardrails whose source pitfall anchors have drifted.",
+    ),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit the guardrail check report as JSON.",
+    ),
+) -> None:
+    """Check workspace files against .repobrain/guardrails.json (exits 0 on PASS, 1 on FAIL)."""
+    workspace_path = Path(workspace).expanduser().resolve()
+    try:
+        lk = _import_living_knowledge()
+    except RuntimeError as exc:
+        _emit_cli_error(str(exc), json_output=json_output, exit_code=1)
+
+    try:
+        result = lk.check_guardrails(
+            workspace_path,
+            target_paths=list(path) if path is not None else None,
+            include_drifted=include_drifted,
+        )
+    except lk.LivingKnowledgeError as exc:
+        _emit_cli_error(str(exc), json_output=json_output, exit_code=1)
+    except (ValueError, FileNotFoundError) as exc:
+        _emit_cli_error(str(exc), json_output=json_output, exit_code=2)
+    except OSError as exc:
+        _emit_cli_error(str(exc), json_output=json_output, exit_code=1)
+
+    if json_output:
+        typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+        raise typer.Exit(code=int(result["exit_code"]))
+
+    violations = result["violations"]
+    style = "bold green" if result["passed"] else "bold red"
+    console.print(
+        Text.assemble(
+            (
+                f"{result['status']}: {len(violations)} violation(s) across "
+                f"{result['checked_files']} file(s) "
+                f"({result['checked_guardrails']} guardrail(s))",
+                style,
+            )
+        ),
+        soft_wrap=True,
+    )
+    for violation in violations:
+        console.print(
+            Text.assemble(
+                (f"{violation['file']}:{violation['line']} ", "bold red"),
+                (f"[{violation['guardrail_id']}] {violation['title']}", ""),
+            ),
+            soft_wrap=True,
+        )
+        if violation.get("snippet"):
+            console.print(Text(f"  Snippet: {violation['snippet']}"), soft_wrap=True)
+        rule = violation.get("prevention_rule") or violation.get("message") or ""
+        if rule:
+            console.print(Text(f"  Rule: {rule}"), soft_wrap=True)
+    for warning in result["warnings"]:
+        console.print(Text.assemble(("Warning: ", "yellow"), warning), soft_wrap=True)
+
+    raise typer.Exit(code=int(result["exit_code"]))
 
 
 @app.command("clean")
