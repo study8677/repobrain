@@ -109,6 +109,17 @@ def test_full_scan_reads_readme(tmp_path: Path) -> None:
     assert "My Project" in report.readme_snippet
 
 
+def test_full_scan_reads_readme_that_is_not_utf8(tmp_path: Path) -> None:
+    """A README saved in a legacy encoding must not abort the scan."""
+    (tmp_path / "README.md").write_bytes("# My Café\nGreat stuff.".encode("latin-1"))
+    (tmp_path / "main.py").write_text("print('hello')", encoding="utf-8")
+
+    report = full_scan(tmp_path)
+
+    assert report.readme_snippet == "# My Caf\ufffd\nGreat stuff."
+    assert "main.py" in report.entry_points
+
+
 def test_full_scan_skips_node_modules(tmp_path: Path) -> None:
     nm = tmp_path / "node_modules" / "pkg"
     nm.mkdir(parents=True)

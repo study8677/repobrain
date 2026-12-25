@@ -59,6 +59,7 @@ _TEXT_EXTS = set(LANG_MAP) | DOCUMENTATION_EXTS | DATA_EXTS | {".env", ".log"}
 _CONFIG_LINE_LIMIT = 200
 _CONFIG_TOTAL_LIMIT = 30_000
 _ENTRY_POINT_LINE_LIMIT = 50
+_README_LINE_LIMIT = 10
 _DEFAULT_SCAN_TIMEOUT_SECONDS = 0.0
 _DEFAULT_SCAN_MAX_FILES: int | None = None
 _DEFAULT_SCAN_SAMPLE_FILES = 50
@@ -272,11 +273,7 @@ def _finalize_scan_report(report: ScanReport, root: Path, venv_dirs: set[str]) -
     for name in ("README.md", "readme.md", "README.rst", "README"):
         readme = root / name
         if readme.exists() and scan_file_allowed(readme):
-            try:
-                lines = readme.read_text(encoding="utf-8").splitlines()[:10]
-                report.readme_snippet = "\n".join(lines)
-            except OSError:
-                pass
+            report.readme_snippet = _read_file_head(readme, _README_LINE_LIMIT) or ""
             break
 
     report.config_contents = _read_config_files(root)
