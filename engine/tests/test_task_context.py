@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from repobrain_engine.config import use_workspace_settings
+from repobrain_engine.hub.context_knowledge import _python_test_calls
 from repobrain_engine.hub.context_pipeline import query_context, _size
 from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
 from repobrain_engine.hub.storage import (
@@ -328,8 +329,34 @@ async def test_unhinted_rule_also_finds_current_test_call_without_claiming_cover
     assert [r["path"] for r in rows] == ["tests/test_policy.py"]
     assert "assert allow" in rows[0]["text"]
     assert after["coverage"]["test_locations"] == 1
+    atomic_write_text(
+        tmp_path / "tests/test_policy.py",
+        "from policy import allow as permits\n\ndef test_manual():\n    assert permits('manual')\n",
+    )
+    aliased = _query(tmp_path, task=task)
+    rows = [aliased["evidence"][c["index"]] for c in aliased["checks"] if c["kind"] == "test"]
+    assert [(r["path"], r["symbol"]) for r in rows] == [("tests/test_policy.py", "allow")]
+    assert "assert permits" in rows[0]["text"]
     (tmp_path / "tests/test_policy.py").unlink()
     assert _query(tmp_path, task=task)["coverage"]["test_locations"] == 0
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("from billing import refund_order as run\n\ndef test_run():\n    run()\n", {"refund_order": 4}),
+        ("from billing import refund_order as run\n\n# run()\nnote = 'run()'\n", {}),
+        ("from billing import cancel_order as run\n\ndef test_run():\n    run()\n", {}),
+        ("from billing import cancel_order as refund_order\n\nrefund_order()\n", {}),
+        ("from billing import refund_order as run\nrun = print\nrun()\n", {}),
+        ("from billing import refund_order as run\nfrom jobs import run\nrun()\n", {}),
+        ("from billing import refund_order as run\n\ndef test_run(run):\n    run()\n", {}),
+        ("from billing import refund_order as run\n\ndef run():\n    pass\n\nrun()\n", {}),
+        ("def test_run():\n    from billing import refund_order as run\n\nrun()\n", {}),
+    ],
+)
+def test_python_test_calls_follow_only_unambiguous_import_aliases(source, expected):
+    assert _python_test_calls(source, {"refund_order"}) == expected
 
 
 def test_depth_continuation_exposes_third_hop(members, commit_workspace):
