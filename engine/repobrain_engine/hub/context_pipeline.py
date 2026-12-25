@@ -44,6 +44,9 @@ def _terms(task: str, anchors: list[str], *, bounded_task: bool = False) -> list
             # The full question still participates in model-knowledge ranking.
             # Keep the number of literal git grep arguments bounded.
             terms = list(dict.fromkeys(s[:256] for s in terms))[:32]
+        else:
+            # The anchor limit below counts a repeated word once.
+            terms = list(dict.fromkeys(terms))
     if len(terms) > 32 or any(
         not s or len(s) > 256 or any(c in s for c in "\n\r\0") for s in terms
     ):
