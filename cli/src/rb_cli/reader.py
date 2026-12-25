@@ -38,6 +38,8 @@ def append_to_memory(workspace: Path, filename: str, entry: str) -> Path:
     Returns:
         Path to the memory file.
     """
+    if not entry.strip():
+        raise ValueError("Report entry cannot be empty or whitespace-only.")
     memory_dir = workspace / ".repobrain" / "memory"
     memory_dir.mkdir(parents=True, exist_ok=True)
     target = memory_dir / filename
@@ -62,6 +64,10 @@ def append_decision(workspace: Path, decision: str, rationale: str) -> Path:
     Returns:
         Path to the decisions log file.
     """
+    if not decision.strip():
+        raise ValueError("Decision cannot be empty or whitespace-only.")
+    if not rationale.strip():
+        raise ValueError("Rationale cannot be empty or whitespace-only.")
     decisions_dir = workspace / ".repobrain" / "decisions"
     decisions_dir.mkdir(parents=True, exist_ok=True)
     target = decisions_dir / "log.md"

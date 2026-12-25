@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path
 
@@ -22,6 +23,7 @@ _TYPE_RE = re.compile(
     r"^type\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s+(?P<kind>struct|interface)\b",
 )
 _TYPE_FALLBACK_RE = re.compile(r"^type\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\b")
+_TYPE_BLOCK_START_RE = re.compile(r"^\s*type\s*\(")
 
 # Comments and literals, whose brackets do not count, or one bracket.
 _GO_TOKEN_RE = re.compile(
@@ -133,13 +135,8 @@ class GoLanguageAdapter:
         symbols: list[SymbolDef] = []
         lines = content.splitlines()
 
-        top_level = self._top_level_lines(content)
         code_lines = self._blank_comments_and_literals(content).splitlines()
-        for index, line in enumerate(lines):
-            if index not in top_level or not line.lstrip().startswith(("func ", "type ")):
-                continue
-
-            declaration = self._collect_declaration(lines, code_lines, index)
+        for index, declaration in self._declarations(content, lines, code_lines):
             if declaration.lstrip().startswith("func "):
                 func_match = _FUNC_RE.match(self._normalize_spaces(declaration))
                 if not func_match:
@@ -191,6 +188,56 @@ class GoLanguageAdapter:
                 )
 
         return symbols
+
+    def _declarations(
+        self, content: str, lines: list[str], code_lines: list[str]
+    ) -> Iterator[tuple[int, str]]:
+        """Yield the line index and text of each top-level func and type declaration."""
+        top_level = self._top_level_lines(content)
+        for index, line in enumerate(lines):
+            if index not in top_level:
+                continue
+            if _TYPE_BLOCK_START_RE.match(code_lines[index]):
+                yield from self._grouped_types(lines, code_lines, index)
+            elif line.lstrip().startswith(("func ", "type ")):
+                yield index, self._collect_declaration(lines, code_lines, index)
+
+    def _grouped_types(
+        self, lines: list[str], code_lines: list[str], block_index: int
+    ) -> Iterator[tuple[int, str]]:
+        """Yield the declarations of a ``type ( ... )`` block, each prefixed with ``type``.
+
+        A declaration ends at a newline or ``;`` outside every bracket, so several
+        can share a line, including the lines that open and close the block.
+        """
+        text = "\n".join(lines[block_index:])
+        code = "\n".join(code_lines[block_index:])  # Same offsets as text.
+        start = code.index("(") + 1
+        depth = 0
+        for position in range(start, len(code)):
+            char = code[position]
+            if char in "([{":
+                depth += 1
+                continue
+            if char in ")]}" and depth:
+                depth -= 1
+                continue
+            if depth or char not in ";\n)":
+                continue
+
+            segment_code = code[start:position]
+            if segment_code.strip():
+                first = start + len(segment_code) - len(segment_code.lstrip())
+                declaration = self._collect_declaration(
+                    text[first:position].splitlines(),
+                    code[first:position].splitlines(),
+                    0,
+                )
+                line_index = block_index + code.count("\n", 0, first)
+                yield line_index, f"type {declaration.strip()}"
+            if char == ")":
+                return  # The end of the block.
+            start = position + 1
 
     def _build_signature_summary(
         self,

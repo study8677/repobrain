@@ -340,6 +340,10 @@ def test_adapter_examples(path, text, role, key):
         ("client.js", "fetch(`/items/${id}`)"),
         ("client.ts", "fetch('/x', opts)"),
         ("client.ts", "fetch('/x', {method: verb})"),
+        ("client.ts", "fetch('/x', {[k]: 'POST'})"),
+        ("client.ts", "fetch('/x', {['method']: verb})"),
+        ("client.ts", "fetch('/x', {['method']: 'POST', method: 'GET'})"),
+        ("client.ts", "fetch('/x', {method: 'POST', [k]: 'GET'})"),
         ("client.go", 'http.Get("/orders/" + suffix)'),
         ("api.py", 'topic = "refund"\npublish(topic, payload)'),
         ("api.py", 'publish("refund." + version, payload)'),
@@ -358,6 +362,32 @@ const example = "fetch('/example')";""",
 )
 def test_never_guess_dynamic_or_comment_calls(path, text):
     assert extract_relations(path, text) == []
+
+
+@pytest.mark.parametrize(
+    ("options", "key"),
+    [
+        ("{['method']: 'POST'}", "POST /x"),
+        ("{['headers']: [], method: 'PUT'}", "PUT /x"),
+        ("{['body']: {method: 'POST'}}", "GET /x"),
+        ("{body: [{method: 'POST'}]}", "GET /x"),
+    ],
+)
+def test_fetch_literal_computed_method_key(options, key):
+    [row] = extract_relations("client.ts", f"fetch('/x', {options})")
+    assert row["key"] == key
+
+
+@pytest.mark.parametrize(
+    ("call", "topic", "scope"),
+    [
+        ("publish([message], topic='order.new')", "order.new", ""),
+        ("publish('order.new', [message], namespace='orders')", "order.new", "orders"),
+    ],
+)
+def test_event_list_positional_arguments_preserve_relations(call, topic, scope):
+    [row] = extract_relations("worker.py", call)
+    assert (row["key"], row.get("scope", "")) == (topic, scope)
 
 
 @pytest.mark.parametrize(
@@ -427,6 +457,13 @@ def test_url_keyword_is_never_guessed(path, text):
         ),
         ("client.ts", "axios('/x', { ['method']: ['post'][index] })"),
         ("client.ts", "axios('/x', { method: ['post'] || verb, timeout: 5 })"),
+        # Options that are an expression, not one complete object literal.
+        ("client.ts", "axios('/x', {post: {method: 'post'}}[verb] || {})"),
+        ("client.ts", "axios('/x', {post: {method: 'post'}}[verb])"),
+        ("client.ts", "axios('/x', {} && {method: verb} || {})"),
+        ("client.ts", "axios({url: '/x', a: {method: 'post'}}[verb] || {})"),
+        ("client.ts", "axios.request({url: '/x'} && config || {})"),
+        ("client.ts", "fetch('/x', {post: {method: 'POST'}}[verb] || {})"),
         ("client.ts", "axios('/x', { method: verb ? 'post' : 'get' })"),
         ("client.ts", "axios('/x', { method: 'post' && verb })"),
         ("client.ts", "axios('/x', { method: ('post', verb) })"),
@@ -1553,3 +1590,45 @@ def test_unresolved_or_unrelated_instance_keeps_the_unprefixed_key(client_text):
     assert records[0]["role"] == "client"
     assert records[0]["key"] == "POST /refund"
     assert all(link["key"] != "POST /v2/refund" for link in link_relations(records))
+
+
+def test_vue_script_is_excluded_before_lexing_unlike_equivalent_typescript(monkeypatch):
+    from repobrain_engine.hub import context_extraction
+
+    lex_calls = []
+    real_lex = context_extraction._lex
+
+    def tracked_lex(text, is_python):
+        lex_calls.append(text)
+        return real_lex(text, is_python)
+
+    monkeypatch.setattr(context_extraction, "_lex", tracked_lex)
+
+    vue_source = "<script setup>\nfetch('/items')\n</script>\n"
+    ts_source = "fetch('/items')\n"
+
+    assert extract_relations("src/Items.vue", vue_source) == []
+    assert lex_calls == []
+
+    ts_records = extract_relations("src/items.ts", ts_source)
+    assert len(lex_calls) == 1
+    assert [(r["kind"], r["role"], r["key"], r["line"]) for r in ts_records] == [
+        ("http", "client", "GET /items", 1)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("src/Items.vue", "<template><p>fetch('/items')</p></template>\n"),
+        ("src/Items.vue", "<!-- fetch('/items') -->\n"),
+        (
+            "src/Items.vue",
+            "<script setup>\n// fetch('/items')\n/* fetch('/items') */\n</script>\n",
+        ),
+        ("src/items.ts", "// fetch('/items')\n/* fetch('/items') */\n"),
+        ("src/items.ts", 'const label = "fetch(\'/items\')";\n'),
+    ],
+)
+def test_vue_and_typescript_template_text_and_comments_produce_no_relations(path, source):
+    assert extract_relations(path, source) == []

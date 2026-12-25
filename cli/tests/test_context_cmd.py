@@ -209,3 +209,53 @@ def test_context_wrapper_rejects_question_and_task_together(tmp_path):
         # Rich inserts ANSI styling into captured output under CI.
         assert "Use either a question or --task." in re.sub(r"\x1b\[[0-9;]*m", "", result.output)
         run.assert_not_called()
+
+
+
+def test_context_help_explains_default_schemas_and_override():
+    with patch("rb_cli.cli._run_hub") as run:
+        result = CliRunner().invoke(app, ["context", "--help"])
+    assert result.exit_code == 0
+    run.assert_not_called()
+    clean_output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    text = " ".join(clean_output.replace("│", " ").split())
+    assert "Positional questions default to context.v2" in text
+    assert "--task defaults to context.v1" in text
+    assert "--schema overrides either" in text
+    assert "--task" in text and "--schema" in text
+
+
+def test_context_wrapper_forwards_explicit_schema_overrides(tmp_path):
+    runner = CliRunner()
+    common = ["--workspace", str(tmp_path)]
+    with patch("rb_cli.cli._run_hub", return_value=0) as run:
+        result = runner.invoke(
+            app,
+            ["context", "refund flow", *common, "--schema", "context.v1"],
+        )
+        assert result.exit_code == 0
+        assert run.call_args.args == (
+            tmp_path.resolve(),
+            "context",
+            "--budget",
+            "6000",
+            "--schema",
+            "context.v1",
+            "--task=refund flow",
+        )
+
+    with patch("rb_cli.cli._run_hub", return_value=0) as run:
+        result = runner.invoke(
+            app,
+            ["context", "--task", "refund flow", *common, "--schema", "context.v2"],
+        )
+        assert result.exit_code == 0
+        assert run.call_args.args == (
+            tmp_path.resolve(),
+            "context",
+            "--budget",
+            "6000",
+            "--schema",
+            "context.v2",
+            "--task=refund flow",
+        )

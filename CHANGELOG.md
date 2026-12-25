@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Rank a definition above calls that share a line with another declaration, such
+  as `const result = computeTotal(order)`. Only the declared name gets the
+  definition bonus (#461).
 - Keep the first evidence, link or impact row in a `context.v1` response when it
   fits the budget exactly, instead of charging it for a separator (#381).
 - Recognize trailing line comments on Go import-block delimiters without

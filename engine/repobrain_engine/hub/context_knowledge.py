@@ -57,6 +57,15 @@ def _tokens(value: str) -> set[str]:
     }
 
 
+def _literal_match(term: str, task: str) -> bool:
+    if term not in task:
+        return False
+    # Bound identifier ends only. CJK phrases and punctuation need no word break.
+    left = r"\b" if re.match(r"\w", term[0], re.ASCII) else ""
+    right = r"\b" if re.match(r"\w", term[-1], re.ASCII) else ""
+    return re.search(left + re.escape(term) + right, task, re.ASCII) is not None
+
+
 def _score(claim: ModuleClaim, task: str, words: set[str], anchors: set[str]) -> int:
     terms = {s.casefold() for s in [claim.symbol, *claim.terms] if s.strip()}
     if anchors:
@@ -65,7 +74,7 @@ def _score(claim: ModuleClaim, task: str, words: set[str], anchors: set[str]) ->
         return 1
     hits = _tokens(" ".join(terms)) & words
     statement = _tokens(claim.statement + " " + claim.condition) & words
-    literal = max((len(t) for t in terms if len(t) >= 2 and t in task), default=0)
+    literal = max((len(t) for t in terms if len(t) >= 2 and _literal_match(t, task)), default=0)
     return 3 * len(hits) + len(statement) + min(literal, 12)
 
 

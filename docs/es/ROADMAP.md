@@ -32,7 +32,9 @@ código y expone la misma capa mediante plugins, CLI y MCP.
 
 ### Fase 10: Knowledge Hub ✅
 - **Almacenamiento generativo**: base de conocimiento modular en directorio `.repobrain/`
-- **Evidencia estructurada** disponible con `rb-refresh --facts`. La ubicación de la fuente y la revisión de reglas se registran por separado.
+- **Indexación sin modelo**: `rb-refresh --scan-only` construye índices estáticos sin invocar un modelo
+- **Análisis opcional con modelo**: `rb-refresh --facts` genera análisis buscable con citas de código fuente (mutuamente excluyente con `--scan-only`); la ubicación de la fuente y la revisión de reglas se registran por separado
+- **Recuperación local de evidencia**: `rb-context` devuelve evidencia local en JSON sin invocar un modelo ni refrescar el checkout (ver [AGENT_CONTEXT.md](../en/AGENT_CONTEXT.md))
 - **Soporte multi-lenguaje**: Python, TypeScript/JavaScript, Go, Rust, Java, Kotlin, Swift, C/C++, C#
 - **Host-runner**: backend CLI local (RB_HOST_RUNNER), sin necesidad de API key
 - **Refresh incremental**: `rb-refresh` solo actualiza agent-groups afectados

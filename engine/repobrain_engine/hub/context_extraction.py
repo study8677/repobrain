@@ -25,6 +25,7 @@ _EXTS = {
     ".mjs",
     ".cjs",
     ".mts",
+    ".cts",
     ".go",
     ".java",
     ".kt",
@@ -73,7 +74,7 @@ _CONTRACT_HINT = re.compile(
     + r"|\w*Mapping|\w*Stub|New\w+Client|APIRouter)\s*\(",
     re.I,
 )
-_JS_EXTS = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts"}
+_JS_EXTS = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"}
 _WORD = r"[A-Za-z_]\w*"
 _RPC_PATH = re.compile(rf"/?((?:{_WORD}\.)*{_WORD})/({_WORD})")
 _QUOTED = r""""(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`[^`]*`"""
@@ -103,47 +104,56 @@ def _literal(tokens: list[str]) -> str:
     return value
 
 
-def _closing_bracket(tokens: list[str], start: int) -> int:
-    """Index of the bracket that closes the one at start, or the last index."""
+def _is_object(tokens: list[str]) -> bool:
+    """True for one complete {...} literal, not an expression that contains one."""
     depth = 0
-    for i in range(start, len(tokens)):
-        if tokens[i] in ("(", "[", "{"):
+    for i, t in enumerate(tokens):
+        if t in ("(", "[", "{"):
             depth += 1
-        elif tokens[i] in (")", "]", "}"):
+        elif t in (")", "]", "}"):
             depth -= 1
-            if not depth:
-                return i
-    return len(tokens) - 1
+        if not depth:
+            return t == "}" and i == len(tokens) - 1
+    return False
 
 
-def _field(tokens: list[str], *keys: str) -> str | None:
+def _field(tokens: list[str], *keys: str, computed_keys: bool = False) -> str | None:
     """Inspect outer arguments or a flat options object, never nested payloads.
 
     None means absent. Empty string means dynamic or conflicting.
+    Computed keys and getters are only interpreted for JavaScript HTTP options.
     """
     if tokens[:1] == ["{"] and tokens[-1:] == ["}"]:
         tokens = tokens[1:-1]
     depth = 0
     value = None
+    skip_until = -1
     for i, t in enumerate(tokens):
-        starts_entry = not depth and (not i or tokens[i - 1] == ",")
+        if i <= skip_until:
+            continue
+        if computed_keys and depth == 0 and t == "[" and (i == 0 or tokens[i - 1] == ","):
+            if i + 3 >= len(tokens) or tokens[i + 2] != "]" or tokens[i + 3] != ":":
+                return ""
+            computed = _literal(tokens[i + 1 : i + 2])
+            if not computed:
+                return ""
+            if computed in keys:
+                if value is not None or i + 4 >= len(tokens):
+                    return ""
+                j = i + 4
+                if j + 1 < len(tokens) and tokens[j + 1] not in (",", "}"):
+                    return ""
+                value = _literal(tokens[j : j + 1])
+            skip_until = i + 2
+            continue
         if t in ("(", "[", "{"):
             depth += 1
         elif t in (")", "]", "}"):
             depth -= 1
-        if not starts_entry:
+        if depth or i and tokens[i - 1] != ",":
             continue
-        colon = i + 1
-        if t == "[":
-            # A computed key, ["method"]: "POST". A list argument has no colon.
-            close = _closing_bracket(tokens, i)
-            if tokens[close + 1 : close + 2] != [":"]:
-                continue
-            t = _literal(tokens[i + 1 : close])
-            if not t:
-                return ""  # a dynamic key can be any of the keys
-            colon = close + 1
-        elif t == "get" and tokens[i + 1 : i + 2] not in ([], [","], [":"], ["="]):
+        follow = tokens[i + 1 : i + 2]
+        if computed_keys and t == "get" and follow not in ([], [","], [":"]):
             return ""  # a getter computes the value of its key
         if (
             tokens[i : i + 3] == [".", ".", "."]
@@ -153,9 +163,9 @@ def _field(tokens: list[str], *keys: str) -> str | None:
             return ""
         if t.strip("'\"") not in keys:
             continue
-        if value is not None or tokens[colon : colon + 1] not in (["="], [":"]):
+        if value is not None or i + 1 >= len(tokens) or tokens[i + 1] not in ("=", ":"):
             return ""
-        j = colon + 1
+        j = i + 2
         if j < len(tokens) and tokens[j] in ("[", "{"):
             if tokens[j + 2 : j + 3] not in (["]"], ["}"]):
                 return ""
@@ -414,8 +424,8 @@ def _http(
     if name == "fetch":
         if len(args) == 1:
             method = "GET"
-        elif args[1][:1] == ["{"] and args[1][-1:] == ["}"]:
-            explicit = _field(args[1], "method")
+        elif _is_object(args[1]):
+            explicit = _field(args[1], "method", computed_keys=True)
             method = (explicit if explicit is not None else "GET").upper()
         else:
             return None
@@ -447,16 +457,23 @@ def _http(
         method, url = url.split(" ", 1)
     elif name == "axios" and url:
         # axios(url) and axios(url, {...}); the method defaults to GET.
-        if len(args) > 1 and (args[1][:1] != ["{"] or args[1][-1:] != ["}"]):
-            return None
-        explicit = _field(args[1], "method") if len(args) > 1 else None
+        explicit = None
+        if len(args) > 1:
+            if not _is_object(args[1]):
+                return None
+            explicit = _field(args[1], "method", computed_keys=True)
         method = (explicit if explicit is not None else "GET").upper()
     elif name == "axios" or name == "request" and not url:
-        explicit = _field(body, "method")
-        if explicit is None and "axios" in (name, owner) and args[0][:1] == ["{"]:
+        options = args[0][:1] == ["{"]
+        if options:
+            if not _is_object(args[0]):
+                return None
+            body = args[0]
+        explicit = _field(body, "method", computed_keys=options)
+        if explicit is None and options and "axios" in (name, owner):
             explicit = "GET"
         method = (explicit or "").upper()
-        url = _field(body, "url") or ""
+        url = _field(body, "url", computed_keys=options) or ""
     elif name in {"request", "NewRequest", "NewRequestWithContext"}:
         offset = int(name == "NewRequestWithContext")
         if len(args) < offset + 2:

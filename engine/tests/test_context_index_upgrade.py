@@ -107,3 +107,64 @@ def test_context_index_reextracts_python_path_kwarg_from_v6(tmp_path, commit_wor
     rebuilt = context_index.build_context_index(api, snapshot["file_hashes"], snapshot)
     assert rebuilt["version"] > 6
     assert [r["key"] for r in rebuilt["records"]["routes.py"]] == ["POST /v1/shop"]
+
+
+def test_typescript_commonjs_context_and_v9_upgrade(tmp_path, commit_workspace):
+    paths = ["orders.ts", "orders.mts", "orders.cjs", "orders.cts"]
+    source = "function loadOrders() {\n return fetch('/orders');\n}\n"
+    for path in paths:
+        atomic_write_text(tmp_path / path, source)
+    commit_workspace(tmp_path)
+
+    result = query_context(tmp_path, anchors=["/orders"])
+    assert not result["partial"]
+    assert {item["path"] for item in result["evidence"]} == set(paths)
+    for item in result["evidence"]:
+        assert item["contract"] == "GET /orders"
+        assert item["symbol"] == "loadOrders"
+        assert item["lines"] == [1, 3]
+
+    # v9 skipped .cts even when its blob was present in the snapshot.
+    hashes = {path: "unchanged" for path in paths}
+    fresh = context_index.build_context_index(tmp_path, hashes, None)
+    expected = fresh["records"]["orders.ts"]
+    assert len(expected) == 1
+    assert (expected[0]["line"], expected[0]["owner"]) == (2, 1)
+    assert fresh["records"] == {path: expected for path in paths}
+    old_records = dict(fresh["records"])
+    del old_records["orders.cts"]
+    previous = {
+        "file_hashes": hashes,
+        "context_index": {"version": 9, "records": old_records},
+    }
+    assert context_index.build_context_index(tmp_path, hashes, previous) == fresh
+
+
+@pytest.mark.parametrize("version", [7, 10])
+def test_context_index_reextracts_computed_fetch_methods(tmp_path, version):
+    atomic_write_text(tmp_path / "client.ts", "fetch('/orders', {['method']: 'POST'})")
+    hashes = {"client.ts": "unchanged"}
+    fresh = context_index.build_context_index(tmp_path, hashes, None)
+    [row] = fresh["records"]["client.ts"]
+    assert row["key"] == "POST /orders"
+    previous = {
+        "file_hashes": hashes,
+        "context_index": {
+            "version": version,
+            "records": {"client.ts": [dict(row, key="GET /orders")]},
+        },
+    }
+    assert context_index.build_context_index(tmp_path, hashes, previous) == fresh
+
+
+def test_context_index_v11_reextracts_axios_default_method(tmp_path):
+    atomic_write_text(tmp_path / "client.ts", "axios('/orders')")
+    hashes = {"client.ts": "unchanged"}
+    fresh = context_index.build_context_index(tmp_path, hashes, None)
+    [row] = fresh["records"]["client.ts"]
+    assert row["key"] == "GET /orders"
+    previous = {
+        "file_hashes": hashes,
+        "context_index": {"version": 11, "records": {}},
+    }
+    assert context_index.build_context_index(tmp_path, hashes, previous) == fresh

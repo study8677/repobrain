@@ -247,8 +247,8 @@ def _git_run_with_lag(lag: int):
         assert kwargs["stdin"] == subprocess.DEVNULL
         if cmd[:3] == ["git", "rev-parse", "--is-inside-work-tree"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
-        if cmd[:3] == ["git", "rev-list", "--count"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"{lag}\n", stderr="")
+        if cmd[:4] == ["git", "rev-list", "--left-right", "--count"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"0\t{lag}\n", stderr="")
         raise AssertionError(f"unexpected command: {cmd}")
 
     return fake_run
@@ -454,6 +454,69 @@ def test_doctor_reports_stale_knowledge(tmp_path: Path, monkeypatch) -> None:
     assert result.exit_code == 0
     assert "⚠ Knowledge base health:" in result.output
     assert "3 commit(s) behind HEAD" in result.output
+
+
+@pytest.mark.parametrize(
+    ("relation", "expected_detail", "expected_prefix"),
+    [
+        ("current", "0 commit(s) behind HEAD", "✓"),
+        ("ancestor", "2 commit(s) behind HEAD", "⚠"),
+        ("newer", "knowledge from newer commit", "⚠"),
+        ("divergent", "knowledge from divergent commit", "⚠"),
+    ],
+)
+def test_legacy_refresh_sha_only_healthy_at_head(
+    tmp_path: Path, relation: str, expected_detail: str, expected_prefix: str
+) -> None:
+    """Legacy freshness distinguishes exact, ancestor, newer, and divergent commits."""
+    from rb_cli.cli import _knowledge_health
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", *args], cwd=tmp_path, text=True
+        ).strip()
+
+    def commit(message: str) -> str:
+        (tmp_path / "app.py").write_text(message, encoding="utf-8")
+        git("add", "app.py")
+        git("commit", "-qm", message)
+        return git("rev-parse", "HEAD")
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test")
+    first = commit("first")
+    second = commit("second")
+    third = commit("third")
+    if relation == "current":
+        git("checkout", "-q", third)
+        refreshed = third
+    elif relation == "ancestor":
+        git("checkout", "-q", third)
+        refreshed = first
+    elif relation == "newer":
+        git("checkout", "-q", second)
+        refreshed = third
+    else:
+        git("checkout", "-q", "-b", "side", second)
+        refreshed = commit("side")
+        git("checkout", "-q", "main")
+
+    _write_env(tmp_path)
+    _write_knowledge(tmp_path)
+    (tmp_path / ".repobrain" / ".last_refresh_sha").write_text(
+        refreshed + "\n", encoding="utf-8"
+    )
+
+    prefix, detail = _knowledge_health(tmp_path)
+    assert prefix == expected_prefix
+    assert expected_detail in detail
+
+    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
+        result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert f"{expected_prefix} Knowledge base health:" in result.output
+    assert expected_detail in result.output
 
 
 def test_versioned_doctor_follows_checked_out_commit(tmp_path: Path, monkeypatch) -> None:
