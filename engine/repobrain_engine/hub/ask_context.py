@@ -340,7 +340,7 @@ def _build_ask_context(workspace: Path, question: str = "") -> str:
         (knowledge_root(workspace) / "structure.md", ".repobrain/structure.md"),
         (knowledge_root(workspace) / "conventions.md", ".repobrain/conventions.md"),
         (knowledge_root(workspace) / "knowledge_graph.md", ".repobrain/knowledge_graph.md"),
-        (knowledge_root(workspace) / "rules.md", ".repobrain/rules.md"),
+        (control_root(workspace) / "rules.md", ".repobrain/rules.md"),
         (control_root(workspace) / "decisions" / "log.md", ".repobrain/decisions/log.md"),
         (workspace / "CONTEXT.md", "CONTEXT.md"),
         (workspace / "AGENTS.md", "AGENTS.md"),

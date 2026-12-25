@@ -690,11 +690,11 @@ def clean_cmd(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
     force: bool = typer.Option(False, "--force", "-f", help="Force clean without prompting."),
 ) -> None:
-    """Clean agent memory and logs to restore a pristine environment."""
+    """Clean temporary logs/caches. Persisted .repobrain/memory/ is preserved."""
     workspace_path = Path(workspace).expanduser().resolve()
 
     if not force:
-        if not typer.confirm(f"Are you sure you want to clean logs and memory in {workspace_path}?"):
+        if not typer.confirm(f"Are you sure you want to clean temporary logs in {workspace_path}?"):
             console.print("[dim]Aborted clean.[/dim]")
             raise typer.Exit()
 
@@ -704,8 +704,6 @@ def clean_cmd(
     # Directories to clean
     dirs_to_clean = [
         workspace_path / "artifacts" / "logs",
-        workspace_path / ".repobrain" / "memory",
-        workspace_path / "memory", # legacy
     ]
 
     for d in dirs_to_clean:

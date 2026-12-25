@@ -109,7 +109,7 @@ def test_clean_expands_home_relative_and_absolute_workspace(tmp_path: Path, monk
         ("rel-proj", fake_cwd / "rel-proj"),
         (str(abs_dir), abs_dir),
     ]:
-        mem_file = root / ".repobrain" / "memory" / "note.md"
+        mem_file = root / "artifacts" / "logs" / "note.md"
         mem_file.parent.mkdir(parents=True)
         mem_file.write_text("stale\n", encoding="utf-8")
         result = runner.invoke(app, ["clean", "--workspace", raw, "--force"])
