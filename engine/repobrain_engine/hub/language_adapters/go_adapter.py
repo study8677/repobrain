@@ -23,7 +23,7 @@ _TYPE_RE = re.compile(
     r"^type\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s+(?P<kind>struct|interface)\b",
 )
 _TYPE_FALLBACK_RE = re.compile(r"^type\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\b")
-_TYPE_BLOCK_START_RE = re.compile(r"^type\s*\(\s*$")
+_TYPE_BLOCK_START_RE = re.compile(r"^\s*type\s*\(")
 
 # Comments and literals, whose brackets do not count, or one bracket.
 _GO_TOKEN_RE = re.compile(
@@ -197,7 +197,7 @@ class GoLanguageAdapter:
         for index, line in enumerate(lines):
             if index not in top_level:
                 continue
-            if _TYPE_BLOCK_START_RE.match(code_lines[index].strip()):
+            if _TYPE_BLOCK_START_RE.match(code_lines[index]):
                 yield from self._grouped_types(lines, code_lines, index)
             elif line.lstrip().startswith(("func ", "type ")):
                 yield index, self._collect_declaration(lines, code_lines, index)
@@ -205,23 +205,39 @@ class GoLanguageAdapter:
     def _grouped_types(
         self, lines: list[str], code_lines: list[str], block_index: int
     ) -> Iterator[tuple[int, str]]:
-        """Yield the declarations of a ``type ( ... )`` block, each prefixed with ``type``."""
-        start = block_index + 1
-        end = start
-        depth = 0
-        while end < len(lines):
-            depth += sum(code_lines[end].count(char) for char in "([{")
-            depth -= sum(code_lines[end].count(char) for char in ")]}")
-            if depth < 0:
-                break  # The line that closes the block.
-            end += 1
+        """Yield the declarations of a ``type ( ... )`` block, each prefixed with ``type``.
 
-        # Struct fields and interface methods are nested, so they are skipped.
-        top_level = self._top_level_lines("\n".join(lines[start:end]))
-        for index in range(start, end):
-            if index - start in top_level and code_lines[index].strip():
-                declaration = self._collect_declaration(lines, code_lines, index)
-                yield index, f"type {declaration.strip()}"
+        A declaration ends at a newline or ``;`` outside every bracket, so several
+        can share a line, including the lines that open and close the block.
+        """
+        text = "\n".join(lines[block_index:])
+        code = "\n".join(code_lines[block_index:])  # Same offsets as text.
+        start = code.index("(") + 1
+        depth = 0
+        for position in range(start, len(code)):
+            char = code[position]
+            if char in "([{":
+                depth += 1
+                continue
+            if char in ")]}" and depth:
+                depth -= 1
+                continue
+            if depth or char not in ";\n)":
+                continue
+
+            segment_code = code[start:position]
+            if segment_code.strip():
+                first = start + len(segment_code) - len(segment_code.lstrip())
+                declaration = self._collect_declaration(
+                    text[first:position].splitlines(),
+                    code[first:position].splitlines(),
+                    0,
+                )
+                line_index = block_index + code.count("\n", 0, first)
+                yield line_index, f"type {declaration.strip()}"
+            if char == ")":
+                return  # The end of the block.
+            start = position + 1
 
     def _build_signature_summary(
         self,

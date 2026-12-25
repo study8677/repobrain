@@ -1102,3 +1102,27 @@ type Plain struct{}
         ("ID", "type", 10),
         ("Plain", "struct", 13),
     ]
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        "type (User struct{ ID int; Age int }; Repo interface{ Get(); Put() })",
+        "type (\n\tUser struct{}; Repo interface{}\n)",
+        "type (User struct{}\n\tRepo interface{})",
+        "type (User struct{}; /* a; b) */ Repo interface{};)",
+    ],
+)
+def test_go_adapter_splits_grouped_types_on_semicolons(tmp_path: Path, block: str) -> None:
+    """Grouped types sharing a line are all indexed, nested members are not."""
+    content = f"package demo\n\n{block}\n\ntype Plain struct{{}}\n"
+    path = tmp_path / "demo.go"
+    path.write_text(content, encoding="utf-8")
+
+    semantics = GoLanguageAdapter().analyze(tmp_path, path, "demo.go", content)
+
+    assert [(s.name, s.kind) for s in semantics.symbols] == [
+        ("User", "struct"),
+        ("Repo", "interface"),
+        ("Plain", "struct"),
+    ]
