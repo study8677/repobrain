@@ -525,9 +525,15 @@ def test_prefix_anchor_does_not_demote_a_matching_definition(tmp_path, commit_wo
         ("ts", "export async function* computeTotal(order) {}"),
         ("ts", "export let computeTotal = null;"),
         ("js", "const { computeTotal } = data;"),
-        ("js", "const { rate = tax(order, 2), computeTotal } = data;"),
+        ("js", "const { rate = tax(round(order)), computeTotal } = data;"),
+        ("js", "const { order: { computeTotal } } = data;"),
+        ("js", "const [rate = tax(order, 2), computeTotal] = data;"),
+        ("js", "const a = 1, computeTotal = (order) => order.total;"),
         ("go", "func (s *Store) computeTotal(order Order) int { return 0 }"),
         ("c", "static const int computeTotal = 0;"),
+        ("c", "struct Total *computeTotal(struct Order *order) {"),
+        ("rb", "def self.computeTotal(order)"),
+        ("ts", "export enum Step { round = 1, computeTotal }"),
     ],
 )
 def test_definition_ranks_above_calls_beside_another_declaration(
@@ -540,8 +546,10 @@ def test_definition_ranks_above_calls_beside_another_declaration(
         "c_exported.js": "export default computeTotal(order);\n",
         "d_default.js": "const { total = computeTotal(order) } = data;\n",
         "e_nested.js": "const { total = round(2, computeTotal(order)) } = data;\n",
-        "f_plain.js": "computeTotal(order);\n",
-        "g_renamed.js": "const { computeTotal: renamed } = data;\n",
+        "f_later_default.js": "const { a = tax(order), b = computeTotal(order) } = data;\n",
+        "g_later_value.js": "const a = tax(order, 2), b = computeTotal(order);\n",
+        "h_plain.js": "computeTotal(order);\n",
+        "i_renamed.js": "const { computeTotal: renamed } = data;\n",
     }
     for name, text in calls.items():
         atomic_write_text(repo / name, text)

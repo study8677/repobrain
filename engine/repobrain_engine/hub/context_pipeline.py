@@ -32,16 +32,24 @@ _DECLARED_NAME = tuple(
             r"\b(?=func\s*\([^()]*\)\s*(\w*))",
             # const int name, export let name
             r"\b(?=(?:const|export)\s+(?!default\b)[\w<>]+(?:::[\w<>]+)*[\s*&]+(\w*))",
+            # def self.name, class Outer::Name
+            r"\b(?=(?:def|class|struct|enum)\s+@{0,2}\w+(?:(?:::|\.)\w+)*"
+            r"(?:::|\.)(\w+))",
+            # function Module.name, function Module:name
+            r"\b(?=function\s+\w+(?:[.:]\w+)*[.:](\w+))",
+            # struct type *name, class EXPORT_MACRO name
+            r"\b(?=(?:class|struct|enum)\s+\w+[\s*&]+(\w+))",
+            # enum class [[attribute]] name, struct __attribute__((packed)) name
+            r"\b(?=(?:class|struct|enum)\s*(?:\[\[[^\]]*\]\]"
+            r"|\s\w+\s*\((?:[^()]|\([^()]*\))*\))\s*(\w+))",
         ),
     )
 )
-# const { a, key: name, other = fallback(b, c) } = data, export { a as name }.
-# The last word before "=", "," or "}" is the declared name. A default value is
-# an expression, and commas inside a call there do not separate names.
-_NAME_LIST = re.compile(r"\b(?:const|export|type)\s*\{")
-_LISTED_NAME = re.compile(
-    r"[^{}()\[\],=]*(?<!\w)(\w+)\s*(?=[=,}]|$)"
-    r"(?:=(?:[^{}()\[\],]|\([^()]*\))*)?(,)?"
+_BINDING_KEYWORD = re.compile(r"\b(?:const|export|type|enum)\b")
+_BINDING_TOKEN = re.compile(
+    r"""(?P<word>(?:[^\W\d]|\$)[\w$]*) | //.* | \\. | => | [=!<>]=+ | [{}()\[\],;:=<>]
+      | "(?:[^"\\]|\\.)*" | '(?:[^'\\]|\\.)*' | `(?:[^`\\]|\\.)*`""",
+    re.X,
 )
 _STOP = set(
     "the and for from with this what where how does call called which find why are used that into".split()
@@ -95,14 +103,103 @@ def _file_keys(files: list[str], scope: dict[str, Path]) -> set[tuple[str, str]]
     return selected
 
 
+def _bound_names(text: str) -> set[tuple[int, int]]:
+    """Spans of the names bound by const, export let/var, export lists and enums.
+
+    Covers later names (const a = 1, b = 2) and destructuring. One pass over the
+    line: a bracket suspends the state around it, so a comma or a name inside a
+    default value is never taken for a binding.
+    """
+    spans: set[tuple[int, int]] = set()
+    suspended = []
+    # kind is None outside a declaration. In a value, names are only used.
+    kind, in_value = None, False
+    words: list[tuple[int, int]] = []
+    keyed = typed = False
+    angles = 0
+    enum_head = False
+    previous = ""
+
+    def bind() -> None:
+        # The words before "=" are a type and a name, in either order. In a
+        # list, only the last one is bound: { key as name }.
+        spans.update(words if kind in ("const", "let") else words[-1:])
+
+    for token in _BINDING_TOKEN.finditer(text):
+        sign = token[0]
+        in_target = kind is not None and not in_value
+        if token["word"]:
+            enum_head = enum_head or sign == "enum"
+            if (sign == "const" and previous != "as") or (
+                sign in ("let", "var") and previous == "export"
+            ):
+                kind, in_value = "const" if sign == "const" else "let", False
+                words, keyed, typed, angles = [], False, False, 0
+            elif in_target:
+                words.append(token.span())
+        elif sign in ("{", "[", "("):
+            opened = None
+            if sign == "{" and enum_head:
+                opened = "enum"
+            elif in_target:
+                computed_key = sign == "[" and kind == "{" and not keyed
+                # C++: const auto [a, b] = pair
+                unpacked = sign == "[" and previous in ("auto", "&")
+                if kind == "enum":
+                    # Name(payload), Name { payload } or [Attribute] Name
+                    bind()
+                elif not computed_key:
+                    if sign != "(" and (not words or unpacked):
+                        opened = sign
+                    in_value = True
+                words = []
+            elif sign == "{" and previous in ("export", "type"):
+                opened = sign
+            suspended.append((kind, in_value, keyed, typed, angles))
+            kind, in_value, enum_head = opened, False, False
+            words, keyed, typed, angles = [], False, False, 0
+        elif sign in ("}", "]", ")"):
+            if in_target and kind in ("{", "[", "enum"):
+                bind()
+            kind, in_value, keyed, typed, angles = (
+                suspended.pop() if suspended else (None, False, False, False, 0)
+            )
+            words = []
+        elif sign == "," and not angles:
+            if in_target and kind != "const":
+                bind()
+            in_value, words, keyed, typed = False, [], False, False
+        elif sign == ";":
+            if in_target and kind == "let":
+                bind()
+            kind, in_value, enum_head, words = None, False, False, []
+        elif sign == "=" and not angles:
+            if in_target:
+                bind()
+            in_value, words, typed, angles = True, [], False, 0
+        elif sign == ":" and in_target:
+            if kind == "{" and not keyed:
+                keyed = True
+            else:
+                bind()
+                in_value = typed = True
+            words = []
+        elif sign == "<" and (typed or angles or previous == "="):
+            angles += 1
+        elif sign == ">":
+            angles = max(0, angles - 1)
+            words = []
+        previous = sign
+    if kind in ("{", "[", "enum", "let") and not in_value:
+        bind()
+    return spans
+
+
 def _declared_names(text: str) -> list[tuple[int, int]]:
     """Sorted spans of the names that *text* declares, not those it only uses."""
     spans = {found.span(1) for name in _DECLARED_NAME for found in name.finditer(text)}
-    for names in _NAME_LIST.finditer(text):
-        listed = _LISTED_NAME.match(text, names.end())
-        while listed:
-            spans.add(listed.span(1))
-            listed = listed[2] and _LISTED_NAME.match(text, listed.end())
+    if _BINDING_KEYWORD.search(text):
+        spans |= _bound_names(text)
     return sorted(spans)
 
 
