@@ -9,6 +9,7 @@ from repobrain_engine.hub._constants import WORKSPACE_ROOT_MODULE_ID
 from repobrain_engine.hub.scanner import (
     ScanReport,
     detect_modules,
+    extract_git_insights,
     extract_structure,
     full_scan,
     quick_scan,
@@ -832,3 +833,32 @@ def test_extract_structure_almost_full_directory_marks_later_entries_omitted(
     )
     assert marker in result
     assert result == extract_structure(tmp_path)
+
+
+def test_git_insights_count_commits_of_split_and_root_modules(tmp_path: Path) -> None:
+    """Module ids such as engine_hub are not paths; their commits still count."""
+    _init_git_repo(tmp_path)
+    for rel in (
+        "engine/core/hub/a.py",
+        "engine/core/tools/a.py",
+        "engine/core/skills/a.py",
+        "web/a.py",
+        "main.py",
+    ):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", rel], cwd=tmp_path, check=True)
+        subprocess.run(["git", "commit", "-qm", f"add {rel}"], cwd=tmp_path, check=True)
+
+    insights = extract_git_insights(tmp_path)
+
+    assert detect_modules(tmp_path) == [
+        "engine_hub",
+        "engine_skills",
+        "engine_tools",
+        "web",
+        WORKSPACE_ROOT_MODULE_ID,
+    ]
+    for module in detect_modules(tmp_path):
+        assert f"- **{module}**: 1 commits" in insights
