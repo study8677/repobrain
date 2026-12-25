@@ -488,21 +488,21 @@ def _run_scoped(workspace: list[str] | None, args: list[str]) -> int:
 
 @app.command("context")
 def context_cmd(
-    question: str | None = typer.Argument(None, help="Business task to look up locally (context.v2)."),
+    question: str | None = typer.Argument(None, help="Business task to look up locally; defaults to the context.v2 JSON schema."),
     workspace: list[str] | None = typer.Option(None, "--workspace", "-w", help="Repeat for independent Git roots."),
     project: str | None = typer.Option(None, "--project"),
     repo: list[str] | None = typer.Option(None, "--repo"),
-    task: str = typer.Option("", "--task", help="Business task to look up. Use either the positional question or --task, not both."),
+    task: str = typer.Option("", "--task", help="Business task to look up; defaults to the context.v1 JSON schema. Use either the positional question or --task, not both."),
     anchor: list[str] | None = typer.Option(None, "--anchor"),
     file: list[str] | None = typer.Option(None, "--file"),
     expand: list[str] | None = typer.Option(None, "--expand"),
     budget: int = typer.Option(6000, "--budget"),
     impact: bool = typer.Option(False, "--impact"),
-    schema: str | None = typer.Option(None, "--schema", help="Select context.v2 to retrieve published AI analysis."),
+    schema: str | None = typer.Option(None, "--schema", help="Explicit context.v1 or context.v2 schema; overrides the default selected by the input form."),
     cursor: str | None = typer.Option(None, "--cursor", help="Resume with the original task and scope."),
     json_output: bool = typer.Option(False, "--json", help="JSON is the default format."),
 ) -> None:
-    """Get local code evidence from one or more Git checkouts without a model."""
+    """Get local code evidence without a model. Positional questions default to context.v2; --task defaults to context.v1; --schema overrides either."""
     args = ["context", *_scope_args(project, repo), "--budget", str(budget)]
     if question is not None:
         if task:
