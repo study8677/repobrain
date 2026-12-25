@@ -127,6 +127,12 @@ if the file, checkout or commit has changed.
   routing, package and broker uncertainty. Dynamic expressions, custom wrappers
   and proxies can hide calls. Impact mode traces callers of servers and
   subscribers of publishers. Static associations cannot prove runtime delivery.
+- Static contract relation extraction covers `.py`, `.js`, `.jsx`, `.ts`, `.tsx`,
+  `.mjs`, `.cjs`, `.mts`, `.go`, `.java`, `.kt`, `.kts`, and `.proto`. Other
+  indexed source formats—including `.vue`—are eligible for literal text search
+  and index inspection as text-only evidence, but are excluded before lexing
+  during relation extraction and do not produce contract links or impact edges.
+  This is a static coverage boundary, not evidence of runtime behavior.
 - The total compact JSON budget defaults to 6,000 characters (512–100,000).
   Check `omitted`, `omitted_links`, `omitted_impact` and `link_limit_reached`
   even on success. Limit scope or increase the budget if metadata alone is too

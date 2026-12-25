@@ -115,7 +115,7 @@ Llama cualquier API compatible con OpenAI mediante la herramienta integrada `cal
 ## ❓ Preguntas Frecuentes
 
 **P: ¿Qué proveedores LLM están soportados?**
-R: Ejecuta `rb-setup` y elige OpenAI, DeepSeek, Groq, DashScope, NVIDIA NIM, Ollama o un endpoint OpenAI-compatible personalizado. El comando escribe `OPENAI_BASE_URL`, `OPENAI_API_KEY` y `OPENAI_MODEL` en `.env`.
+R: Ejecuta `/repobrain:rb-setup` dentro de Claude Code o `/rb-setup` dentro de Codex CLI, no en una shell, y elige OpenAI, DeepSeek, Groq, DashScope, NVIDIA NIM, Ollama o un endpoint OpenAI-compatible personalizado. El comando escribe `OPENAI_BASE_URL`, `OPENAI_API_KEY` y `OPENAI_MODEL` en `.env`. También puede configurar una [CLI local con sesión iniciada como runner](../../INSTALL.md#local-host-runner-mode-without-an-api-key), sin API key. Consulta la [guía de instalación](../../INSTALL.md).
 
 **P: ¿Cómo agrego una herramienta personalizada?**
 R: ¡Coloca un archivo Python en `engine/repobrain_engine/tools/` con tus funciones. Sin registro necesario! Ver [Características Zero-Config](ZERO_CONFIG.md).

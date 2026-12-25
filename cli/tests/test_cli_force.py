@@ -44,6 +44,20 @@ def test_init_reports_only_copied_templates(tmp_path: Path, monkeypatch, force: 
         assert "--force" in result.output
 
 
+@pytest.mark.parametrize("args", [[], ["--force"]])
+def test_init_rejects_existing_file_target(tmp_path: Path, args: list[str]) -> None:
+    """An existing file is refused with a short error and left as it was."""
+    target = tmp_path / "notes[draft].txt"
+    target.write_text("keep", encoding="utf-8")
+
+    result = runner.invoke(app, ["init", str(target), *args])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)  # a clean exit, not a crash
+    assert result.output.strip() == f"✗ Target is not a directory: {target.resolve()}"
+    assert target.read_text(encoding="utf-8") == "keep"
+
+
 def test_init_skips_existing_without_force(tmp_path: Path) -> None:
     """Without --force, existing files are not overwritten."""
     # First init

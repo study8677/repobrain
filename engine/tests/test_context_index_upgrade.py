@@ -134,3 +134,33 @@ def test_context_index_reextracts_python_rule_kwarg_from_v9(tmp_path, commit_wor
     rebuilt = context_index.build_context_index(api, snapshot["file_hashes"], snapshot)
     assert rebuilt["version"] > 9
     assert [r["key"] for r in rebuilt["records"]["routes.py"]] == ["POST /orders"]
+
+def test_typescript_commonjs_context_and_v9_upgrade(tmp_path, commit_workspace):
+    paths = ["orders.ts", "orders.mts", "orders.cjs", "orders.cts"]
+    source = "function loadOrders() {\n return fetch('/orders');\n}\n"
+    for path in paths:
+        atomic_write_text(tmp_path / path, source)
+    commit_workspace(tmp_path)
+
+    result = query_context(tmp_path, anchors=["/orders"])
+    assert not result["partial"]
+    assert {item["path"] for item in result["evidence"]} == set(paths)
+    for item in result["evidence"]:
+        assert item["contract"] == "GET /orders"
+        assert item["symbol"] == "loadOrders"
+        assert item["lines"] == [1, 3]
+
+    # v9 skipped .cts even when its blob was present in the snapshot.
+    hashes = {path: "unchanged" for path in paths}
+    fresh = context_index.build_context_index(tmp_path, hashes, None)
+    expected = fresh["records"]["orders.ts"]
+    assert len(expected) == 1
+    assert (expected[0]["line"], expected[0]["owner"]) == (2, 1)
+    assert fresh["records"] == {path: expected for path in paths}
+    old_records = dict(fresh["records"])
+    del old_records["orders.cts"]
+    previous = {
+        "file_hashes": hashes,
+        "context_index": {"version": 9, "records": old_records},
+    }
+    assert context_index.build_context_index(tmp_path, hashes, previous) == fresh

@@ -19,10 +19,11 @@ _INDEX_VERSION = 10
 _MAX_BYTES = 2 * 1024 * 1024
 _EXTENSIONS = SOURCE_CODE_EXTS | {
     ".proto",
-    ".vue",
+    ".vue",  # Text-only evidence; excluded from static relation extraction (_EXTS).
     ".mjs",
     ".cjs",
     ".mts",
+    ".cts",
     ".kts",
     ".graphql",
 }

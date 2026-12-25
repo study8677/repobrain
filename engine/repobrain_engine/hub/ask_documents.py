@@ -80,13 +80,20 @@ class DocumentInventory:
 
     def select_modules(self, modules: list[str]) -> list[str]:
         """Preserve module and group order. Never construct paths from routing text."""
+        groups: dict[str, list[str]] | None = None
         selected = []
-        for name in modules:
+        for name in dict.fromkeys(modules):
             single = f"{name}.md"
             if single in self.paths:
                 selected.append(single)
             else:
-                selected.extend(label for label in self.paths if label.startswith(f"{name}/"))
+                if groups is None:
+                    groups = {}
+                    for label in self.paths:
+                        module, separator, _ = label.partition("/")
+                        if separator:
+                            groups.setdefault(module, []).append(label)
+                selected.extend(groups.get(name, []))
         return list(dict.fromkeys(selected))
 
     def read(self, labels: list[str], limit: int) -> DocumentBatch:

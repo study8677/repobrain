@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from repobrain_engine.hub.knowledge_graph import build_knowledge_graph
 from repobrain_engine.hub.language_adapters import get_language_adapter
@@ -119,3 +122,45 @@ def test_java_cpp_csharp_ruby_kotlin_extract_symbols_and_imports(tmp_path: Path)
         if has_main:
             assert "main" in sem.entrypoints, rel
         assert sem.parse_error is None, rel
+
+
+@pytest.mark.parametrize(
+    ("statement", "expected"),
+    [
+        ("import Foundation", ["Foundation"]),
+        ("import struct Foundation.URL", ["Foundation.URL"]),
+        ("import class Foo.Bar", ["Foo.Bar"]),
+        ("import enum Foo.Kind", ["Foo.Kind"]),
+        ("import protocol Foo.Proto", ["Foo.Proto"]),
+        ("import func Foo.helper", ["Foo.helper"]),
+        ("import typealias Foo.Alias", ["Foo.Alias"]),
+        ("import funcTools", ["funcTools"]),
+        ("import structKit", ["structKit"]),
+        ("import classRegistry", ["classRegistry"]),
+        ("import enumKit", ["enumKit"]),
+        ("import protocolBuffers", ["protocolBuffers"]),
+        ("import typealiasKit", ["typealiasKit"]),
+    ],
+)
+def test_swift_import_extraction_requires_whitespace_after_kind(statement, expected):
+    raw = statement.encode("utf-8")
+    node = SimpleNamespace(start_byte=0, end_byte=len(raw))
+    assert TreeSitterLanguageAdapter._extract_imports("swift", node, raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "filename", "expected"),
+    [
+        ("src/UserTest.java", "UserTest.java", True),
+        ("src/UserTests.java", "UserTests.java", True),
+        ("src/OrderTest.cs", "OrderTest.cs", True),
+        ("src/OrderTests.cs", "OrderTests.cs", True),
+        ("src/ParserTests.swift", "ParserTests.swift", True),
+        ("src/MainTest.kt", "MainTest.kt", True),
+        ("src/UserService.java", "UserService.java", False),
+        ("src/protests.swift", "protests.swift", False),
+        ("src/latest.java", "latest.java", False),
+    ],
+)
+def test_is_test_file_recognizes_plural_tests_suffixes(rel_path, filename, expected):
+    assert TreeSitterLanguageAdapter._is_test_file(rel_path, filename) is expected
