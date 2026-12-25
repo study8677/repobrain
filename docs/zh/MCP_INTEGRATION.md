@@ -55,8 +55,9 @@ Agent → MCP 客户端管理器 → 多个 MCP 服务器；本地工具与远�
 | transport | 适用场景 |
 |-----------|----------|
 | `stdio`   | 本地/CLI 服务器 |
-| `http`    | 远端/云端服务 |
-| `sse`     | 兼容 SSE 的 HTTP 服务器 |
+| `http`    | 远端/云端服务（Streamable HTTP） |
+| `streamable-http` | `http` 的别名，行为与 `http` 相同 |
+| `sse`     | 为兼容而接受，当前委托给 Streamable HTTP 客户端（不提供仅支持旧版 SSE 服务器的兼容性） |
 
 ## 🛠️ 内置 MCP 辅助工具
 

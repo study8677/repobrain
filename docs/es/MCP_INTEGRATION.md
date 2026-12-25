@@ -70,8 +70,9 @@ graph TD
 | Transporte | Descripción | Caso de Uso |
 |-----------|-------------|----------|
 | `stdio` | Entrada/Salida Estándar | Servidores locales, herramientas CLI |
-| `http` | HTTP Transmisible | Servidores remotos, servicios en la nube |
-| `sse` | Server-Sent Events | Servidores HTTP heredados |
+| `http` | HTTP Transmisible (Streamable HTTP) | Servidores remotos, servicios en la nube |
+| `streamable-http` | Alias de `http` | Igual que `http` |
+| `sse` | Aceptado por compatibilidad; actualmente delega en el cliente Streamable HTTP | Configuraciones existentes con `sse` (no ofrece compatibilidad con servidores que solo hablen SSE heredado) |
 
 ## 🛠️ Herramientas MCP Integradas
 
