@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from repobrain_engine.hub.knowledge_graph import build_knowledge_graph
+from repobrain_engine.hub.language_adapters.go_adapter import GoLanguageAdapter
 from repobrain_engine.hub.module_grouping import build_file_dependency_graph, group_files, load_module_files
 from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
 from repobrain_engine.hub.scanner import full_scan
@@ -1072,3 +1073,32 @@ def test_typescript_adapter_preserves_nested_test_target_paths(tmp_path: Path) -
         _write_text(file_path, content)
         record = adapter.analyze(workspace, file_path, rel_path, content)
         assert record.test_targets == expected, f"{rel_path}: {record.test_targets!r} != {expected!r}"
+
+
+def test_go_adapter_indexes_grouped_type_declarations(tmp_path: Path) -> None:
+    """Types inside ``type ( ... )`` are indexed, their fields and methods are not."""
+    content = """package demo
+
+type ( // grouped
+\tUser struct {
+\t\tID int
+\t}
+\tRepo interface {
+\t\tGet(id int) User
+\t}
+\tID = int
+)
+
+type Plain struct{}
+"""
+    path = tmp_path / "demo.go"
+    path.write_text(content, encoding="utf-8")
+
+    semantics = GoLanguageAdapter().analyze(tmp_path, path, "demo.go", content)
+
+    assert [(s.name, s.kind, s.line) for s in semantics.symbols] == [
+        ("User", "struct", 4),
+        ("Repo", "interface", 7),
+        ("ID", "type", 10),
+        ("Plain", "struct", 13),
+    ]
