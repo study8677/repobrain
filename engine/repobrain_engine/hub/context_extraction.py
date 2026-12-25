@@ -104,16 +104,35 @@ def _literal(tokens: list[str]) -> str:
     return value
 
 
-def _field(tokens: list[str], *keys: str) -> str | None:
+def _field(tokens: list[str], *keys: str, computed_keys: bool = False) -> str | None:
     """Inspect outer arguments or a flat options object, never nested payloads.
 
     None means absent. Empty string means dynamic or conflicting.
+    Computed keys are only interpreted for JavaScript fetch options.
     """
     if tokens[:1] == ["{"] and tokens[-1:] == ["}"]:
         tokens = tokens[1:-1]
     depth = 0
     value = None
+    skip_until = -1
     for i, t in enumerate(tokens):
+        if i <= skip_until:
+            continue
+        if computed_keys and depth == 0 and t == "[" and (i == 0 or tokens[i - 1] == ","):
+            if i + 3 >= len(tokens) or tokens[i + 2] != "]" or tokens[i + 3] != ":":
+                return ""
+            computed = _literal(tokens[i + 1 : i + 2])
+            if not computed:
+                return ""
+            if computed in keys:
+                if value is not None or i + 4 >= len(tokens):
+                    return ""
+                j = i + 4
+                if j + 1 < len(tokens) and tokens[j + 1] not in (",", "}"):
+                    return ""
+                value = _literal(tokens[j : j + 1])
+            skip_until = i + 2
+            continue
         if t in ("(", "[", "{"):
             depth += 1
         elif t in (")", "]", "}"):
@@ -388,7 +407,7 @@ def _http(
         if len(args) == 1:
             method = "GET"
         elif args[1][:1] == ["{"] and args[1][-1:] == ["}"]:
-            explicit = _field(args[1], "method")
+            explicit = _field(args[1], "method", computed_keys=True)
             method = (explicit if explicit is not None else "GET").upper()
         else:
             return None

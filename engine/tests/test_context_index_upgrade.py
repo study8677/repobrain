@@ -138,3 +138,20 @@ def test_typescript_commonjs_context_and_v9_upgrade(tmp_path, commit_workspace):
         "context_index": {"version": 9, "records": old_records},
     }
     assert context_index.build_context_index(tmp_path, hashes, previous) == fresh
+
+
+@pytest.mark.parametrize("version", [7, 10])
+def test_context_index_reextracts_computed_fetch_methods(tmp_path, version):
+    atomic_write_text(tmp_path / "client.ts", "fetch('/orders', {['method']: 'POST'})")
+    hashes = {"client.ts": "unchanged"}
+    fresh = context_index.build_context_index(tmp_path, hashes, None)
+    [row] = fresh["records"]["client.ts"]
+    assert row["key"] == "POST /orders"
+    previous = {
+        "file_hashes": hashes,
+        "context_index": {
+            "version": version,
+            "records": {"client.ts": [dict(row, key="GET /orders")]},
+        },
+    }
+    assert context_index.build_context_index(tmp_path, hashes, previous) == fresh
