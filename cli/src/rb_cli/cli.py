@@ -655,7 +655,11 @@ def report_cmd(
 ) -> None:
     """Log a report to .repobrain/memory/reports.md (no LLM needed)."""
     workspace_path = Path(workspace).expanduser().resolve()
-    target = append_to_memory(workspace_path, "reports.md", message)
+    try:
+        target = append_to_memory(workspace_path, "reports.md", message)
+    except ValueError as exc:
+        console.print(f"[red]Error: {exc}[/red]")
+        raise typer.Exit(code=2) from exc
     console.print(f"[green]Logged report to {target.relative_to(workspace_path)}[/green]")
 
 
@@ -667,7 +671,11 @@ def log_decision_cmd(
 ) -> None:
     """Log an architectural decision to .repobrain/decisions/log.md (no LLM needed)."""
     workspace_path = Path(workspace).expanduser().resolve()
-    target = append_decision(workspace_path, decision, rationale)
+    try:
+        target = append_decision(workspace_path, decision, rationale)
+    except ValueError as exc:
+        console.print(f"[red]Error: {exc}[/red]")
+        raise typer.Exit(code=2) from exc
     console.print(f"[green]Logged decision to {target.relative_to(workspace_path)}[/green]")
 
 
