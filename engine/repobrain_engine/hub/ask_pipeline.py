@@ -64,13 +64,41 @@ from repobrain_engine.hub.working_context import (
     use_working_context,
 )
 
+
+def _settings_scope(runner_settings: object):
+    """Bind a profile's settings for one answer, or keep the configured ones."""
+    from contextlib import nullcontext
+
+    from repobrain_engine.config import use_request_settings
+
+    if runner_settings is None:
+        return nullcontext()
+    return use_request_settings(runner_settings)
+
+
 async def ask_pipeline(workspace: Path, question: str) -> str:
     """Public Markdown API for existing programmatic callers and MCP."""
     return str(await ask_result(workspace, question))
 
 
-async def ask_result(workspace: Path, question: str) -> AnswerResult:
-    """Pin committed background knowledge while answering against current code."""
+async def ask_result(
+    workspace: Path,
+    question: str,
+    *,
+    runner_settings: object = None,
+) -> AnswerResult:
+    """Pin committed background knowledge while answering against current code.
+
+    Args:
+        workspace: Project workspace to answer about.
+        question: Question to answer.
+        runner_settings: Optional request-local settings that replace the
+            configured ones for this answer only (``rb-ask --profile``). The
+            knowledge generation is still selected with the unchanged workspace
+            settings, so a profiled call reads the same generation as a call
+            without a profile.
+    """
+    from repobrain_engine.config import get_settings
     from repobrain_engine.hub.refresh_lifecycle import generation_config
     from repobrain_engine.hub.storage import use_knowledge_root
     from repobrain_engine.hub.versions import (
@@ -81,14 +109,18 @@ async def ask_result(workspace: Path, question: str) -> AnswerResult:
     )
 
     workspace = workspace.expanduser().resolve()
+    base_settings = get_settings()
     head_sha = workspace_head(workspace)
     versioned = has_generations(workspace)
     if not versioned and head_sha is None:
-        return as_answer(await _ask_selected_generation(workspace, question))
+        with _settings_scope(runner_settings):
+            return as_answer(await _ask_selected_generation(workspace, question))
     if head_sha is None:
         raise ValueError("Cannot determine the current Git commit; run `rb-refresh` in a committed repository.")
     if versioned:
-        pointer = select_ask_generation(workspace, head_sha, generation_config())
+        pointer = select_ask_generation(
+            workspace, head_sha, generation_config(base_settings)
+        )
         if pointer is None:
             raise ValueError(
                 f"No complete compatible knowledge for current commit {head_sha[:12]}. "
@@ -100,7 +132,8 @@ async def ask_result(workspace: Path, question: str) -> AnswerResult:
         root = control_root(workspace)
         artifacts = ("map.md", "agents", "conventions.md", "module_registry.json", "knowledge_graph.json")
         if not any((root / name).exists() for name in artifacts):
-            return as_answer(await _ask_selected_generation(workspace, question))
+            with _settings_scope(runner_settings):
+                return as_answer(await _ask_selected_generation(workspace, question))
         try:
             last_sha = (root / ".last_refresh_sha").read_text(encoding="utf-8").strip()
         except OSError:
@@ -109,7 +142,7 @@ async def ask_result(workspace: Path, question: str) -> AnswerResult:
             raise ValueError("Legacy knowledge is not on current history; run `rb-refresh` / 旧知识库不在当前分支历史上，请先刷新。")
         knowledge_head = last_sha
     context = collect_working_context(workspace, knowledge_head, head_sha)
-    with use_knowledge_root(root), use_working_context(context):
+    with _settings_scope(runner_settings), use_knowledge_root(root), use_working_context(context):
         answer = as_answer(await _ask_selected_generation(workspace, question))
     if workspace_head(workspace) != head_sha:
         raise ValueError("Git HEAD changed during the answer; ask again / 回答期间切换了代码版本，请重新提问。")

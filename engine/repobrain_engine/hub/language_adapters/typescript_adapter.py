@@ -118,9 +118,14 @@ class TypeScriptLanguageAdapter:
             _EXPORT_FROM_RE,
         ):
             for match in pattern.finditer(searchable):
-                if not self._match_starts_in_code(code_mask, match.start()):
+                # A side-effect match can open with indentation, blank lines or
+                # stripped comments, so check where its keyword starts.
+                keyword_start = match.end() - len(match.group(0).lstrip())
+                if not self._match_starts_in_code(code_mask, keyword_start):
                     continue
-                matches.append((match.start(), match.group(1)))
+                # Without semicolons an import can share its start with the one
+                # after it; the specifiers are always in source order.
+                matches.append((match.start(1), match.group(1)))
 
         refs: list[_ImportRef] = []
         for _, raw in sorted(matches, key=lambda item: item[0]):
@@ -138,9 +143,10 @@ class TypeScriptLanguageAdapter:
         """Extract top-level TS/JS declarations without a full parser."""
         symbols: list[SymbolDef] = []
         lines = content.splitlines()
-        masked_lines = self._mask_non_code(content).splitlines()
+        masked_content = self._mask_non_code(content)
+        masked_lines = masked_content.splitlines()
         brace_depth = 0
-        has_main_guard = self._has_main_guard(content)
+        has_main_guard = self._has_main_guard(masked_content)
 
         for index, masked_line in enumerate(masked_lines):
             original = lines[index] if index < len(lines) else ""
@@ -388,7 +394,8 @@ class TypeScriptLanguageAdapter:
         base_dir = posixpath.dirname(rel_path.replace("\\", "/"))
         normalized = posixpath.normpath(posixpath.join(base_dir, raw))
         if normalized == ".":
-            normalized = posixpath.basename(base_dir)
+            # The root has no directory name. Use the same key as an explicit index import.
+            return "index"
         return self._strip_module_suffix(normalized)
 
     def _is_test_file(self, rel_path: str) -> bool:
@@ -416,10 +423,11 @@ class TypeScriptLanguageAdapter:
             basename,
             re.IGNORECASE,
         )
-        if "__tests__" in normalized.split("/"):
-            parts = normalized.split("/")
-            test_index = parts.index("__tests__")
-            target_dir = "/".join(parts[:test_index])
+        parts = normalized.split("/")
+        for test_index, part in enumerate(parts[:-1]):
+            if part.lower() != "__tests__":
+                continue
+            target_dir = "/".join(parts[:test_index] + parts[test_index + 1 : -1])
             raw_name = match.group("name") if match else self._strip_module_suffix(basename)
             return posixpath.normpath(posixpath.join(target_dir, raw_name))
         if match:
@@ -494,12 +502,12 @@ class TypeScriptLanguageAdapter:
             if item.strip()
         ]
 
-    def _has_main_guard(self, content: str) -> bool:
-        """Detect common JS/TS script entrypoint guards."""
+    def _has_main_guard(self, masked_content: str) -> bool:
+        """Detect common JS/TS script entrypoint guards outside comments and strings."""
         return (
-            "require.main === module" in content
-            or "require.main == module" in content
-            or "import.meta.main" in content
+            "require.main === module" in masked_content
+            or "require.main == module" in masked_content
+            or "import.meta.main" in masked_content
         )
 
     def _strip_module_suffix(self, value: str) -> str:
@@ -528,7 +536,9 @@ class TypeScriptLanguageAdapter:
                     result.append(content[index + 1])
                     index += 2
                     continue
-                if char == quote:
+                # Only template literals span lines, so an apostrophe in JSX text or a
+                # regex must not hide the rest of the file.
+                if char == quote or (char == "\n" and quote != "`"):
                     quote = None
                 index += 1
                 continue
@@ -573,7 +583,7 @@ class TypeScriptLanguageAdapter:
                     result.append("\n" if stripped[index + 1] == "\n" else " ")
                     index += 2
                     continue
-                if char == quote:
+                if char == quote or (char == "\n" and quote != "`"):
                     quote = None
                 index += 1
                 continue

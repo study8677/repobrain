@@ -5,7 +5,9 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
+import os
 from pathlib import Path
+import re
 import stat
 from typing import Iterator
 
@@ -41,18 +43,45 @@ _DIFF_PATHS = [
 ]
 
 
+_GIT_PATH = re.compile(r'"(?:[^"\\]|\\.)*"$|\S+$')
+_GIT_ESCAPE = re.compile(rb"\\([0-7]{3}|.)")
+_GIT_CONTROL_ESCAPES = {
+    b"a": b"\a",
+    b"b": b"\b",
+    b"f": b"\f",
+    b"n": b"\n",
+    b"r": b"\r",
+    b"t": b"\t",
+    b"v": b"\v",
+}
+
+
+def _decode_git_path(path: str) -> str:
+    """Return the file name behind a path that Git may have quoted and escaped."""
+    if not path.startswith('"'):
+        return path
+
+    def unescape(match: re.Match[bytes]) -> bytes:
+        code = match[1]
+        if len(code) == 3:
+            return bytes([int(code, 8)])
+        return _GIT_CONTROL_ESCAPES.get(code, code)
+
+    return os.fsdecode(_GIT_ESCAPE.sub(unescape, os.fsencode(path[1:-1])))
+
+
 def _extract_dirty_excluded_paths(status_stdout: str) -> list[str]:
     """Return relative paths from ``git status --porcelain=v1`` that match excluded lockfiles."""
     paths: list[str] = []
     for line in status_stdout.splitlines():
         if len(line) < 4 or line.startswith("?? "):
             continue
-        raw_path = line[3:]
-        if " -> " in raw_path:
-            raw_path = raw_path.split(" -> ", 1)[1]
-        clean = raw_path.strip().strip('"')
-        if clean and Path(clean).name in _EXCLUDED_LOCKFILES:
-            paths.append(clean)
+        match = _GIT_PATH.search(line, 3)
+        if match is None:
+            continue
+        path = _decode_git_path(match[0])
+        if Path(path).name in _EXCLUDED_LOCKFILES:
+            paths.append(path)
     return sorted(set(paths))
 
 

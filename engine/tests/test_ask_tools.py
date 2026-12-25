@@ -210,6 +210,20 @@ def test_list_directory_skips_pycache(tmp_path: Path) -> None:
     assert "main.py" in result
 
 
+def test_list_directory_lists_entries_beside_a_broken_symlink(tmp_path: Path) -> None:
+    (tmp_path / "app.py").write_text("x = 1", encoding="utf-8")
+    try:
+        (tmp_path / "current").symlink_to(tmp_path / "missing")
+    except OSError as exc:
+        pytest.skip(f"Cannot create symlinks here: {exc}")
+
+    result = _make_tools(tmp_path)["list_directory"](".")
+
+    assert not result.startswith("Error")
+    assert "app.py  (5 bytes)" in result
+    assert "current  (unavailable: " in result
+
+
 def test_list_directory_rejects_traversal(tmp_path: Path) -> None:
     tools = _make_tools(tmp_path)
     result = tools["list_directory"]("../../")
@@ -247,6 +261,18 @@ def test_git_file_history_with_repo(tmp_path: Path) -> None:
     tools = _make_tools(tmp_path)
     result = tools["git_file_history"]("app.py")
     assert "initial version" in result
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
+@pytest.mark.parametrize("bad_limit", [0, -1, -50])
+def test_git_file_history_clamps_non_positive_limit(tmp_path: Path, bad_limit: int) -> None:
+    _init_git_repo_with_commits(tmp_path)
+    tools = _make_tools(tmp_path)
+
+    result = tools["git_file_history"]("app.py", limit=bad_limit)
+    assert "Git history for app.py:" in result
+    assert "second version" in result
+    assert "initial version" not in result
 
 
 def test_search_code_records_retrieval_graph_artifacts(tmp_path: Path, monkeypatch) -> None:
@@ -441,3 +467,29 @@ def test_git_diff_merge_commit_preserves_first_parent_patch(tmp_path: Path) -> N
     assert "+def greet():" in result
     assert "+    return 'hi'" in result
     assert "Error:" not in result
+
+# ---------------------------------------------------------------------------
+# search_by_type
+# ---------------------------------------------------------------------------
+
+
+def test_search_by_type_code_includes_c_and_cpp_headers(tmp_path: Path) -> None:
+    for name in ("api.h", "types.HPP", "main.cpp", "shell.sh", "site.css", "notes.md"):
+        (tmp_path / name).write_text("synthetic\n", encoding="utf-8")
+    tools = _make_tools(tmp_path)
+    result = tools["search_by_type"]("code")
+    for name in ("api.h", "types.HPP", "main.cpp", "shell.sh", "site.css"):
+        assert name in result
+    assert "notes.md" not in result
+
+
+def test_search_by_type_code_keeps_exclusions_and_limit(tmp_path: Path) -> None:
+    vendored = tmp_path / "node_modules" / "pkg"
+    vendored.mkdir(parents=True)
+    (vendored / "vendored.h").write_text("synthetic\n", encoding="utf-8")
+    for name in ("a.h", "b.hpp", "c.cpp"):
+        (tmp_path / name).write_text("synthetic\n", encoding="utf-8")
+    tools = _make_tools(tmp_path)
+    result = tools["search_by_type"]("code", limit=2)
+    assert "vendored.h" not in result
+    assert result.startswith("Found 2 file(s) for type 'code':")

@@ -193,6 +193,31 @@ def test_report_rejects_nonexistent_results_path_and_allows_empty_dir(
     assert all(row["status"] == "missing" for row in result["rows"])
 
 
+@pytest.mark.parametrize(
+    "archive,key",
+    [
+        ({"singel": {"static": {"error": "timeout"}}}, "singel"),
+        ({"single": {"statci": {"error": "timeout"}}}, "statci"),
+    ],
+)
+def test_report_rejects_unknown_archive_case_and_arm_keys(tmp_path, archive, key):
+    path = tmp_path / "results.json"
+    atomic_write_json(path, archive)
+    with pytest.raises(ValueError, match=key):
+        bench.report(path)
+
+
+def test_report_accepts_partial_archive_and_keeps_missing_rows(tmp_path):
+    path = tmp_path / "results.json"
+    atomic_write_json(path, {"single": {"static": {"error": "timeout"}}})
+    result = bench.report(path)
+    rows = {(r["case"], r["arm"]): r for r in result["rows"]}
+    assert len(rows) == 10
+    assert rows["single", "static"]["status"] == "timeout"
+    assert sum(row["status"] == "missing" for row in result["rows"]) == 9
+    assert result["arms"]["static"] == {"passed": 0, "planned": 2, "missing": 1}
+
+
 @pytest.mark.parametrize("run", ["pilot", "reviewed"])
 def test_checked_in_trial_can_be_rescored_without_a_provider(run):
     result = bench.report(bench.HERE / "results" / f"{run}.json")

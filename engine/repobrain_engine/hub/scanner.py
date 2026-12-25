@@ -59,6 +59,7 @@ _TEXT_EXTS = set(LANG_MAP) | DOCUMENTATION_EXTS | DATA_EXTS | {".env", ".log"}
 _CONFIG_LINE_LIMIT = 200
 _CONFIG_TOTAL_LIMIT = 30_000
 _ENTRY_POINT_LINE_LIMIT = 50
+_README_LINE_LIMIT = 10
 _DEFAULT_SCAN_TIMEOUT_SECONDS = 0.0
 _DEFAULT_SCAN_MAX_FILES: int | None = None
 _DEFAULT_SCAN_SAMPLE_FILES = 50
@@ -185,7 +186,8 @@ def _classify_file(path: Path) -> tuple[str, str, bool]:
         return "media", mime, True
 
     try:
-        sample = path.read_bytes()[:2048]
+        with path.open("rb") as handle:
+            sample = handle.read(2048)
     except OSError:
         return "other", mime, False
 
@@ -264,16 +266,14 @@ def _finalize_scan_report(report: ScanReport, root: Path, venv_dirs: set[str]) -
             (root / f).exists() for f in ("pytest.ini", "conftest.py")
         )
     report.has_ci = (root / ".github" / "workflows").exists() or (root / ".gitlab-ci.yml").exists()
-    report.has_docker = (root / "Dockerfile").exists() or (root / "docker-compose.yml").exists()
+    report.has_docker = any(
+        (root / f).exists() for f in ("Dockerfile", *_COMPOSE_FILES)
+    )
 
     for name in ("README.md", "readme.md", "README.rst", "README"):
         readme = root / name
         if readme.exists() and scan_file_allowed(readme):
-            try:
-                lines = readme.read_text(encoding="utf-8").splitlines()[:10]
-                report.readme_snippet = "\n".join(lines)
-            except OSError:
-                pass
+            report.readme_snippet = _read_file_head(readme, _README_LINE_LIMIT) or ""
             break
 
     report.config_contents = _read_config_files(root)
@@ -285,13 +285,20 @@ def _finalize_scan_report(report: ScanReport, root: Path, venv_dirs: set[str]) -
 # Config / entry-point / git helpers
 # ---------------------------------------------------------------------------
 
+# The default Compose file names, in the order Docker Compose looks for them.
+_COMPOSE_FILES: tuple[str, ...] = (
+    "compose.yaml",
+    "compose.yml",
+    "docker-compose.yml",
+    "docker-compose.yaml",
+)
+
 _CONFIG_FILES: list[str] = [
     "pyproject.toml",
     "package.json",
     "Cargo.toml",
     "go.mod",
-    "docker-compose.yml",
-    "docker-compose.yaml",
+    *_COMPOSE_FILES,
     "Dockerfile",
     "tsconfig.json",
     ".env.example",
@@ -403,9 +410,13 @@ def _read_entry_points(root: Path, config_contents: dict[str, str]) -> dict[str,
                 data = tomllib.loads(pyproject_text)
                 scripts = data.get("project", {}).get("scripts", {})
                 for _cmd, ref in scripts.items():
-                    mod = ref.split(":")[0].replace(".", "/") + ".py"
+                    module_path = ref.split(":")[0].replace(".", "/")
+                    mod = module_path + ".py"
                     candidates.append(mod)
                     candidates.append(f"src/{mod}")
+                    # Package-initializer layouts: `demo:main` may live in demo/__init__.py.
+                    candidates.append(f"{module_path}/__init__.py")
+                    candidates.append(f"src/{module_path}/__init__.py")
             except (ValueError, KeyError, AttributeError, TypeError):
                 pass
 
@@ -422,6 +433,7 @@ def _read_entry_points(root: Path, config_contents: dict[str, str]) -> dict[str,
     candidates.extend(_COMMON_ENTRY_FILES)
 
     entry_points: dict[str, str] = {}
+    seen_paths: set[Path] = set()
     for rel in candidates:
         if not isinstance(rel, str) or not rel:
             continue
@@ -433,11 +445,12 @@ def _read_entry_points(root: Path, config_contents: dict[str, str]) -> dict[str,
             continue
         if not path.is_file():
             continue
-        if rel in entry_points:
+        if path in seen_paths:
             continue
         text = _read_file_head(path, _ENTRY_POINT_LINE_LIMIT)
         if text is not None:
             entry_points[rel] = text
+            seen_paths.add(path)
         if len(entry_points) >= 5:
             break
 
@@ -845,8 +858,14 @@ def extract_git_insights(root: Path) -> str:
     if modules:
         freq_lines: list[str] = []
         for mod in modules:
+            if mod == WORKSPACE_ROOT_MODULE_ID:
+                # Only the files directly under the root, not every module.
+                pathspec = ":(glob)*"
+            else:
+                # A split module's id ("engine_hub") is not its path.
+                pathspec = f"{resolve_module_path(root, mod).relative_to(root).as_posix()}/"
             try:
-                result = run_git(["log", "--oneline", "--since=3 months ago", "--", f"{mod}/"], cwd=root)
+                result = run_git(["log", "--oneline", "--since=3 months ago", "--", pathspec], cwd=root)
                 if result.returncode == 0:
                     count = len(result.stdout.strip().splitlines()) if result.stdout.strip() else 0
                     freq_lines.append(f"- **{mod}**: {count} commits")

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+import shlex
 import shutil
 import subprocess
 from enum import Enum
@@ -255,6 +257,23 @@ def _write_init_report(target_path: Path, options: RepoInitOptions) -> None:
     report_path.write_text(content, encoding="utf-8")
 
 
+def _shell_quote(path: Path) -> str:
+    """Quote a path for a printed command, leaving ordinary paths unchanged.
+
+    Args:
+        path: Path to show in the command.
+
+    Returns:
+        The path as one shell argument.
+    """
+
+    if os.name == "nt":
+        # list2cmdline would leave cmd.exe metacharacters such as & unquoted.
+        text = str(path)
+        return text if re.fullmatch(r"[\w\\/:.~-]+", text) else f'"{text}"'
+    return shlex.quote(str(path))
+
+
 def _init_git_repo(target_path: Path) -> None:
     """Initialize git repository for destination project.
 
@@ -338,7 +357,7 @@ def initialize_agent_repo(
         _init_git_repo(target_path)
 
     next_steps = [
-        f"cd {target_path}",
+        f"cd {_shell_quote(target_path)}",
         "python3 -m venv venv",
         "source venv/bin/activate",
         "pip install -e ./cli -e './engine[dev]'",

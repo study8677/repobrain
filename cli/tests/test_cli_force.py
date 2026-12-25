@@ -1,7 +1,10 @@
 """Tests for rb init --force flag."""
+import os
+import shlex
 from pathlib import Path
 
 import pytest
+from rich.console import Console
 from typer.testing import CliRunner
 
 import rb_cli.cli as cli
@@ -39,6 +42,20 @@ def test_init_reports_only_copied_templates(tmp_path: Path, monkeypatch, force: 
         assert "custom.txt" not in result.output
         assert "preserved" in result.output
         assert "--force" in result.output
+
+
+@pytest.mark.parametrize("args", [[], ["--force"]])
+def test_init_rejects_existing_file_target(tmp_path: Path, args: list[str]) -> None:
+    """An existing file is refused with a short error and left as it was."""
+    target = tmp_path / "notes[draft].txt"
+    target.write_text("keep", encoding="utf-8")
+
+    result = runner.invoke(app, ["init", str(target), *args])
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)  # a clean exit, not a crash
+    assert result.output.strip() == f"✗ Target is not a directory: {target.resolve()}"
+    assert target.read_text(encoding="utf-8") == "keep"
 
 
 def test_init_skips_existing_without_force(tmp_path: Path) -> None:
@@ -105,3 +122,36 @@ def test_init_bootstrap_files_defer_to_agents_md(tmp_path: Path) -> None:
     assert "Use `AGENTS.md` as the single authoritative behavior file." in cursor
     assert "`AGENTS.md` is the single source of truth for agent behavior." in context
     assert "Behavioral rules are defined in `AGENTS.md`." in repobrain_rules
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell quoting")
+@pytest.mark.parametrize("name", ["project", "My Project", "it's $HOME"])
+def test_init_next_step_cd_is_one_shell_argument(
+    tmp_path: Path, monkeypatch, name: str
+) -> None:
+    """The printed cd command must work for directory names with spaces."""
+    # Wide enough that the panel does not wrap the path.
+    monkeypatch.setattr(cli, "console", Console(width=1000))
+    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
+    target = tmp_path / name
+
+    result = runner.invoke(app, ["init", str(target)])
+
+    assert result.exit_code == 0, result.output
+    line = next(line for line in result.output.splitlines() if "1. cd " in line)
+    command = line.split("1. ", 1)[1].rstrip(" │")
+    assert shlex.split(command) == ["cd", str(target.resolve())]
+
+
+def test_shell_quote_uses_double_quotes_on_windows(monkeypatch) -> None:
+    """cmd.exe and PowerShell both accept double quotes, but not POSIX escapes."""
+    monkeypatch.setattr(cli.os, "name", "nt")
+    assert cli._shell_quote(r"C:\work\demo") == r"C:\work\demo"
+    assert cli._shell_quote(r"C:\work\My Project") == r'"C:\work\My Project"'
+    assert cli._shell_quote(r"C:\Users\R&D (1)\demo") == r'"C:\Users\R&D (1)\demo"'
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell quoting")
+def test_shell_quote_leaves_ordinary_posix_paths_unchanged() -> None:
+    """A path without special characters is printed as it is."""
+    assert cli._shell_quote(Path("/work/demo-1.0")) == "/work/demo-1.0"

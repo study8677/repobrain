@@ -3,10 +3,13 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from repobrain_engine.hub._constants import WORKSPACE_ROOT_MODULE_ID
 from repobrain_engine.hub.scanner import (
     ScanReport,
     detect_modules,
+    extract_git_insights,
     extract_structure,
     full_scan,
     quick_scan,
@@ -71,6 +74,29 @@ def test_full_scan_detects_frameworks(tmp_path: Path) -> None:
     assert report.has_docker
 
 
+@pytest.mark.parametrize(
+    ("filename", "recognized"),
+    [
+        ("Dockerfile", True),
+        ("compose.yaml", True),
+        ("compose.yml", True),
+        ("docker-compose.yaml", True),
+        ("docker-compose.yml", True),
+        ("settings.yaml", False),
+    ],
+)
+def test_full_scan_recognizes_docker_files(
+    tmp_path: Path, filename: str, recognized: bool
+) -> None:
+    """has_docker and the config inventory agree on every Docker file name."""
+    (tmp_path / filename).write_text("services: {}\n", encoding="utf-8")
+
+    report = full_scan(tmp_path)
+
+    assert report.has_docker is recognized
+    assert (filename in report.config_contents) is recognized
+
+
 def test_full_scan_detects_tests(tmp_path: Path) -> None:
     (tmp_path / "tests").mkdir()
     report = full_scan(tmp_path)
@@ -81,6 +107,17 @@ def test_full_scan_reads_readme(tmp_path: Path) -> None:
     (tmp_path / "README.md").write_text("# My Project\nGreat stuff.", encoding="utf-8")
     report = full_scan(tmp_path)
     assert "My Project" in report.readme_snippet
+
+
+def test_full_scan_reads_readme_that_is_not_utf8(tmp_path: Path) -> None:
+    """A README saved in a legacy encoding must not abort the scan."""
+    (tmp_path / "README.md").write_bytes("# My Café\nGreat stuff.".encode("latin-1"))
+    (tmp_path / "main.py").write_text("print('hello')", encoding="utf-8")
+
+    report = full_scan(tmp_path)
+
+    assert report.readme_snippet == "# My Caf\ufffd\nGreat stuff."
+    assert "main.py" in report.entry_points
 
 
 def test_full_scan_skips_node_modules(tmp_path: Path) -> None:
@@ -354,6 +391,34 @@ def test_full_scan_detects_src_layout_entry_points_from_pyproject(tmp_path: Path
     assert "src/rb_cli/cli.py" in report.entry_points
 
 
+def test_full_scan_detects_package_init_entry_points_from_pyproject(tmp_path: Path) -> None:
+    """A console-script target defined in a package __init__.py is detected."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[project.scripts]\ndemo = "demo:main"\n', encoding="utf-8"
+    )
+    pkg_dir = tmp_path / "demo"
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text("def main():\n    pass\n", encoding="utf-8")
+
+    report = full_scan(tmp_path)
+
+    assert "demo/__init__.py" in report.entry_points
+
+
+def test_full_scan_detects_src_layout_package_init_entry_points(tmp_path: Path) -> None:
+    """A src-layout console-script target defined in a package __init__.py is detected."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[project.scripts]\ndemo = "demo:main"\n', encoding="utf-8"
+    )
+    pkg_dir = tmp_path / "src" / "demo"
+    pkg_dir.mkdir(parents=True)
+    (pkg_dir / "__init__.py").write_text("def main():\n    pass\n", encoding="utf-8")
+
+    report = full_scan(tmp_path)
+
+    assert "src/demo/__init__.py" in report.entry_points
+
+
 def test_full_scan_detects_common_entry_files(tmp_path: Path) -> None:
     """Common entry-point filenames are detected as fallback."""
     (tmp_path / "main.py").write_text("if __name__ == '__main__': pass\n", encoding="utf-8")
@@ -374,6 +439,17 @@ def test_full_scan_detects_valid_package_json_main(tmp_path: Path) -> None:
 
     assert "src/index.js" in report.entry_points
     assert "export const ok = true;" in report.entry_points["src/index.js"]
+
+
+@pytest.mark.parametrize("main", ["index.js", "./index.js"])
+def test_full_scan_counts_each_resolved_entry_once(tmp_path: Path, main: str) -> None:
+    (tmp_path / "package.json").write_text(json.dumps({"main": main}), encoding="utf-8")
+    for name in ("index.js", "main.py", "app.py", "manage.py", "main.go"):
+        (tmp_path / name).write_text(name, encoding="utf-8")
+
+    report = full_scan(tmp_path)
+
+    assert list(report.entry_points) == [main, "main.py", "app.py", "manage.py", "main.go"]
 
 
 def test_full_scan_blocks_relative_traversal_in_package_json_main(tmp_path: Path) -> None:
@@ -445,6 +521,78 @@ def test_full_scan_skips_entry_point_on_symlink_loop_runtime_error(
     assert isinstance(report, ScanReport)
     assert "main.py" not in report.entry_points
     assert "app.py" in report.entry_points
+
+
+def test_full_scan_bounds_binary_detection_sample(tmp_path: Path, monkeypatch) -> None:
+    """Fallback binary detection reads only the first 2 KiB of a file."""
+    for position in (2047, 2048):
+        payload = b"a" * position + b"\x00" + b"b" * (65536 - position - 1)
+        (tmp_path / f"measured_{position}.unknown").write_bytes(payload)
+    (tmp_path / "measured_unreadable.unknown").write_bytes(b"content")
+
+    reads: list[tuple[str, int]] = []
+    original_open = Path.open
+
+    class TrackingReader:
+        def __init__(self, inner, name: str) -> None:
+            self.inner = inner
+            self.name = name
+
+        def __enter__(self):
+            self.inner.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.inner.__exit__(*args)
+
+        def read(self, size: int = -1) -> bytes:
+            data = self.inner.read(size)
+            reads.append((self.name, len(data)))
+            return data
+
+        def __getattr__(self, name: str):
+            return getattr(self.inner, name)
+
+    def tracking_open(self: Path, *args, **kwargs):
+        if self.name == "measured_unreadable.unknown":
+            raise PermissionError("unreadable")
+        handle = original_open(self, *args, **kwargs)
+        if self.name.startswith("measured_"):
+            return TrackingReader(handle, self.name)
+        return handle
+
+    monkeypatch.setattr(Path, "open", tracking_open)
+
+    report = full_scan(tmp_path)
+
+    assert len(reads) == 2
+    assert all(size <= 2048 for _, size in reads), reads
+    at_2047 = report.file_metadata["measured_2047.unknown"]
+    assert at_2047["type"] == "binary"
+    assert at_2047["is_binary"] is True
+    at_2048 = report.file_metadata["measured_2048.unknown"]
+    assert at_2048["type"] == "other"
+    assert at_2048["is_binary"] is False
+    unreadable = report.file_metadata["measured_unreadable.unknown"]
+    assert unreadable["type"] == "other"
+    assert unreadable["mime"] == "application/octet-stream"
+    assert unreadable["is_binary"] is False
+    assert report.unreadable_files == 0
+
+
+def test_full_scan_keeps_known_extension_classification(tmp_path: Path) -> None:
+    """Known extensions keep their type and MIME without a binary sample."""
+    (tmp_path / "image.unknown").write_bytes(b"text")
+    (tmp_path / "notes.txt").write_text("Notes\n", encoding="utf-8")
+    (tmp_path / "data.db").write_bytes(b"\x00\x01")
+
+    report = full_scan(tmp_path)
+
+    assert report.file_metadata["notes.txt"]["type"] == "documentation"
+    assert report.file_metadata["notes.txt"]["mime"].startswith("text/plain")
+    assert report.file_metadata["data.db"]["type"] == "data"
+    assert report.file_metadata["data.db"]["is_binary"] is True
+    assert report.file_metadata["image.unknown"]["type"] == "other"
 
 
 def test_full_scan_git_summary_no_git(tmp_path: Path) -> None:
@@ -591,3 +739,137 @@ def test_extract_structure_skips_generated_state_and_artifacts(tmp_path: Path) -
     assert "artifacts" not in result
     assert "src" in result
     assert "app.py" in result
+
+
+def test_extract_structure_ordinary_directory_preserves_entries(tmp_path: Path) -> None:
+    """A directory within budget keeps all rows in deterministic sorted order."""
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "zeta.py").write_text("z = 1\n", encoding="utf-8")
+    (src / "alpha.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+
+    result = extract_structure(tmp_path)
+
+    alpha_rel = str(Path("src") / "alpha.py")
+    zeta_rel = str(Path("src") / "zeta.py")
+    assert f"- `{alpha_rel}` [Python] (2 lines)" in result
+    assert f"- `{zeta_rel}` [Python] (1 lines)" in result
+    assert result.index(alpha_rel) < result.index(zeta_rel)
+    assert "truncated" not in result
+    assert "omitted" not in result
+
+
+def test_extract_structure_oversized_first_directory_keeps_prefix(
+    tmp_path: Path,
+) -> None:
+    """An oversized first directory retains a deterministic prefix plus marker."""
+    src = tmp_path / "src"
+    src.mkdir()
+    total_files = 1500
+    for index in range(total_files):
+        (src / f"file_{index:04d}.py").write_text("x = 1\n", encoding="utf-8")
+    later = tmp_path / "zzz"
+    later.mkdir()
+    (later / "later.py").write_text("y = 2\n", encoding="utf-8")
+
+    result = extract_structure(tmp_path)
+
+    assert len(result) <= 50_000
+    rows = [line for line in result.splitlines() if line.startswith("- `")]
+    assert 0 < len(rows) < total_files
+    expected_rows = [
+        f"- `{Path('src') / f'file_{index:04d}.py'}` [Python] (1 lines)"
+        for index in range(len(rows))
+    ]
+    assert len(rows) == len(expected_rows)
+    for row, expected in zip(rows, expected_rows):
+        assert row == expected, (row, expected)
+    omitted = total_files + 1 - len(rows)
+    marker = (
+        f"(truncated — {omitted} more file entries omitted, "
+        "50000 char limit reached)"
+    )
+    assert marker in result
+    assert "## zzz/" not in result
+    assert result == extract_structure(tmp_path)
+
+
+def test_extract_structure_partial_section_fits_small_budget(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The partial section and its omission marker both respect the limit."""
+    from repobrain_engine.hub import structure
+
+    monkeypatch.setattr(structure, "_STRUCTURE_LIMIT", 800)
+    src = tmp_path / "src"
+    src.mkdir()
+    for index in range(100):
+        (src / f"file_{index:04d}.py").write_text("x = 1\n", encoding="utf-8")
+
+    result = extract_structure(tmp_path)
+
+    assert len(result) <= 800
+    rows = [line for line in result.splitlines() if line.startswith("- `")]
+    assert 0 < len(rows) < 100
+    assert "more file entries omitted" in result
+    assert result.endswith(
+        f"(truncated — {100 - len(rows)} more file entries omitted, "
+        "800 char limit reached)"
+    )
+
+
+def test_extract_structure_almost_full_directory_marks_later_entries_omitted(
+    tmp_path: Path,
+) -> None:
+    """A near-budget first directory still leaves room for an omission marker."""
+    aaa = tmp_path / "aaa"
+    aaa.mkdir()
+    total_files = 1247
+    for index in range(total_files):
+        (aaa / f"file_{index:04d}.py").write_text("x = 1\n", encoding="utf-8")
+    zzz = tmp_path / "zzz"
+    zzz.mkdir()
+    (zzz / "test.py").write_text("y = 2\n", encoding="utf-8")
+
+    result = extract_structure(tmp_path)
+
+    assert len(result) <= 50_000
+    rows = [line for line in result.splitlines() if line.startswith("- `")]
+    assert 0 < len(rows) < total_files
+    assert f"- `{Path('zzz') / 'test.py'}`" not in result
+    omitted = total_files + 1 - len(rows)
+    marker = (
+        f"(truncated — {omitted} more file entries omitted, "
+        "50000 char limit reached)"
+    )
+    assert marker in result
+    assert result == extract_structure(tmp_path)
+
+
+def test_git_insights_count_commits_of_split_and_root_modules(tmp_path: Path) -> None:
+    """Module ids such as engine_hub are not paths; their commits still count."""
+    _init_git_repo(tmp_path)
+    for rel in (
+        "engine/core/hub/a.py",
+        "engine/core/tools/a.py",
+        "engine/core/skills/a.py",
+        "web/a.py",
+        "main.py",
+    ):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", rel], cwd=tmp_path, check=True)
+        subprocess.run(["git", "commit", "-qm", f"add {rel}"], cwd=tmp_path, check=True)
+
+    insights = extract_git_insights(tmp_path)
+
+    assert detect_modules(tmp_path) == [
+        "engine_hub",
+        "engine_skills",
+        "engine_tools",
+        "web",
+        WORKSPACE_ROOT_MODULE_ID,
+    ]
+    for module in detect_modules(tmp_path):
+        assert f"- **{module}**: 1 commits" in insights

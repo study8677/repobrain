@@ -75,7 +75,9 @@ def search_memory_md(
         "--line-number",
         "--max-count",
         str(max_results),
+        "-e",
         search_query,
+        "--",
         str(path),
     ]
     if case_insensitive:

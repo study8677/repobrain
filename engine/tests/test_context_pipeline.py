@@ -3,13 +3,15 @@
 import json
 import shutil
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
 from repobrain_engine import _cli_entry
 from repobrain_engine.hub import context_index
 from repobrain_engine.hub._utils import run_git
-from repobrain_engine.hub.context_pipeline import _pack, _size, query_context
+from repobrain_engine.hub.context_pipeline import _normalized_file_path, _pack, _size, query_context
 from repobrain_engine.hub.project_scope import resolve_scope
 from repobrain_engine.hub.project_pipeline import (
     project_status,
@@ -21,6 +23,20 @@ from repobrain_engine.hub.storage import (
     knowledge_root,
     read_current_pointer,
 )
+
+
+@pytest.mark.parametrize("schema", ["context.v1", "context.v2"])
+@pytest.mark.parametrize(
+    "hint", ["", "   ", "./", "././", "api:", "api:./", "api:   "]
+)
+def test_empty_file_hints_rejected_before_workspace_loading(tmp_path, schema, hint):
+    with pytest.raises(ValueError, match="File hints must name a nonempty path"):
+        query_context(tmp_path / "missing", task="refund", schema=schema, files=[hint])
+
+
+def test_file_hint_normalization_preserves_valid_paths():
+    assert _normalized_file_path("./src/a.py") == "src/a.py"
+    assert _normalized_file_path("api:./src/my file.py") == "src/my file.py"
 
 
 @pytest.fixture
@@ -283,6 +299,38 @@ def test_budget_counts_whole_rows_and_preserves_endpoint_indices(shop):
         assert row["text"] == "\n".join(src[start - 1 : end])
 
 
+def test_budget_keeps_first_evidence_row_that_fits_exactly():
+    row = dict(text="x" * 402)
+    doc = _pack(dict(matches=1), [row], [], [], 512)
+    assert (doc["evidence"], doc["omitted"], _size(doc)) == ([row], 0, 512)
+    doc = _pack(dict(matches=1), [row], [], [], 511)
+    assert (doc["evidence"], doc["omitted"]) == ([], 1)
+    assert _size(doc) <= 511
+
+
+@pytest.mark.parametrize(
+    ("field", "keys"), [("links", ("source", "target")), ("impact", ("via", "index"))]
+)
+def test_budget_keeps_first_relation_that_fits_exactly(field, keys):
+    # The first row never fits, so the relation has to be remapped from 1, 2 to 0, 1.
+    items = [dict(text="x" * 1000), dict(text="A"), dict(text="B")]
+    rows = dict(links=[], impact=[])
+    rows[field] = [dict(zip(keys, (1, 2)))]
+
+    def pack(budget):
+        return _pack(dict(matches=3), items, rows["links"], rows["impact"], budget)
+
+    full = pack(900)
+    assert full["evidence"] == items[1:]
+    assert full[field] == [dict(zip(keys, (0, 1)))]
+    assert (full["omitted"], full["omitted_" + field]) == (1, 0)
+    assert pack(_size(full)) == full
+    clipped = pack(_size(full) - 1)
+    assert clipped["evidence"] == items[1:]
+    assert (clipped[field], clipped["omitted_" + field]) == ([], 1)
+    assert _size(clipped) < _size(full)
+
+
 def test_empty_file_seeds_do_not_create_evidence(tmp_path, commit_workspace):
     atomic_write_text(tmp_path / "empty.py", "")
     atomic_write_text(tmp_path / "main.py", "def run(): return 1")
@@ -380,6 +428,29 @@ def test_bad_cache_isolated_to_one_checkout(shop, change):
     assert "web" in {e["repo"] for e in doc["evidence"]}
 
 
+@pytest.mark.parametrize("separator", ["\f", "\u2028"])
+def test_contract_lines_match_evidence_after_other_line_breaks(tmp_path, commit_workspace, separator):
+    """A form feed is a common section break in Python and is a line to splitlines()."""
+    source = (
+        f"# Setup{separator}\n" * 4
+        + "@app.post('/v2/refund')\ndef issue_refund():\n    pass\n"
+    )
+    atomic_write_text(tmp_path / "api/main.py", source)
+    commit_workspace(tmp_path / "api")
+
+    def read():
+        doc = query_context(tmp_path / "api", anchors=["/v2/refund"])
+        assert not doc["partial"], doc["repos"]
+        row = next(e for e in doc["evidence"] if e.get("contract"))
+        assert row["text"].startswith("@app.post('/v2/refund')")
+        assert row["symbol"] == "issue_refund"
+        return doc["evidence"]
+
+    source_only = read()
+    assert not refresh_project([tmp_path / "api"], scan_only=True)["partial"]
+    assert read() == source_only
+
+
 def test_json_and_quoted_values_are_redacted(shop):
     api = shop / "api"
     atomic_write_text(
@@ -460,6 +531,129 @@ def test_prefix_anchor_does_not_demote_a_matching_definition(tmp_path, commit_wo
     for anchors in (["refund", "refund_order"], ["refund_order", "refund"]):
         doc = query_context(repo, anchors=anchors)
         assert [row["path"] for row in doc["evidence"]] == ["orders.py", "calls.py"]
+
+
+@pytest.mark.parametrize(
+    "suffix, definition",
+    [
+        ("js", "function computeTotal(order) { return 0; }"),
+        ("ts", "export async function* computeTotal(order) {}"),
+        ("ts", "export let computeTotal = null;"),
+        ("js", "const { computeTotal } = data;"),
+        ("js", "const { rate = tax(round(order)), computeTotal } = data;"),
+        ("js", "const { order: { computeTotal } } = data;"),
+        ("js", "const [rate = tax(order, 2), computeTotal] = data;"),
+        ("js", "const a = 1, computeTotal = (order) => order.total;"),
+        ("go", "func (s *Store) computeTotal(order Order) int { return 0 }"),
+        ("c", "static const int computeTotal = 0;"),
+        ("c", "struct Total *computeTotal(struct Order *order) {"),
+        ("rb", "def self.computeTotal(order)"),
+        ("ts", "export enum Step { round = 1, computeTotal }"),
+    ],
+)
+def test_definition_ranks_above_calls_beside_another_declaration(
+    tmp_path, commit_workspace, suffix, definition
+):
+    repo = tmp_path / "repo"
+    calls = {
+        "a_assigned.js": "const result = computeTotal(order);\n",
+        "b_wrapped.js": "function wrap() { return computeTotal(order); }\n",
+        "c_exported.js": "export default computeTotal(order);\n",
+        "d_default.js": "const { total = computeTotal(order) } = data;\n",
+        "e_nested.js": "const { total = round(2, computeTotal(order)) } = data;\n",
+        "f_later_default.js": "const { a = tax(order), b = computeTotal(order) } = data;\n",
+        "g_later_value.js": "const a = tax(order, 2), b = computeTotal(order);\n",
+        "h_plain.js": "computeTotal(order);\n",
+        "i_renamed.js": "const { computeTotal: renamed } = data;\n",
+    }
+    for name, text in calls.items():
+        atomic_write_text(repo / name, text)
+    path = f"z_definition.{suffix}"
+    atomic_write_text(repo / path, definition + "\n")
+    commit_workspace(repo)
+
+    doc = query_context(repo, anchors=["computeTotal"])
+
+    assert [row["path"] for row in doc["evidence"]] == [path, *calls]
+
+
+def test_partial_identifier_does_not_mask_an_exact_call(tmp_path, commit_workspace):
+    repo = tmp_path / "repo"
+    atomic_write_text(repo / "payload_call.py", "payload = load()\n")
+    atomic_write_text(repo / "plain_call.py", "data = load()\n")
+    atomic_write_text(repo / "notes.md", "# load()\n")
+    atomic_write_text(repo / "partial_only.py", "print(payload)\n")
+    commit_workspace(repo)
+
+    doc = query_context(repo, anchors=["load"])
+    paths = [row["path"] for row in doc["evidence"]]
+
+    # The "load" inside "payload" is a partial identifier; the real call later
+    # on the same line must still rank like the unshadowed call, above the
+    # comment. A line with only the partial identifier keeps its penalty.
+    assert set(paths[:2]) == {"payload_call.py", "plain_call.py"}
+    assert paths.index("notes.md") > 1
+    assert "partial_only.py" in paths
+    assert paths.index("partial_only.py") > paths.index("notes.md")
+
+
+def test_definition_keyword_must_fully_precede_the_match(tmp_path, commit_workspace):
+    repo = tmp_path / "repo"
+    atomic_write_text(repo / "exact.js", "connect(port);\n")
+    atomic_write_text(repo / "partial.js", 'export const name = "demo";\n')
+    commit_workspace(repo)
+
+    doc = query_context(repo, anchors=["port"])
+    paths = [row["path"] for row in doc["evidence"]]
+
+    # "port" inside "export" is a partial identifier and the definition
+    # keyword does not precede it, so it must keep its penalty (-15) and
+    # stay below the exact call (10).
+    assert paths[0] == "exact.js"
+    assert paths.index("partial.js") > 0
+
+
+def test_dense_line_scores_the_strongest_occurrence(tmp_path, commit_workspace):
+    repo = tmp_path / "repo"
+    atomic_write_text(repo / "dense.js", "load;" * 2000 + "load()" + "\n")
+    atomic_write_text(repo / "weak.js", "# load()\n")
+    commit_workspace(repo)
+
+    # A budget big enough that the packer does not clip the dense row.
+    doc = query_context(repo, anchors=["load"], budget=100000)
+    paths = [row["path"] for row in doc["evidence"]]
+
+    # The call at the end of the dense line is its strongest hit, so the
+    # dense file must outrank the commented call (score 17). Scoring only the
+    # first occurrence would leave the dense line at 10 and lose.
+    assert paths[0] == "dense.js"
+    assert paths.index("weak.js") > 0
+
+
+@pytest.mark.parametrize("schema", ["context.v1", "context.v2"])
+def test_repeated_task_words_count_as_one_inferred_term(tmp_path, commit_workspace, schema):
+    repo = tmp_path / "repo"
+    atomic_write_text(repo / "main.py", "def loadItems():\n    pass\n")
+    commit_workspace(repo)
+
+    doc = query_context(repo, task="loadItems " * 33, schema=schema)
+    assert [row["path"] for row in doc["evidence"]] == ["main.py"]
+
+
+def test_v1_anchor_limit_counts_distinct_inferred_terms(tmp_path, commit_workspace):
+    repo = tmp_path / "repo"
+    atomic_write_text(repo / "main.py", "def term_0():\n    pass\n")
+    commit_workspace(repo)
+    words = [f"term_{i}" for i in range(33)]
+
+    doc = query_context(repo, task=" ".join(words[:32] * 2))
+    assert [row["path"] for row in doc["evidence"]] == ["main.py"]
+
+    with pytest.raises(ValueError, match="at most 32"):
+        query_context(repo, task=" ".join(words))
+    # Explicit anchors keep their own limit, repeated or not.
+    with pytest.raises(ValueError, match="at most 32"):
+        query_context(repo, anchors=["term_0"] * 33)
 
 
 def test_nonblank_task_without_usable_terms_suggests_exact_anchor(tmp_path, commit_workspace):
@@ -719,6 +913,44 @@ def test_pr_review_impact_summary_empty_impact_reminds_to_enable_impact(shop):
     md = mod.render_impact_summary(with_impact)
     assert sum(line.startswith("| `") for line in md.splitlines()) == 2
     assert "--impact" not in md
+
+
+def _run_pr_review_example(repo):
+    script, _ = _load_pr_review_example()
+    doc = {"schema": "context.v1", "evidence": [], "impact": [], "repos": [repo]}
+    return subprocess.run(
+        [sys.executable, str(script)],
+        input=json.dumps(doc),
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=15,
+    )
+
+
+@pytest.mark.parametrize("state", [[], ["indexed"], {}, {"name": "indexed"}, 1, False])
+@pytest.mark.parametrize("extra", [{}, {"error": "timeout"}])
+def test_pr_review_impact_summary_cli_rejects_non_string_state(state, extra):
+    proc = _run_pr_review_example({"id": "api", "state": state, **extra})
+    assert proc.returncode == 1
+    assert proc.stdout == ""
+    assert proc.stderr == "Error: Field 'state' in each 'repos' entry must be a string or null.\n"
+
+
+@pytest.mark.parametrize(
+    ("repo", "expected"),
+    [
+        ({"id": "api"}, "without a recognised `id` and `state`: api."),
+        ({"id": "api", "state": None}, "without a recognised `id` and `state`: api."),
+        ({"id": "api", "state": "pending"}, "without a recognised `id` and `state`: api."),
+        ({"id": "api", "state": "indexed"}, "Repositories reported as checked: api."),
+        ({"id": "api", "state": "missing"}, "Unavailable repositories: api."),
+    ],
+)
+def test_pr_review_impact_summary_cli_keeps_string_and_absent_states(repo, expected):
+    proc = _run_pr_review_example(repo)
+    assert proc.returncode == 0, proc.stderr
+    assert expected in proc.stdout
 
 
 _SEND_JSON = "const sendJson = (url: string, init: RequestInit) => fetch(url, init)\n"
@@ -1002,7 +1234,7 @@ def test_ripgrep_literal_search_on_eligible_checkout_files(tmp_path, commit_work
                 cwd=root, capture_output=True, text=True, check=False,
             )
             assert raw.returncode in (0, 1), raw.stderr
-            raw_paths = {p.removeprefix("./") for p in raw.stdout.split("\0") if p}
+            raw_paths = {Path(p).as_posix() for p in raw.stdout.split("\0") if p}
             assert raw_paths == git_hits
             # Explicit eligible files bypass rg's traversal ignore rules.
             paths = sorted(p for p in checkout.files if context_index.read_source(root, p) is not None)
@@ -1012,6 +1244,50 @@ def test_ripgrep_literal_search_on_eligible_checkout_files(tmp_path, commit_work
                 cwd=root, capture_output=True, text=True, check=False,
             )
             assert result.returncode in (0, 1), result.stderr
-            actual = {p.removeprefix("./") for p in result.stdout.split("\0") if p}
+            actual = {Path(p).as_posix() for p in result.stdout.split("\0") if p}
             assert actual == eligible_paths
             assert actual - set(checkout.matches) == {"tracked.py"}
+
+
+def test_vue_is_indexed_as_text_only_evidence_without_api_relations(tmp_path, commit_workspace):
+    web, api = tmp_path / "web", tmp_path / "api"
+    atomic_write_text(
+        web / "src/Items.vue",
+        "<template><p>fetch('/items')</p></template>\n"
+        "<!-- fetch('/items') -->\n"
+        "<script setup>\n"
+        "fetch('/items')\n"
+        "</script>\n",
+    )
+    atomic_write_text(
+        web / "src/items.ts",
+        "export function loadItems() {\n    return fetch('/items');\n}\n",
+    )
+    atomic_write_text(
+        api / "main.py",
+        "@app.get('/items')\ndef list_items():\n    return []\n",
+    )
+    commit_workspace(web)
+    commit_workspace(api)
+
+    assert context_index.eligible("src/Items.vue")
+    assert context_index.eligible("src/items.ts")
+
+    index = context_index.build_context_index(
+        web, {"src/Items.vue": "blob-vue", "src/items.ts": "blob-ts"}, None
+    )
+    assert "src/Items.vue" not in index["records"]
+    assert [(r["kind"], r["role"], r["key"]) for r in index["records"]["src/items.ts"]] == [
+        ("http", "client", "GET /items")
+    ]
+
+    vue_doc = query_context([web, api], anchors=["/items"], files=["web:src/Items.vue"])
+    assert not vue_doc["partial"]
+    assert {(row["repo"], row["path"]) for row in vue_doc["evidence"]} == {
+        ("web", "src/Items.vue")
+    }
+    assert vue_doc["links"] == []
+
+    ts_doc = query_context([web, api], anchors=["/items"], files=["web:src/items.ts"])
+    assert not ts_doc["partial"]
+    assert _links(ts_doc) == {("web", "api", "http")}

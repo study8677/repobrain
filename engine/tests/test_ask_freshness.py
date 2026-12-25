@@ -97,6 +97,87 @@ def test_ask_partial_status_reports_degraded_modules(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"{",
+        b"\xff",
+        b"null",
+        b"[]",
+        b'["partial"]',
+        b'"partial"',
+        b"3",
+        b"{}",
+        b'{"modules": null}',
+        b'{"modules": ["cli"]}',
+        b'{"modules": "partial"}',
+    ],
+)
+def test_ask_unusable_status_metadata_has_no_notice(tmp_path: Path, content: bytes) -> None:
+    rb_dir = _write_repobrain(tmp_path, sha=None)
+    (rb_dir / "status.json").write_bytes(content)
+
+    assert _build_workspace_health_notices(tmp_path) == []
+
+
+_MIXED_MODULE_STATUSES = {
+    "worker": "failed",
+    "api": {},
+    "docs": ["partial"],
+    "jobs": None,
+    "web": 1,
+    "core": "success",
+    "cli": "partial",
+}
+
+
+def test_ask_malformed_module_status_keeps_valid_degraded_modules(tmp_path: Path) -> None:
+    rb_dir = _write_repobrain(tmp_path, sha=None)
+    (rb_dir / "status.json").write_text(
+        json.dumps({"modules": _MIXED_MODULE_STATUSES}),
+        encoding="utf-8",
+    )
+
+    assert _build_workspace_health_notices(tmp_path) == [
+        "⚠ Knowledge base has partial/failed module knowledge for: cli, worker."
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "notice"),
+    [
+        ([], ""),
+        (None, ""),
+        (
+            {"modules": _MIXED_MODULE_STATUSES},
+            "⚠ Knowledge base has partial/failed module knowledge for: cli, worker.\n",
+        ),
+    ],
+)
+async def test_ask_answer_survives_malformed_status_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: object,
+    notice: str,
+) -> None:
+    from repobrain_engine.config import reset_settings
+    from repobrain_engine.hub import ask_pipeline as ask_mod
+
+    monkeypatch.setenv("WORKSPACE_PATH", str(tmp_path))
+    monkeypatch.setenv("RB_HOST_RUNNER", "codex")
+    reset_settings()
+    rb_dir = _write_repobrain(tmp_path, sha=None)
+    (rb_dir / "status.json").write_text(json.dumps(status), encoding="utf-8")
+
+    async def _prepared_answer(*args, **kwargs):
+        return "prepared answer"
+
+    monkeypatch.setattr(ask_mod, "_ask_with_host_runner", _prepared_answer)
+
+    assert await ask_mod.ask_pipeline(tmp_path, "What changed?") == f"{notice}prepared answer"
+
+
 @pytest.mark.asyncio
 async def test_ask_host_runner_prepends_workspace_health_notice(
     tmp_path: Path,
@@ -170,6 +251,90 @@ def test_auto_refresh_first_run_triggers_when_kb_missing(tmp_path: Path) -> None
 
     reason = _should_auto_refresh(tmp_path, _AutoRefreshSettings(mode="first-only"))
     assert reason == "no knowledge base found"
+
+
+def _write_map_and_documents(tmp_path: Path, entries: list[str]) -> Path:
+    """Write map.md and the given agents/ entries; a trailing slash makes a directory."""
+    rb_dir = _write_repobrain(tmp_path, sha=None)
+    (rb_dir / "map.md").write_text("api: docs", encoding="utf-8")
+    agents_dir = rb_dir / "agents"
+    agents_dir.mkdir()
+    for entry in entries:
+        path = agents_dir / entry
+        if entry.endswith("/"):
+            path.mkdir()
+        else:
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("agent docs", encoding="utf-8")
+    return agents_dir
+
+
+_EMPTY_INVENTORIES = [
+    pytest.param([], id="empty-agents"),
+    pytest.param(["api/"], id="empty-group"),
+    pytest.param([".draft.md"], id="hidden-document"),
+    pytest.param(["api/.draft.md"], id="hidden-group-document"),
+    pytest.param(["notes.txt", "api/notes.txt"], id="other-files"),
+]
+
+
+@pytest.mark.parametrize("entries", [["api.md"], ["api/group.md"], [".draft.md", "api/group.md"]])
+def test_agent_documents_make_routing_available(tmp_path: Path, entries: list[str]) -> None:
+    from repobrain_engine.hub.ask_pipeline import _structured_artifacts_available
+
+    _write_map_and_documents(tmp_path, entries)
+
+    assert _structured_artifacts_available(tmp_path)
+
+
+@pytest.mark.parametrize("mode", ["stale", "off"])
+@pytest.mark.parametrize("entries", _EMPTY_INVENTORIES)
+@pytest.mark.asyncio
+async def test_empty_inventory_is_reviewed_directly_with_reminder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    entries: list[str],
+    mode: str,
+) -> None:
+    from repobrain_engine.config import reset_settings
+    from repobrain_engine.hub import ask_pipeline as ask_mod
+
+    monkeypatch.setenv("WORKSPACE_PATH", str(tmp_path))
+    monkeypatch.setenv("RB_ASK_AUTO_REFRESH", mode)
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic")
+    monkeypatch.delenv("RB_HOST_RUNNER", raising=False)
+    reset_settings()
+    _write_map_and_documents(tmp_path, entries)
+
+    async def _direct_review(workspace: Path, question: str) -> str:
+        return "direct review"
+
+    monkeypatch.setattr(ask_mod, "answer_from_documents", lambda *args: pytest.fail("Nothing to route"))
+    monkeypatch.setattr(ask_mod, "_ask_with_legacy_swarm", _direct_review)
+
+    assert await ask_mod.ask_pipeline(tmp_path, "What changed?") == "direct review"
+    reminder = "[refresh-needed] no knowledge base found"
+    assert (reminder in capsys.readouterr().err) == (mode == "stale")
+
+
+@pytest.mark.asyncio
+async def test_linked_document_is_still_refused_by_the_inventory(tmp_path: Path) -> None:
+    from repobrain_engine.hub import ask_pipeline as ask_mod
+    from repobrain_engine.hub.ask_documents import DocumentInventory
+
+    outside = tmp_path / "outside.md"
+    outside.write_text("not part of the knowledge base", encoding="utf-8")
+    agents_dir = _write_map_and_documents(tmp_path, [])
+    try:
+        (agents_dir / "api.md").symlink_to(outside)
+    except OSError:
+        pytest.skip("Symlinks are not available")
+
+    # The availability check must neither raise nor hide the refusal behind a direct review.
+    assert ask_mod._structured_artifacts_available(tmp_path)
+    with pytest.raises(ValueError, match="Refusing linked knowledge document"):
+        DocumentInventory.collect(tmp_path)
 
 
 def test_legacy_first_only_now_warns_on_any_committed_drift(

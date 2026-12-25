@@ -47,37 +47,27 @@ def analyze_sentiment(text: str) -> dict:
 
 可用于从本模板初始化一个干净的新项目，避免继承本地运行态数据（如 `.git`、缓存目录、本地虚拟环境、运行时记忆文件）。
 
-## 📚 自动注入上下文
+## 📚 问答上下文选择
 
-把知识文件放到 `.context/` 会被自动拼接进系统提示，Agent 对话天然“带背景”。
+RepoBrain 的问答流程选择受支持的上下文来源，并不会自动将任意 `.context/*.md` 注入每次提示。来源包括已发布的项目知识（如结构和约定）、工作区根目录的 `CONTEXT.md` 和 `AGENTS.md`，以及记忆条目。选择受文件是否存在、问题和字符预算影响；预算耗尽时文件可能被省略。
 
-### 工作方式
-1) 扫描 `.context/` 顶层目录（当前只读取 `.md`）  
-2) 读取内容并注入系统提示  
-3) 每次运行 Agent 时重新加载上下文  
+例如，在工作区根目录添加项目指导：
 
-### 组织建议
+```bash
+if [ ! -e CONTEXT.md ] && [ ! -L CONTEXT.md ]; then
+  (set -C; cat > CONTEXT.md <<'EOF'
+# Project guidance
+Use Google-style docstrings.
+EOF
+  )
+fi
+rb-ask --workspace . "Where is the API implemented?"
 ```
-.context/
-├── README.md                  # 索引
-├── coding_standards.md
-├── security_policies.md
-├── architecture.md
-└── database_schema.md
-```
-保持单文件 <100 行，命名自解释，旧内容及时归档。
 
-## 🔗 工具 + 上下文 如何协同
-
-**场景**：构建数据分析工具  
-- 上下文：`.context/database_schema.md` 记录表结构  
-- 工具：`engine/repobrain_engine/tools/db_query.py` 提供查询函数  
-- 对话：直接让 Agent“查找最近一月创建的用户”，它既“知道”结构，也“能”查询。
+问答上下文构建器可在预算允许时选择该文件。脚手架创建的宿主或运行时上下文 profile 与 RepoBrain 问答流程选择的来源不同；创建 profile 不会使任意 Markdown 文件自动进入问答上下文。
 
 ## 🎓 最佳实践
 - 工具：写清 docstring 与类型；避免通配导入；函数单一职责。  
-- 上下文：精简、可维护，关键文件优先放在 `.context/` 顶层；内容稳定的放上下文，动态操作放工具。  
-- 性能：控制上下文总量（推荐 <50KB），定期清理旧文件。  
 
 ## 🐛 排查指引
 
@@ -85,14 +75,6 @@ def analyze_sentiment(text: str) -> dict:
 ```bash
 ls -la engine/repobrain_engine/tools/
 python -m py_compile engine/repobrain_engine/tools/my_tool.py
-rb-refresh --workspace .  # 重新刷新知识库
-```
-
-**上下文未注入？**
-```bash
-ls -la .context/
-cat .context/your_file.md
-du -sh .context/
 rb-refresh --workspace .  # 重新刷新知识库
 ```
 
