@@ -518,6 +518,50 @@ def test_prefix_anchor_does_not_demote_a_matching_definition(tmp_path, commit_wo
         assert [row["path"] for row in doc["evidence"]] == ["orders.py", "calls.py"]
 
 
+@pytest.mark.parametrize(
+    "suffix, definition",
+    [
+        ("js", "function computeTotal(order) { return 0; }"),
+        ("ts", "export async function* computeTotal(order) {}"),
+        ("ts", "export let computeTotal = null;"),
+        ("js", "const { computeTotal } = data;"),
+        ("js", "const { rate = tax(round(order)), computeTotal } = data;"),
+        ("js", "const { order: { computeTotal } } = data;"),
+        ("js", "const [rate = tax(order, 2), computeTotal] = data;"),
+        ("js", "const a = 1, computeTotal = (order) => order.total;"),
+        ("go", "func (s *Store) computeTotal(order Order) int { return 0 }"),
+        ("c", "static const int computeTotal = 0;"),
+        ("c", "struct Total *computeTotal(struct Order *order) {"),
+        ("rb", "def self.computeTotal(order)"),
+        ("ts", "export enum Step { round = 1, computeTotal }"),
+    ],
+)
+def test_definition_ranks_above_calls_beside_another_declaration(
+    tmp_path, commit_workspace, suffix, definition
+):
+    repo = tmp_path / "repo"
+    calls = {
+        "a_assigned.js": "const result = computeTotal(order);\n",
+        "b_wrapped.js": "function wrap() { return computeTotal(order); }\n",
+        "c_exported.js": "export default computeTotal(order);\n",
+        "d_default.js": "const { total = computeTotal(order) } = data;\n",
+        "e_nested.js": "const { total = round(2, computeTotal(order)) } = data;\n",
+        "f_later_default.js": "const { a = tax(order), b = computeTotal(order) } = data;\n",
+        "g_later_value.js": "const a = tax(order, 2), b = computeTotal(order);\n",
+        "h_plain.js": "computeTotal(order);\n",
+        "i_renamed.js": "const { computeTotal: renamed } = data;\n",
+    }
+    for name, text in calls.items():
+        atomic_write_text(repo / name, text)
+    path = f"z_definition.{suffix}"
+    atomic_write_text(repo / path, definition + "\n")
+    commit_workspace(repo)
+
+    doc = query_context(repo, anchors=["computeTotal"])
+
+    assert [row["path"] for row in doc["evidence"]] == [path, *calls]
+
+
 def test_partial_identifier_does_not_mask_an_exact_call(tmp_path, commit_workspace):
     repo = tmp_path / "repo"
     atomic_write_text(repo / "payload_call.py", "payload = load()\n")
