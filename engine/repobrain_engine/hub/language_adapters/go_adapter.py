@@ -162,7 +162,7 @@ class GoLanguageAdapter:
                 )
                 continue
 
-            type_match = _TYPE_RE.match(self._type_header(code_lines, index))
+            type_match = _TYPE_RE.match(self._type_header(declaration))
             if type_match:
                 symbols.append(
                     SymbolDef(
@@ -359,14 +359,9 @@ class GoLanguageAdapter:
                 break
         return "\n".join(collected)
 
-    def _type_header(self, code_lines: list[str], start_index: int) -> str:
-        """Return a type declaration's first line without its type parameters."""
-        header = ""
-        for line in code_lines[start_index:]:
-            header += line + " "
-            if header.count("[") <= header.count("]"):
-                break
-        header = self._normalize_spaces(header)
+    def _type_header(self, declaration: str) -> str:
+        """Return a type declaration without its comments and type parameters."""
+        header = self._normalize_spaces(self._blank_comments_and_literals(declaration))
 
         start = header.find("[")
         # Type parameters follow the name directly: "Stack[T any]", not "Grid [3]int".

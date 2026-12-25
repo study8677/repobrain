@@ -410,6 +410,9 @@ def test_go_adapter_extracts_generic_declarations(tmp_path: Path) -> None:
             "type Tree[\n\tK comparable, /* ]\n\t] */\n\tV any,\n] struct {\n}\n\n"
             "type Doc[T any] /* doc */ struct {}\n\n"
             "type Stack[T any]struct{}\n\n"
+            "type (\n\tBox[T any] struct{}\n"
+            "\tKeyed[K comparable /* ] */, V any]interface{}; Alias[T any] = Box[T]\n)\n\n"
+            "type ( Inline[T any] struct{} )\n\n"
             "func Map[T, U any](in []T, f func(T) U) []U {\n\treturn nil\n}\n\n"
             "func (c *Cache[K, V]) Get(key K) V {\n\treturn c.items[key]\n}\n\n"
             "func (Cache[K, V]) Len() int {\n\treturn 0\n}\n"
@@ -429,6 +432,10 @@ def test_go_adapter_extracts_generic_declarations(tmp_path: Path) -> None:
         ("struct", "Tree"),
         ("struct", "Doc"),
         ("struct", "Stack"),
+        ("struct", "Box"),
+        ("interface", "Keyed"),
+        ("type", "Alias"),
+        ("struct", "Inline"),
         ("function", "Map"),
         ("method", "Cache.Get"),
         ("method", "Cache.Len"),
