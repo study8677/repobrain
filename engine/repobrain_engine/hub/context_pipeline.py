@@ -86,6 +86,16 @@ def _terms(task: str, anchors: list[str], *, bounded_task: bool = False) -> list
     return list(dict.fromkeys(terms))
 
 
+def _normalized_file_path(value: str) -> str:
+    path = value.split(":", 1)[1] if ":" in value else value
+    path = path.strip()
+    while path.startswith("./"):
+        path = path[2:].strip()
+    if not path:
+        raise ValueError("File hints must name a nonempty path.")
+    return path
+
+
 def _file_keys(files: list[str], scope: dict[str, Path]) -> set[tuple[str, str]]:
     selected = set()
     for value in files:
@@ -97,8 +107,7 @@ def _file_keys(files: list[str], scope: dict[str, Path]) -> set[tuple[str, str]]
             raise ValueError("Qualify --file with repo:path for a project.")
         if repo not in scope:
             raise ValueError(f"Unknown repository for --file: {repo}")
-        while path.startswith("./"):
-            path = path[2:]
+        path = _normalized_file_path(value)
         selected.add((repo, path))
     return selected
 
@@ -432,6 +441,8 @@ def query_context(
         raise ValueError(
             "Supply a code anchor, file, searchable task or evidence reference."
         )
+    for value in files or []:
+        _normalized_file_path(value)
     scope = resolve_scope(workspace, project, repos, discover=discover)
     selected = _file_keys(files or [], scope)
     checkouts, states = {}, []

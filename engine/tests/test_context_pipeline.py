@@ -10,7 +10,7 @@ import pytest
 from repobrain_engine import _cli_entry
 from repobrain_engine.hub import context_index
 from repobrain_engine.hub._utils import run_git
-from repobrain_engine.hub.context_pipeline import _pack, _size, query_context
+from repobrain_engine.hub.context_pipeline import _normalized_file_path, _pack, _size, query_context
 from repobrain_engine.hub.project_scope import resolve_scope
 from repobrain_engine.hub.project_pipeline import (
     project_status,
@@ -22,6 +22,20 @@ from repobrain_engine.hub.storage import (
     knowledge_root,
     read_current_pointer,
 )
+
+
+@pytest.mark.parametrize("schema", ["context.v1", "context.v2"])
+@pytest.mark.parametrize(
+    "hint", ["", "   ", "./", "././", "api:", "api:./", "api:   "]
+)
+def test_empty_file_hints_rejected_before_workspace_loading(tmp_path, schema, hint):
+    with pytest.raises(ValueError, match="File hints must name a nonempty path"):
+        query_context(tmp_path / "missing", task="refund", schema=schema, files=[hint])
+
+
+def test_file_hint_normalization_preserves_valid_paths():
+    assert _normalized_file_path("./src/a.py") == "src/a.py"
+    assert _normalized_file_path("api:./src/my file.py") == "src/my file.py"
 
 
 @pytest.fixture
