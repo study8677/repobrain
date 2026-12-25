@@ -116,6 +116,92 @@ def test_select_ask_generation_uses_single_rev_list_call(tmp_path, monkeypatch) 
     assert not any(call[0] == "merge-base" for call in git_calls)
 
 
+_ANCESTOR_HEADS = {
+    "head": "a" * 40,
+    "near": "b" * 40,
+    "older": "c" * 40,
+    "sibling": "d" * 40,
+}
+
+
+def _ancestor_scan_fixture(monkeypatch, *, cap, scan_lines, scan_returncode=0,
+                           reachable=(), counts=None):
+    """Return deterministic mocked Git responses for _ancestor_distances."""
+    heads = _ANCESTOR_HEADS
+    calls = []
+    counts = counts or {"near": "1", "older": "7"}
+
+    def fake_run_git(args, *, cwd, timeout=15.0):
+        calls.append(list(args))
+        if args[:2] == ["rev-list", f"--max-count={cap}"]:
+            return SimpleNamespace(
+                returncode=scan_returncode,
+                stdout="".join(f"{sha}\n" for sha in scan_lines),
+                stderr="",
+            )
+        if args[:2] == ["rev-list", "--count"]:
+            saved_head = args[2].split("..", 1)[0]
+            name = next(name for name, sha in heads.items() if sha == saved_head)
+            return SimpleNamespace(returncode=0, stdout=f"{counts[name]}\n", stderr="")
+        if args[:2] == ["merge-base", "--is-ancestor"]:
+            return SimpleNamespace(returncode=0 if args[2] in reachable else 1, stdout="", stderr="")
+        raise AssertionError(f"unexpected git call: {args}")
+
+    monkeypatch.setattr(versions, "_ANCESTOR_SCAN_LIMIT", cap)
+    monkeypatch.setattr(versions, "run_git", fake_run_git)
+    candidates = {heads["near"], heads["older"], heads["sibling"]}
+    return heads, candidates, calls
+
+
+def test_ancestor_distances_complete_short_scan(tmp_path, monkeypatch) -> None:
+    heads = _ANCESTOR_HEADS
+    heads, candidates, calls = _ancestor_scan_fixture(
+        monkeypatch, cap=4, scan_lines=[heads["head"], heads["near"], heads["older"]],
+    )
+
+    distances = versions._ancestor_distances(tmp_path, heads["head"], candidates)
+
+    assert distances == {heads["near"]: 1, heads["older"]: 7}
+    assert not any(call[0] == "merge-base" for call in calls)
+    assert sorted(distances, key=distances.get) == [heads["near"], heads["older"]]
+
+
+def test_ancestor_distances_exactly_capped_scan_checks_unresolved(tmp_path, monkeypatch) -> None:
+    heads = _ANCESTOR_HEADS
+    heads, candidates, calls = _ancestor_scan_fixture(
+        monkeypatch, cap=2, scan_lines=[heads["head"], heads["near"]], reachable={heads["older"]},
+    )
+
+    distances = versions._ancestor_distances(tmp_path, heads["head"], candidates)
+
+    assert distances == {heads["near"]: 1, heads["older"]: 7}
+    merge_base_candidates = {
+        call[2] for call in calls if call[:2] == ["merge-base", "--is-ancestor"]
+    }
+    assert merge_base_candidates == {heads["older"], heads["sibling"]}
+    assert sorted(distances, key=distances.get) == [heads["near"], heads["older"]]
+
+
+def test_ancestor_distances_failed_scan_checks_every_candidate(tmp_path, monkeypatch) -> None:
+    heads = _ANCESTOR_HEADS
+    heads, candidates, calls = _ancestor_scan_fixture(
+        monkeypatch,
+        cap=2,
+        scan_lines=[],
+        scan_returncode=128,
+        reachable={heads["near"], heads["older"]},
+    )
+
+    distances = versions._ancestor_distances(tmp_path, heads["head"], candidates)
+
+    assert distances == {heads["near"]: 1, heads["older"]: 7}
+    merge_base_candidates = {
+        call[2] for call in calls if call[:2] == ["merge-base", "--is-ancestor"]
+    }
+    assert merge_base_candidates == candidates
+    assert sorted(distances, key=distances.get) == [heads["near"], heads["older"]]
+
+
 def test_prune_generations_defers_in_use_generation(tmp_path, monkeypatch) -> None:
     from repobrain_engine.hub.storage import use_knowledge_root
 
