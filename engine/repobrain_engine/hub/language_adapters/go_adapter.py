@@ -165,7 +165,7 @@ class GoLanguageAdapter:
                 )
                 continue
 
-            type_match = _TYPE_RE.match(self._type_header(lines, index))
+            type_match = _TYPE_RE.match(self._type_header(code_lines, index))
             if type_match:
                 symbols.append(
                     SymbolDef(
@@ -312,11 +312,11 @@ class GoLanguageAdapter:
                 break
         return "\n".join(collected)
 
-    def _type_header(self, lines: list[str], start_index: int) -> str:
-        """Return a type declaration's first line without comments and type parameters."""
+    def _type_header(self, code_lines: list[str], start_index: int) -> str:
+        """Return a type declaration's first line without its type parameters."""
         header = ""
-        for line in lines[start_index:]:
-            header += line.split("//", 1)[0] + " "
+        for line in code_lines[start_index:]:
+            header += line + " "
             if header.count("[") <= header.count("]"):
                 break
         header = self._normalize_spaces(header)
@@ -329,7 +329,7 @@ class GoLanguageAdapter:
         for end in range(start, len(header)):
             depth += {"[": 1, "]": -1}.get(header[end], 0)
             if depth == 0:
-                return header[:start] + header[end + 1 :]
+                return self._normalize_spaces(f"{header[:start]} {header[end + 1 :]}")
         return header
 
     def _receiver_type(self, receiver: str) -> str:
