@@ -1007,6 +1007,42 @@ def test_python_adapter_keeps_whole_signatures(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("separator", ["\x0b", "\x0c", "\x1c", "\x85", "\u2028", "\u2029"])
+def test_python_adapter_splits_lines_like_the_parser(tmp_path: Path, separator: str) -> None:
+    """Characters that only str.splitlines treats as line breaks must not shift signatures."""
+    path = tmp_path / "text.py"
+    _write_text(
+        path,
+        (
+            f'TEXT = """a{separator}b\n"""\n\n'
+            f'def split(sep="{separator}"):\n    return sep\n\n'
+            "class Page:\n    def number(self) -> int:\n        return 1\n"
+        ),
+    )
+
+    semantics = analyze_source_file(tmp_path, path)
+
+    assert [symbol.signature for symbol in semantics.symbols] == [
+        f'def split(sep="{separator}"):',
+        "class Page:",
+    ]
+    assert "    def number(self) -> int:" in semantics.signature_summary
+
+
+def test_python_adapter_keeps_a_lambda_in_the_return_annotation(tmp_path: Path) -> None:
+    """The colon of a lambda does not end the signature."""
+    path = tmp_path / "annotations.py"
+    nested = "def nested() -> lambda x=lambda: 1: (\n    x\n):"
+    _write_text(path, f"def f(x) -> lambda y: (\n    y\n):\n    pass\n\n{nested}\n    pass\n")
+
+    semantics = analyze_source_file(tmp_path, path)
+
+    assert [symbol.signature for symbol in semantics.symbols] == [
+        "def f(x) -> lambda y: (\n    y\n):",
+        nested,
+    ]
+
+
 def test_typescript_adapter_preserves_nested_test_target_paths(tmp_path: Path) -> None:
     """Removing __tests__ must keep nested subdirectories in inferred target paths."""
     from repobrain_engine.hub.language_adapters.typescript_adapter import TypeScriptLanguageAdapter
