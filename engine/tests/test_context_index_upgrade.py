@@ -109,7 +109,7 @@ def test_context_index_reextracts_python_path_kwarg_from_v6(tmp_path, commit_wor
     assert [r["key"] for r in rebuilt["records"]["routes.py"]] == ["POST /v1/shop"]
 
 
-def test_context_index_reextracts_combined_event_scope_from_v7(tmp_path, commit_workspace):
+def test_context_index_reextracts_combined_event_scope_from_v9(tmp_path, commit_workspace):
     shop, blue, green = roots = [tmp_path / name for name in ("shop", "blue", "green")]
     scope = "namespace='orders', broker='{}'"
     atomic_write_text(
@@ -129,8 +129,8 @@ def test_context_index_reextracts_combined_event_scope_from_v7(tmp_path, commit_
         path = knowledge_root(root) / "snapshot.json"
         snapshot = json.loads(path.read_text(encoding="utf-8"))
         cache = snapshot["context_index"]
-        cache["version"] = 7
-        # v7 dropped every scope field when a call named more than one.
+        cache["version"] = 9
+        # v9 dropped every scope field when a call named more than one.
         for row in cache["records"]["events.py"]:
             row.pop("namespace", None)
             row.pop("broker", None)

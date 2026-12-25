@@ -107,6 +107,30 @@ def _literal(tokens: list[str]) -> str:
     return value
 
 
+def _literal_unpack(tokens: list[str], start: int) -> list[str] | None:
+    """Return the object literal unpacked at start if each of its keys is static."""
+    python = tokens[start] == "*"
+    start += 2 if python else 3
+    if tokens[start : start + 1] != ["{"]:
+        return None
+    depth = 0
+    for i in range(start, len(tokens)):
+        t = tokens[i]
+        if depth == 1 and tokens[i - 1] in ("{", ",") and t not in ("}", "*", "."):
+            # Python evaluates a bare name used as a key, JavaScript does not.
+            static = _literal([t]) or not python and t.isidentifier()
+            ends = (":",) if python else (":", ",", "}")
+            if not static or tokens[i + 1 : i + 2] not in [[end] for end in ends]:
+                return None
+        if t in ("(", "[", "{"):
+            depth += 1
+        elif t in (")", "]", "}"):
+            depth -= 1
+            if not depth:
+                break
+    return tokens[start : i + 1] if tokens[i + 1 : i + 2] in ([], [","]) else None
+
+
 def _field(tokens: list[str], *keys: str) -> str | None:
     """Inspect outer arguments or a flat options object, never nested payloads.
 
@@ -128,7 +152,14 @@ def _field(tokens: list[str], *keys: str) -> str | None:
             or t == "*"
             and tokens[i : i + 2] == ["*", "*"]
         ):
-            return ""
+            unpacked = _literal_unpack(tokens, i)
+            found = "" if unpacked is None else _field(unpacked, *keys)
+            if found is None:
+                continue
+            if value is not None or not found:
+                return ""
+            value = found
+            continue
         if t.strip("'\"") not in keys:
             continue
         if value is not None or i + 1 >= len(tokens) or tokens[i + 1] not in ("=", ":"):
