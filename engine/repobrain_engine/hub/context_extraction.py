@@ -25,6 +25,7 @@ _EXTS = {
     ".mjs",
     ".cjs",
     ".mts",
+    ".cts",
     ".go",
     ".java",
     ".kt",
@@ -73,7 +74,7 @@ _CONTRACT_HINT = re.compile(
     + r"|\w*Mapping|\w*Stub|New\w+Client|APIRouter)\s*\(",
     re.I,
 )
-_JS_EXTS = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts"}
+_JS_EXTS = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"}
 _WORD = r"[A-Za-z_]\w*"
 _RPC_PATH = re.compile(rf"/?((?:{_WORD}\.)*{_WORD})/({_WORD})")
 _QUOTED = r""""(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`[^`]*`"""
