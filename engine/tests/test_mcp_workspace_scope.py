@@ -276,3 +276,22 @@ async def test_scan_only_refresh_does_not_write_to_stdout(tmp_path, monkeypatch,
     assert status.overall_status == "success"
     assert captured.out == ""
     assert "Refresh status: success" in captured.err
+
+
+def test_help_explains_workspace_resolution(monkeypatch, capsys):
+    """--help states the real precedence, upward discovery and client roots."""
+    monkeypatch.setattr(sys, "argv", ["rb-mcp", "--help"])
+
+    with pytest.raises(SystemExit) as exit_info:
+        mcp_server.main()
+
+    assert exit_info.value.code == 0
+    text = " ".join(capsys.readouterr().out.split())
+    assert (
+        "Resolution order: this flag, WORKSPACE_PATH, the nearest parent of the "
+        "current directory containing .env or .git, then the current directory."
+    ) in text
+    assert "may use the single root the MCP client offers" in text
+    assert "Use this flag or --project when discovery picks the wrong checkout." in text
+    assert "Its directory becomes the workspace" in text
+
