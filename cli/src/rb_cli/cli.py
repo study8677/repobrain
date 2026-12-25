@@ -128,9 +128,14 @@ def _run_hub(workspace: Path, *args: str) -> int:
         console.print(f"[red]Unsupported engine command: {command}[/red]")
         return 1
 
+    engine_args = list(args[1:])
+    # Options have to come before "--"; everything after it is a literal argument.
+    options_end = engine_args.index("--") if "--" in engine_args else len(engine_args)
+    engine_args[options_end:options_end] = ["--workspace", str(workspace)]
+
     script_path = shutil.which(script_name)
     if script_path:
-        cmd = [script_path] + list(args[1:]) + ["--workspace", str(workspace)]
+        cmd = [script_path, *engine_args]
         return subprocess.run(cmd, check=False).returncode
 
     engine_dir = _REPO_ROOT / "engine"
@@ -140,9 +145,7 @@ def _run_hub(workspace: Path, *args: str) -> int:
             "-m",
             "repobrain_engine",
             command,
-            *args[1:],
-            "--workspace",
-            str(workspace),
+            *engine_args,
         ]
         return subprocess.run(cmd, cwd=str(engine_dir), check=False).returncode
 
@@ -465,9 +468,13 @@ def ask_cmd(
 ) -> None:
     """Ask a question about the project (requires LLM)."""
     workspace_path = Path(workspace).expanduser().resolve()
-    args = ["ask", question, *_scope_args(project, repo)]
+    # The engine would read a question such as "--json" as one of its own options.
+    literal = question.startswith("-")
+    args = ["ask", *([] if literal else [question]), *_scope_args(project, repo)]
     if json_output:
         args.append("--json")
+    if literal:
+        args.extend(["--", question])
     code = _run_hub(workspace_path, *args)
     raise typer.Exit(code=code)
 
