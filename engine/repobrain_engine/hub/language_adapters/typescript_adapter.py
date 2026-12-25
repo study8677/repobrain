@@ -201,7 +201,7 @@ class TypeScriptLanguageAdapter:
                 ]
 
         function_match = re.match(
-            rf"(?:async\s+)?function\b\s*\*?\s*(?P<name>{_IDENTIFIER_RE})\s*(?:<|\()",
+            rf"(?:async\s+)?function{_IDENTIFIER_END_RE}\s*\*?\s*(?P<name>{_IDENTIFIER_RE})\s*(?:<|\()",
             subject,
         )
         if function_match:
@@ -495,7 +495,7 @@ class TypeScriptLanguageAdapter:
         rest = heritage.lstrip()
         if rest.startswith("<"):
             rest = rest[self._type_parameters_end(rest) :]
-        if not re.match(r"\s*(?:extends|implements)\b", rest):
+        if not re.match(rf"\s*(?:extends|implements){_IDENTIFIER_END_RE}", rest):
             return []
         bases: list[str] = []
         start = depth = opened = 0

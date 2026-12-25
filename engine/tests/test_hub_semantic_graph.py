@@ -440,6 +440,11 @@ def test_typescript_adapter_reads_generators_and_every_base(tmp_path: Path) -> N
             "export default class extends Shape {\n}\n"
             "export function* walk(tree: Tree) {\n}\n"
             "export async function* stream<T>() {\n}\n"
+            "function *list() {\n}\n"
+            "function*each() {\n}\n"
+            "function$(1);\n"
+            "function$helper(x);\n"
+            "class Last extends$ {\n}\n"
         ),
     )
 
@@ -460,6 +465,9 @@ def test_typescript_adapter_reads_generators_and_every_base(tmp_path: Path) -> N
         ("class", "Plain", []),
         ("function", "walk", []),
         ("function", "stream", []),
+        ("function", "list", []),
+        ("function", "each", []),
+        ("class", "Last", []),
     ]
 
 
