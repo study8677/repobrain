@@ -78,3 +78,80 @@ def test_context_index_rebuilds_inline_route_owners_from_v3(tmp_path, commit_wor
     assert rebuilt["version"] > 3
     route, event = rebuilt["records"]["routes.ts"]
     assert route["owner"] == event["owner"]
+
+
+def test_context_index_reextracts_python_path_kwarg_from_v6(tmp_path, commit_workspace):
+    ui, api = tmp_path / "ui", tmp_path / "api"
+    atomic_write_text(ui / "shop.ts", "export function buy() { return fetch('/v1/shop', {method: 'POST'}) }\n")
+    atomic_write_text(
+        api / "routes.py",
+        "router = APIRouter(prefix='/v1')\n@router.post(path='/shop')\ndef create_shop(): pass\n",
+    )
+    commit_workspace(ui)
+    commit_workspace(api)
+
+    assert not refresh_project([ui, api], scan_only=True)["partial"]
+    path = knowledge_root(api) / "snapshot.json"
+    snapshot = json.loads(path.read_text(encoding="utf-8"))
+    cache = snapshot["context_index"]
+    cache["version"] = 6
+    # v6 did not extract literal path= keyword arguments in Python route decorators.
+    cache["records"]["routes.py"] = []
+    atomic_write_json(path, snapshot)
+    before = path.read_bytes()
+
+    result = query_context([ui, api], anchors=["/v1/shop"], impact=True)
+    assert not result["partial"]
+    assert [item["key"] for item in result["links"]] == ["POST /v1/shop"]
+    assert path.read_bytes() == before
+    rebuilt = context_index.build_context_index(api, snapshot["file_hashes"], snapshot)
+    assert rebuilt["version"] > 6
+    assert [r["key"] for r in rebuilt["records"]["routes.py"]] == ["POST /v1/shop"]
+
+
+def test_typescript_commonjs_context_and_v9_upgrade(tmp_path, commit_workspace):
+    paths = ["orders.ts", "orders.mts", "orders.cjs", "orders.cts"]
+    source = "function loadOrders() {\n return fetch('/orders');\n}\n"
+    for path in paths:
+        atomic_write_text(tmp_path / path, source)
+    commit_workspace(tmp_path)
+
+    result = query_context(tmp_path, anchors=["/orders"])
+    assert not result["partial"]
+    assert {item["path"] for item in result["evidence"]} == set(paths)
+    for item in result["evidence"]:
+        assert item["contract"] == "GET /orders"
+        assert item["symbol"] == "loadOrders"
+        assert item["lines"] == [1, 3]
+
+    # v9 skipped .cts even when its blob was present in the snapshot.
+    hashes = {path: "unchanged" for path in paths}
+    fresh = context_index.build_context_index(tmp_path, hashes, None)
+    expected = fresh["records"]["orders.ts"]
+    assert len(expected) == 1
+    assert (expected[0]["line"], expected[0]["owner"]) == (2, 1)
+    assert fresh["records"] == {path: expected for path in paths}
+    old_records = dict(fresh["records"])
+    del old_records["orders.cts"]
+    previous = {
+        "file_hashes": hashes,
+        "context_index": {"version": 9, "records": old_records},
+    }
+    assert context_index.build_context_index(tmp_path, hashes, previous) == fresh
+
+
+@pytest.mark.parametrize("version", [7, 10])
+def test_context_index_reextracts_computed_fetch_methods(tmp_path, version):
+    atomic_write_text(tmp_path / "client.ts", "fetch('/orders', {['method']: 'POST'})")
+    hashes = {"client.ts": "unchanged"}
+    fresh = context_index.build_context_index(tmp_path, hashes, None)
+    [row] = fresh["records"]["client.ts"]
+    assert row["key"] == "POST /orders"
+    previous = {
+        "file_hashes": hashes,
+        "context_index": {
+            "version": version,
+            "records": {"client.ts": [dict(row, key="GET /orders")]},
+        },
+    }
+    assert context_index.build_context_index(tmp_path, hashes, previous) == fresh

@@ -247,8 +247,8 @@ def _git_run_with_lag(lag: int):
         assert kwargs["stdin"] == subprocess.DEVNULL
         if cmd[:3] == ["git", "rev-parse", "--is-inside-work-tree"]:
             return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
-        if cmd[:3] == ["git", "rev-list", "--count"]:
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"{lag}\n", stderr="")
+        if cmd[:4] == ["git", "rev-list", "--left-right", "--count"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"0\t{lag}\n", stderr="")
         raise AssertionError(f"unexpected command: {cmd}")
 
     return fake_run
@@ -345,6 +345,41 @@ def test_doctor_accepts_process_env_without_dotenv(tmp_path: Path, monkeypatch) 
     provider.assert_not_called()
 
 
+def test_doctor_expands_home_relative_and_preserves_other_workspace_paths(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """rb doctor expands ~/demo and keeps relative and absolute paths consistent offline."""
+    fake_home = tmp_path / "home"
+    fake_cwd = tmp_path / "cwd"
+    home_proj = fake_home / "demo"
+    rel_proj = fake_cwd / "rel-proj"
+    abs_proj = tmp_path / "abs-proj"
+    for proj in (home_proj, rel_proj, abs_proj):
+        _write_knowledge(proj)
+        _write_env(proj)
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.chdir(fake_cwd)
+    for key in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL", "RB_HOST_RUNNER"):
+        monkeypatch.delenv(key, raising=False)
+
+    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
+        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
+            with _mock_provider_ok() as provider:
+                home_result = runner.invoke(app, ["doctor", "--workspace", "~/demo"])
+                rel_result = runner.invoke(app, ["doctor", "--workspace", "rel-proj"])
+                abs_result = runner.invoke(app, ["doctor", "--workspace", str(abs_proj)])
+
+    for result in (home_result, rel_result, abs_result):
+        assert result.exit_code == 0, result.output
+        assert "✓ .env config:" in result.output
+        assert "--check-provider" in result.output
+        assert "Knowledge base health:" in result.output
+    assert not (fake_cwd / "~").exists()
+    provider.assert_not_called()
+
+
 def test_doctor_accepts_generic_host_runner(tmp_path: Path, monkeypatch) -> None:
     """A generic host runner with a command needs no OpenAI-compatible config."""
     _write_knowledge(tmp_path)
@@ -419,6 +454,69 @@ def test_doctor_reports_stale_knowledge(tmp_path: Path, monkeypatch) -> None:
     assert result.exit_code == 0
     assert "⚠ Knowledge base health:" in result.output
     assert "3 commit(s) behind HEAD" in result.output
+
+
+@pytest.mark.parametrize(
+    ("relation", "expected_detail", "expected_prefix"),
+    [
+        ("current", "0 commit(s) behind HEAD", "✓"),
+        ("ancestor", "2 commit(s) behind HEAD", "⚠"),
+        ("newer", "knowledge from newer commit", "⚠"),
+        ("divergent", "knowledge from divergent commit", "⚠"),
+    ],
+)
+def test_legacy_refresh_sha_only_healthy_at_head(
+    tmp_path: Path, relation: str, expected_detail: str, expected_prefix: str
+) -> None:
+    """Legacy freshness distinguishes exact, ancestor, newer, and divergent commits."""
+    from rb_cli.cli import _knowledge_health
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", *args], cwd=tmp_path, text=True
+        ).strip()
+
+    def commit(message: str) -> str:
+        (tmp_path / "app.py").write_text(message, encoding="utf-8")
+        git("add", "app.py")
+        git("commit", "-qm", message)
+        return git("rev-parse", "HEAD")
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.email", "test@example.com")
+    git("config", "user.name", "Test")
+    first = commit("first")
+    second = commit("second")
+    third = commit("third")
+    if relation == "current":
+        git("checkout", "-q", third)
+        refreshed = third
+    elif relation == "ancestor":
+        git("checkout", "-q", third)
+        refreshed = first
+    elif relation == "newer":
+        git("checkout", "-q", second)
+        refreshed = third
+    else:
+        git("checkout", "-q", "-b", "side", second)
+        refreshed = commit("side")
+        git("checkout", "-q", "main")
+
+    _write_env(tmp_path)
+    _write_knowledge(tmp_path)
+    (tmp_path / ".repobrain" / ".last_refresh_sha").write_text(
+        refreshed + "\n", encoding="utf-8"
+    )
+
+    prefix, detail = _knowledge_health(tmp_path)
+    assert prefix == expected_prefix
+    assert expected_detail in detail
+
+    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
+        result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    assert f"{expected_prefix} Knowledge base health:" in result.output
+    assert expected_detail in result.output
 
 
 def test_versioned_doctor_follows_checked_out_commit(tmp_path: Path, monkeypatch) -> None:

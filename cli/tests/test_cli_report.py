@@ -85,3 +85,53 @@ def test_log_decision_repeated_entries_across_workspaces(tmp_path: Path) -> None
     for text in b_only:
         assert content_b.count(text) == 1
         assert text not in content_a
+
+
+def test_blank_report_is_rejected_without_creating_directories(tmp_path: Path) -> None:
+    """Empty and whitespace-only reports fail without creating .repobrain/."""
+    for blank in ("", "   ", "\n\t  "):
+        result = runner.invoke(app, ["report", blank, "--workspace", str(tmp_path)])
+        assert result.exit_code == 2
+        assert "empty or whitespace-only" in result.output.lower()
+    assert not (tmp_path / ".repobrain").exists()
+
+
+def test_blank_decision_or_rationale_is_rejected_without_modifying_files(
+    tmp_path: Path,
+) -> None:
+    """Blank decision text or rationale fails and leaves existing entries intact."""
+    for decision, rationale in [
+        ("", "Valid rationale"),
+        ("   \n\t", "Valid rationale"),
+        ("Valid decision", ""),
+        ("Valid decision", "   \n "),
+    ]:
+        result = runner.invoke(
+            app, ["log-decision", decision, rationale, "--workspace", str(tmp_path)]
+        )
+        assert result.exit_code == 2
+        assert "empty or whitespace-only" in result.output.lower()
+    assert not (tmp_path / ".repobrain").exists()
+
+    first = runner.invoke(
+        app,
+        ["log-decision", "Line 1\nLine 2", "Because A\nAnd B", "--workspace", str(tmp_path)],
+    )
+    assert first.exit_code == 0
+    log = tmp_path / ".repobrain" / "decisions" / "log.md"
+    before = log.read_text(encoding="utf-8")
+    assert "Line 1\nLine 2" in before
+    assert "Because A\nAnd B" in before
+
+    bad = runner.invoke(app, ["log-decision", "  ", "Nope", "--workspace", str(tmp_path)])
+    assert bad.exit_code == 2
+    assert log.read_text(encoding="utf-8") == before
+
+
+def test_multiline_report_is_preserved(tmp_path: Path) -> None:
+    """Meaningful multiline report messages are kept verbatim."""
+    msg = "First line\n  indented second line"
+    result = runner.invoke(app, ["report", msg, "--workspace", str(tmp_path)])
+    assert result.exit_code == 0
+    content = (tmp_path / ".repobrain" / "memory" / "reports.md").read_text(encoding="utf-8")
+    assert msg in content

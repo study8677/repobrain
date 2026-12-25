@@ -15,14 +15,15 @@ from .storage import control_root, use_knowledge_root
 from .versions import workspace_head
 
 # Bump whenever extraction semantics change, including previously empty results.
-_INDEX_VERSION = 4
+_INDEX_VERSION = 11
 _MAX_BYTES = 2 * 1024 * 1024
 _EXTENSIONS = SOURCE_CODE_EXTS | {
     ".proto",
-    ".vue",
+    ".vue",  # Text-only evidence; excluded from static relation extraction (_EXTS).
     ".mjs",
     ".cjs",
     ".mts",
+    ".cts",
     ".kts",
     ".graphql",
 }
@@ -70,6 +71,9 @@ def read_source(root: Path, path: str) -> str | None:
 
 
 def _extract(path: str, text: str) -> list[dict]:
+    # Evidence is read by splitlines(), which also breaks at form feeds and Unicode
+    # separators. Number contracts by the same lines.
+    text = "\n".join(text.splitlines())
     # A topic or endpoint can itself contain credentials. Never index a redacted key.
     result = []
     for item in extract_relations(path, text):

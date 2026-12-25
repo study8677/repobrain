@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+from bisect import bisect_right
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -18,8 +19,37 @@ from .project_scope import resolve_scope
 from .context_packing import _pack, _size as _size
 
 _LOCATION = tuple[str, str, int]
-_DEFINITION = re.compile(
-    r"\b(def|function|class|func|interface|type|struct|enum|const|export)\s+"
+# Each pattern captures a name that a line declares. They are lookaheads, so that
+# "export function name" is also read from "function".
+_DECLARED_NAME = tuple(
+    map(
+        re.compile,
+        (
+            r"\b(?=(?:def|function|class|func|interface|type|struct|enum|const|export)"
+            r"\s+(\w*))",
+            r"\b(?=function\s*\*\s*(\w*))",
+            # Go method receiver: func (s *Store) name
+            r"\b(?=func\s*\([^()]*\)\s*(\w*))",
+            # const int name, export let name
+            r"\b(?=(?:const|export)\s+(?!default\b)[\w<>]+(?:::[\w<>]+)*[\s*&]+(\w*))",
+            # def self.name, class Outer::Name
+            r"\b(?=(?:def|class|struct|enum)\s+@{0,2}\w+(?:(?:::|\.)\w+)*"
+            r"(?:::|\.)(\w+))",
+            # function Module.name, function Module:name
+            r"\b(?=function\s+\w+(?:[.:]\w+)*[.:](\w+))",
+            # struct type *name, class EXPORT_MACRO name
+            r"\b(?=(?:class|struct|enum)\s+\w+[\s*&]+(\w+))",
+            # enum class [[attribute]] name, struct __attribute__((packed)) name
+            r"\b(?=(?:class|struct|enum)\s*(?:\[\[[^\]]*\]\]"
+            r"|\s\w+\s*\((?:[^()]|\([^()]*\))*\))\s*(\w+))",
+        ),
+    )
+)
+_BINDING_KEYWORD = re.compile(r"\b(?:const|export|type|enum)\b")
+_BINDING_TOKEN = re.compile(
+    r"""(?P<word>(?:[^\W\d]|\$)[\w$]*) | //.* | \\. | => | [=!<>]=+ | [{}()\[\],;:=<>]
+      | "(?:[^"\\]|\\.)*" | '(?:[^'\\]|\\.)*' | `(?:[^`\\]|\\.)*`""",
+    re.X,
 )
 _STOP = set(
     "the and for from with this what where how does call called which find why are used that into".split()
@@ -44,6 +74,9 @@ def _terms(task: str, anchors: list[str], *, bounded_task: bool = False) -> list
             # The full question still participates in model-knowledge ranking.
             # Keep the number of literal git grep arguments bounded.
             terms = list(dict.fromkeys(s[:256] for s in terms))[:32]
+        else:
+            # The anchor limit below counts a repeated word once.
+            terms = list(dict.fromkeys(terms))
     if len(terms) > 32 or any(
         not s or len(s) > 256 or any(c in s for c in "\n\r\0") for s in terms
     ):
@@ -51,6 +84,16 @@ def _terms(task: str, anchors: list[str], *, bounded_task: bool = False) -> list
             "Use at most 32 nonempty single-line anchors of up to 256 characters."
         )
     return list(dict.fromkeys(terms))
+
+
+def _normalized_file_path(value: str) -> str:
+    path = value.split(":", 1)[1] if ":" in value else value
+    path = path.strip()
+    while path.startswith("./"):
+        path = path[2:].strip()
+    if not path:
+        raise ValueError("File hints must name a nonempty path.")
+    return path
 
 
 def _file_keys(files: list[str], scope: dict[str, Path]) -> set[tuple[str, str]]:
@@ -64,10 +107,109 @@ def _file_keys(files: list[str], scope: dict[str, Path]) -> set[tuple[str, str]]
             raise ValueError("Qualify --file with repo:path for a project.")
         if repo not in scope:
             raise ValueError(f"Unknown repository for --file: {repo}")
-        while path.startswith("./"):
-            path = path[2:]
+        path = _normalized_file_path(value)
         selected.add((repo, path))
     return selected
+
+
+def _bound_names(text: str) -> set[tuple[int, int]]:
+    """Spans of the names bound by const, export let/var, export lists and enums.
+
+    Covers later names (const a = 1, b = 2) and destructuring. One pass over the
+    line: a bracket suspends the state around it, so a comma or a name inside a
+    default value is never taken for a binding.
+    """
+    spans: set[tuple[int, int]] = set()
+    suspended = []
+    # kind is None outside a declaration. In a value, names are only used.
+    kind, in_value = None, False
+    words: list[tuple[int, int]] = []
+    keyed = typed = False
+    angles = 0
+    enum_head = False
+    previous = ""
+
+    def bind() -> None:
+        # The words before "=" are a type and a name, in either order. In a
+        # list, only the last one is bound: { key as name }.
+        spans.update(words if kind in ("const", "let") else words[-1:])
+
+    for token in _BINDING_TOKEN.finditer(text):
+        sign = token[0]
+        in_target = kind is not None and not in_value
+        if token["word"]:
+            enum_head = enum_head or sign == "enum"
+            if (sign == "const" and previous != "as") or (
+                sign in ("let", "var") and previous == "export"
+            ):
+                kind, in_value = "const" if sign == "const" else "let", False
+                words, keyed, typed, angles = [], False, False, 0
+            elif in_target:
+                words.append(token.span())
+        elif sign in ("{", "[", "("):
+            opened = None
+            if sign == "{" and enum_head:
+                opened = "enum"
+            elif in_target:
+                computed_key = sign == "[" and kind == "{" and not keyed
+                # C++: const auto [a, b] = pair
+                unpacked = sign == "[" and previous in ("auto", "&")
+                if kind == "enum":
+                    # Name(payload), Name { payload } or [Attribute] Name
+                    bind()
+                elif not computed_key:
+                    if sign != "(" and (not words or unpacked):
+                        opened = sign
+                    in_value = True
+                words = []
+            elif sign == "{" and previous in ("export", "type"):
+                opened = sign
+            suspended.append((kind, in_value, keyed, typed, angles))
+            kind, in_value, enum_head = opened, False, False
+            words, keyed, typed, angles = [], False, False, 0
+        elif sign in ("}", "]", ")"):
+            if in_target and kind in ("{", "[", "enum"):
+                bind()
+            kind, in_value, keyed, typed, angles = (
+                suspended.pop() if suspended else (None, False, False, False, 0)
+            )
+            words = []
+        elif sign == "," and not angles:
+            if in_target and kind != "const":
+                bind()
+            in_value, words, keyed, typed = False, [], False, False
+        elif sign == ";":
+            if in_target and kind == "let":
+                bind()
+            kind, in_value, enum_head, words = None, False, False, []
+        elif sign == "=" and not angles:
+            if in_target:
+                bind()
+            in_value, words, typed, angles = True, [], False, 0
+        elif sign == ":" and in_target:
+            if kind == "{" and not keyed:
+                keyed = True
+            else:
+                bind()
+                in_value = typed = True
+            words = []
+        elif sign == "<" and (typed or angles or previous == "="):
+            angles += 1
+        elif sign == ">":
+            angles = max(0, angles - 1)
+            words = []
+        previous = sign
+    if kind in ("{", "[", "enum", "let") and not in_value:
+        bind()
+    return spans
+
+
+def _declared_names(text: str) -> list[tuple[int, int]]:
+    """Sorted spans of the names that *text* declares, not those it only uses."""
+    spans = {found.span(1) for name in _DECLARED_NAME for found in name.finditer(text)}
+    if _BINDING_KEYWORD.search(text):
+        spans |= _bound_names(text)
+    return sorted(spans)
 
 
 def _literal_hits(
@@ -91,26 +233,51 @@ def _literal_hits(
             if files and (name, path) not in files:
                 continue
             for line, text in enumerate(lines, 1):
-                found = needle.search(text)
-                if not found:
+                # Line-wide modifiers are shared by every occurrence: rescanning
+                # the prefix and re-slicing the suffix per hit was quadratic on
+                # dense lines (minified bundles).
+                if not needle.search(text):
                     continue
-                before = text[: found.start()]
-                score = 10
-                if _DEFINITION.search(before) or re.match(
-                    r"\s*(?:raise |except |@)", text
-                ):
-                    score += 35
-                if text[found.end() :].lstrip().startswith(("(", "=", ":")):
-                    score += 15
-                if text.strip().startswith(("#", "//", "import ", "from ")):
-                    score -= 8
-                if "test" in path.lower() or path.endswith(".md"):
-                    score -= 10
-                if re.fullmatch(r"[A-Za-z_]\w*", found.group()):
-                    if (before and (before[-1].isalnum() or before[-1] == "_")) or (
-                        found.end() < len(text) and re.match(r"\w", text[found.end()])
+                declared = _declared_names(text)
+                header = bool(re.match(r"\s*(?:raise |except |@)", text))
+                demoted = text.lstrip().startswith(("#", "//", "import ", "from "))
+                test_file = "test" in path.lower() or path.endswith(".md")
+                best: tuple[int, re.Match[str]] | None = None
+                for found in needle.finditer(text):
+                    # Score every occurrence: a partial identifier must not mask
+                    # an exact call later on the same line.
+                    score = 10
+                    # The match must start in a declared name: "port" inside
+                    # "export" or a call beside a declaration gets no bonus.
+                    nearest = bisect_right(declared, (found.start(), len(text))) - 1
+                    if header or (
+                        nearest >= 0 and found.start() <= declared[nearest][1]
                     ):
-                        score -= 25
+                        score += 35
+                    next_char = found.end()
+                    while next_char < len(text) and text[next_char].isspace():
+                        next_char += 1
+                    if next_char < len(text) and text[next_char] in "(:=":
+                        score += 15
+                    if demoted:
+                        score -= 8
+                    if test_file:
+                        score -= 10
+                    if re.fullmatch(r"[A-Za-z_]\w*", found.group()):
+                        start = found.start()
+                        if (
+                            start > 0
+                            and (text[start - 1].isalnum() or text[start - 1] == "_")
+                        ) or (
+                            found.end() < len(text)
+                            and (text[found.end()].isalnum() or text[found.end()] == "_")
+                        ):
+                            score -= 25
+                    if best is None or score > best[0]:
+                        best = (score, found)
+                if best is None:
+                    continue
+                score, found = best
                 # Prefer source diversity over repeated matches in a single file.
                 key = (name, path, found.group().casefold(), score)
                 hits.append((score - min(12, frequencies[key]), (name, path, line)))
@@ -274,6 +441,8 @@ def query_context(
         raise ValueError(
             "Supply a code anchor, file, searchable task or evidence reference."
         )
+    for value in files or []:
+        _normalized_file_path(value)
     scope = resolve_scope(workspace, project, repos, discover=discover)
     selected = _file_keys(files or [], scope)
     checkouts, states = {}, []

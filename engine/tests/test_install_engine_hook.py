@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import ModuleType
+
+import pytest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -362,3 +366,82 @@ def test_stale_versions_after_pipx_do_not_report_success(
 
     assert hook.main() == 1
     assert any("pip" in call for call in fallback_calls)
+
+
+def _run_manual_wrapper(
+    tmp_path: Path, interpreters: dict[str, int]
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    """Run a copy of the Unix wrapper with only fake interpreters on PATH.
+
+    Each fake records its call, writes a diagnostic and exits with the given
+    code, so no real Python and no real installer is ever started.
+    """
+    bash = shutil.which("bash")
+    dirname = shutil.which("dirname")
+    assert bash is not None and dirname is not None
+
+    hooks_dir = tmp_path / "plugin with space" / "hooks"
+    hooks_dir.mkdir(parents=True)
+    wrapper = hooks_dir / "install_engine.sh"
+    shutil.copy(REPO_ROOT / "hooks" / "install_engine.sh", wrapper)
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "dirname").symlink_to(dirname)
+    calls = tmp_path / "calls.txt"
+    for name, exit_code in interpreters.items():
+        fake = bin_dir / name
+        fake.write_text(
+            f"#!{bash}\n"
+            f"echo \"{name} $1\" >> '{calls}'\n"
+            f"echo 'installer diagnostic from {name}' >&2\n"
+            f"exit {exit_code}\n",
+            encoding="utf-8",
+        )
+        fake.chmod(0o755)
+
+    result = subprocess.run(
+        [bash, str(wrapper)],
+        env={"PATH": str(bin_dir)},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    )
+    recorded = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+    script = hooks_dir.resolve() / "install_engine.py"
+    return result, [line.replace(str(script), "<installer>") for line in recorded]
+
+
+unix_wrapper = pytest.mark.skipif(os.name == "nt", reason="Unix shell wrapper")
+
+
+@unix_wrapper
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_manual_wrapper_prefers_python3_and_never_retries(
+    tmp_path: Path, exit_code: int
+) -> None:
+    result, calls = _run_manual_wrapper(tmp_path, {"python3": exit_code, "python": 0})
+
+    assert calls == ["python3 <installer>"]
+    assert result.returncode == exit_code
+    assert result.stderr == "installer diagnostic from python3\n"
+
+
+@unix_wrapper
+def test_manual_wrapper_falls_back_to_python(tmp_path: Path) -> None:
+    result, calls = _run_manual_wrapper(tmp_path, {"python": 7})
+
+    assert calls == ["python <installer>"]
+    assert result.returncode == 7
+    assert result.stderr == "installer diagnostic from python\n"
+
+
+@unix_wrapper
+def test_manual_wrapper_explains_missing_python(tmp_path: Path) -> None:
+    result, calls = _run_manual_wrapper(tmp_path, {})
+
+    assert calls == []
+    assert result.returncode == 1
+    assert "neither 'python3' nor 'python' was found on PATH" in result.stderr

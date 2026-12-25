@@ -36,6 +36,42 @@ deterministic output).
 同一套 host-runner 后端也支撑 `rb-refresh`（无工具阶段走 CLI，conventions 与
 git insights 降级为确定性产物）。
 
+To switch runners for a single question without changing the project `.env`,
+define named profiles in `~/.config/repobrain/profiles.json` (override the path
+with `RB_RUNNER_PROFILES`) and pass `--profile`:
+
+```json
+{
+  "codex": {"runner": "codex", "model": "gpt-5.3-codex-spark"},
+  "agy": {
+    "runner": "generic",
+    "command": "agy exec --prompt {prompt_file}",
+    "output_mode": "stdout"
+  }
+}
+```
+
+```bash
+rb-ask --profile codex "Where does the cart reject a duplicate request?"
+rb-ask --profile agy "Where does the cart reject a duplicate request?"
+rb-ask "Where does the cart reject a duplicate request?"
+```
+
+A profile accepts `runner`, `model`, `command`, `output_mode`,
+`timeout_seconds` and `max_context_chars`; fields it leaves out keep their
+configured values, with one exception: a profile that selects `generic` must
+name its own `command`, because the workspace `RB_HOST_COMMAND` is not
+inherited for it. The last call above uses the unchanged defaults, and
+`rb-refresh` is never affected. The file is user-owned and holds no
+credentials: it only selects a local CLI you have already installed.
+
+只切换一次提问使用的 runner、又不想改项目 `.env` 时，可以在
+`~/.config/repobrain/profiles.json`（用 `RB_RUNNER_PROFILES` 改路径）里定义命名
+profile，然后加 `--profile`。profile 支持 `runner`、`model`、`command`、
+`output_mode`、`timeout_seconds`、`max_context_chars`，没写的字段沿用原有配置；
+例外是选了 `generic` 的 profile 必须自己写 `command`，不会沿用工作区的
+`RB_HOST_COMMAND`。不带 `--profile` 的调用和 `rb-refresh` 都不受影响。
+
 使用 Bash：
 
 ```bash

@@ -113,7 +113,7 @@
 ## ❓ 常见问题
 
 **Q: 支持哪些 LLM provider？**
-A: 运行 `rb-setup`，选择 OpenAI、DeepSeek、Groq、DashScope、NVIDIA NIM、Ollama 或自定义 OpenAI-compatible endpoint。命令会写入 `.env` 中的 `OPENAI_BASE_URL`、`OPENAI_API_KEY`、`OPENAI_MODEL`。
+A: 在 Claude Code 中运行 `/repobrain:rb-setup`，或在 Codex CLI 中运行 `/rb-setup`（不是在 shell 中运行），然后选择 OpenAI、DeepSeek、Groq、DashScope、NVIDIA NIM、Ollama 或自定义 OpenAI-compatible endpoint。命令会写入 `.env` 中的 `OPENAI_BASE_URL`、`OPENAI_API_KEY`、`OPENAI_MODEL`。它也可以把已登录的[本地 CLI 配置为 runner](../../INSTALL.md#local-host-runner-mode-without-an-api-key)，无需 API key。详见[安装指南](../../INSTALL.md)。
 
 **Q: 如何添加自定义工具？**
 A: 将 Python 文件放进 `engine/repobrain_engine/tools/`，无需额外注册，见 [零配置特性](ZERO_CONFIG.md)。

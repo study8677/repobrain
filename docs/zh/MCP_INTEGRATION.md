@@ -55,8 +55,9 @@ Agent → MCP 客户端管理器 → 多个 MCP 服务器；本地工具与远�
 | transport | 适用场景 |
 |-----------|----------|
 | `stdio`   | 本地/CLI 服务器 |
-| `http`    | 远端/云端服务 |
-| `sse`     | 兼容 SSE 的 HTTP 服务器 |
+| `http`    | 远端/云端服务（Streamable HTTP） |
+| `streamable-http` | `http` 的别名，行为与 `http` 相同 |
+| `sse`     | 为兼容而接受，当前委托给 Streamable HTTP 客户端（不提供仅支持旧版 SSE 服务器的兼容性） |
 
 ## 🛠️ 内置 MCP 辅助工具
 
@@ -96,6 +97,24 @@ if __name__ == "__main__":
 }
 ```
 重新运行 `rb-ask` 即可使用。
+
+### 向 HTTP 服务器发送请求头
+
+在 `http`、`streamable-http` 或 `sse` 条目中添加 `headers`，发往该服务器的每个请求都会带上这些请求头：
+
+```json
+{
+  "name": "team-tools",
+  "transport": "http",
+  "url": "https://mcp.example.com/mcp",
+  "headers": {
+    "X-Workspace": "demo"
+  },
+  "enabled": true
+}
+```
+
+与 `env` 一样，请求头的值会原样发送，不会解析 `${VAR_NAME}` 占位符。
 
 ## 🔐 安全注意事项
 

@@ -77,7 +77,8 @@ graph TD
 |-----------|-------------|----------|
 | `stdio` | Standard I/O | Local servers, CLI tools |
 | `http` | Streamable HTTP | Remote servers, cloud services |
-| `sse` | Server-Sent Events | Legacy HTTP servers |
+| `streamable-http` | Alias for `http` | Same as `http` |
+| `sse` | Accepted for compatibility; currently delegates to the Streamable HTTP client | Existing `sse` configurations (does not provide legacy-only SSE server compatibility) |
 
 ## 🛠️ Built-in MCP Helper Tools
 
@@ -147,6 +148,26 @@ if __name__ == "__main__":
 ```
 
 3. Re-run `rb-ask`—your new tools are available.
+
+### Send Headers to an HTTP Server
+
+Add `headers` to an `http`, `streamable-http` or `sse` entry. They are sent with
+every request to that server:
+
+```json
+{
+  "name": "team-tools",
+  "transport": "http",
+  "url": "https://mcp.example.com/mcp",
+  "headers": {
+    "X-Workspace": "demo"
+  },
+  "enabled": true
+}
+```
+
+Values are sent as-is, like `env` values: `${VAR_NAME}` placeholders are not
+resolved.
 
 ## 🔐 Security Considerations
 
