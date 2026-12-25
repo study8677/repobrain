@@ -33,9 +33,11 @@ _INSTRUCTIONS = (
 
 # The source array is authoritative. Also handle conventional Markdown
 # citations in model prose so an invented location cannot look like a source.
-# Keep identifier-attached numeric index chains intact without ignoring adjacent citations.
+# Match the citation lookbehind: only ASCII identifier-attached index chains
+# are exempt from grounding adjacent citations.
 _INLINE_CITATION = re.compile(
-    r"(?<![A-Za-z_0-9])\[(\d+)\]|(?P<indexing>\b\w+(?:\[\d+\]){2,})|"
+    r"(?<![A-Za-z_0-9])\[(\d+)\]|"
+    r"(?P<indexing>(?<![A-Za-z_0-9])[A-Za-z_0-9]+(?:\[\d+\]){2,})|"
     r"(?<![\w./-])(?:[\w.-]{1,128}:)?"
     r"[\w./-]{1,1024}\.[\w]{1,20}(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)"
 )

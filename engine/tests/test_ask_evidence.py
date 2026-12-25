@@ -168,6 +168,28 @@ def test_adjacent_inline_citations_and_unsupported_reference(packet):
     assert any("outside the supplied evidence" in note for note in result.limitations)
 
 
+@pytest.mark.parametrize(
+    ("reference", "rendered", "sources", "unverified"),
+    [
+        ("参考[0][1]", "参考api:main.py:1-3jobs:main.py:1-1",
+         ["api:main.py:1-3", "jobs:main.py:1-1"], False),
+        ("参考[0][90]", "参考api:main.py:1-3[unverified citation]",
+         ["api:main.py:1-3"], True),
+    ],
+)
+def test_non_ascii_prose_adjacent_inline_citations(
+    packet, reference, rendered, sources, unverified
+):
+    result = _ground_sources(
+        AnswerResult(reference), _citations(packet["evidence"]), []
+    )
+    assert result.answer == rendered
+    assert result.sources == sources
+    assert bool(result.limitations) == unverified
+    if unverified:
+        assert any("outside the supplied evidence" in note for note in result.limitations)
+
+
 @pytest.mark.asyncio
 async def test_credential_at_json_field_boundary_is_sanitized_after_decoding(
     tmp_path, packet, request_settings, monkeypatch
