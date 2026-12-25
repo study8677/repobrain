@@ -418,6 +418,70 @@ service Shipping {
     ]
 
 
+@pytest.mark.parametrize(
+    "annotation",
+    ["", ": ShippingStub", ": pb.ShippingStub", ': "pb.ShippingStub"', ": pb.ShippingStub | None"],
+)
+def test_python_stub_binding_uses_the_constructor_target(annotation):
+    source = f"""def send():
+    client{annotation} = pb.ShippingStub(channel)
+    client.Track(req)
+    ShippingStub.Unrelated(req)
+
+def unrelated():
+    client.NotInScope(req)
+"""
+    [row] = extract_relations("client.py", source)
+    assert (row["role"], row["key"], row["symbol"], row["line"]) == (
+        "client",
+        "Shipping/Track",
+        "send",
+        3,
+    )
+
+
+def test_annotated_reassignment_invalidates_only_the_assigned_stub():
+    source = """client: pb.ShippingStub = pb.ShippingStub(channel)
+other = pb.ShopStub(channel)
+client: other = replacement
+client.NoMatch(req)
+other.GetItem(req)
+"""
+    assert [r["key"] for r in extract_relations("client.py", source)] == ["Shop/GetItem"]
+
+
+def test_multiline_annotated_stub_binding():
+    source = """def send():
+    client: Annotated[
+        pb.ShippingStub,
+        "tracked",
+    ] = pb.ShippingStub(channel)
+    client.Track(req)
+    ShippingStub.Unrelated(req)
+"""
+    [row] = extract_relations("client.py", source)
+    assert (row["key"], row["symbol"], row["line"]) == ("Shipping/Track", "send", 6)
+
+
+def test_multiline_annotated_reassignment_invalidates_the_assigned_stub():
+    source = """client = pb.ShippingStub(channel)
+other = pb.ShopStub(channel)
+client: Annotated[
+    pb.ShippingStub,
+    "tracked",
+] = replacement
+client.Local(req)
+other.GetItem(req)
+"""
+    assert [r["key"] for r in extract_relations("client.py", source)] == ["Shop/GetItem"]
+
+
+@pytest.mark.parametrize("prefix", ["if ready:", "if ready: pass\nelse:"])
+def test_python_single_line_suite_is_not_an_annotation(prefix):
+    source = f"{prefix} client = pb.ShippingStub(channel)\nclient.Track(req)\nready.Ignore(req)"
+    assert [r["key"] for r in extract_relations("client.py", source)] == ["Shipping/Track"]
+
+
 def test_rpc_qualified_paths_prevent_collisions_and_disclose_declarations():
     records = [
         *_rows(
