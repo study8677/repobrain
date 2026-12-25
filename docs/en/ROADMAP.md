@@ -246,7 +246,10 @@ Ready to code? Pick a product-hardening component:
 
 **Achievements:**
 - Hub module (`engine/repobrain_engine/hub/`) with scanner, agents, refresh/ask pipelines
+- `rb-refresh --scan-only` — builds static indexes without a model
+- `rb-refresh --facts` — optional model-backed mode that builds searchable AI analysis with source citations (mutually exclusive with `--scan-only`)
 - `rb-refresh` — scans project and generates `.repobrain/conventions.md` via LLM
+- `rb-context` — returns scoped local evidence as JSON without invoking a model or refreshing a checkout (see [AGENT_CONTEXT.md](AGENT_CONTEXT.md))
 - `rb-ask` — answers project questions using reviewer agent
 - `rb report` / `rb log-decision` — local memory and decision logging
 - OpenAI Agent SDK integration with LiteLLM for model flexibility
