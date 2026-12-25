@@ -385,7 +385,7 @@ def init_cmd(
 ) -> None:
     """Inject RepoBrain context files into TARGET_DIR."""
 
-    target = Path(target_dir).resolve()
+    target = Path(target_dir).expanduser().resolve()
 
     # ── Pre-flight checks ───────────────────────────────────────────
     if not target.exists():
