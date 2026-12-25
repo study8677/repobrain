@@ -13,7 +13,13 @@ from ._utils import redact_secrets
 from .context_index import Checkout, load_checkout
 from .context_evidence import EvidenceSet, source_item
 from .context_relations import scoped_links, impact_relations
-from .context_knowledge import Match, add_claims, add_test_locations, rank_claims
+from .context_knowledge import (
+    Match,
+    add_claims,
+    add_test_locations,
+    collect_living_knowledge,
+    rank_claims,
+)
 from .context_response import Page, pack_task
 from .project_scope import resolve_scope
 from .context_packing import _pack, _size as _size
@@ -405,6 +411,49 @@ def _collect(
     return result
 
 
+def _project_living_root(
+    workspace: Path | list[Path],
+    project: str | None,
+    scope: dict[str, Path],
+) -> Path | None:
+    """Return a project-level root distinct from member checkouts, if any."""
+    if project is not None:
+        manifest = Path(project).expanduser().resolve()
+        candidate = manifest.parent.parent if manifest.parent.name == ".repobrain" else manifest.parent
+    elif isinstance(workspace, Path):
+        candidate = workspace.expanduser().resolve()
+    else:
+        return None
+    member_roots = {path.expanduser().resolve() for path in scope.values()}
+    return None if candidate in member_roots else candidate
+
+
+def _discovered_symbols(result: EvidenceSet) -> dict[str, list[str]]:
+    """Extract declared symbol names from matched evidence/tail lines for living-knowledge matching."""
+    found: dict[str, list[str]] = {}
+
+    def _record_line(repo_name: str, text: str) -> None:
+        bucket = found.setdefault(repo_name, [])
+        for start, end in _declared_names(text):
+            name = text[start:end].strip()
+            if len(name) >= 2 and name not in bucket:
+                bucket.append(name)
+
+    for item in result.items:
+        repo_name = item["repo"]
+        for line_text in str(item.get("text") or "").splitlines():
+            _record_line(repo_name, line_text)
+    for checkout, path, line_no in result.tail[:32]:
+        lines = checkout.lines(path)
+        if not lines:
+            continue
+        lo = max(1, line_no - 5)
+        hi = min(len(lines), max(line_no + 5, 50 if line_no == 1 else line_no + 5))
+        for idx in range(lo - 1, hi):
+            _record_line(checkout.name, lines[idx])
+    return found
+
+
 def query_context(
     workspace: Path | list[Path],
     *,
@@ -464,8 +513,12 @@ def query_context(
                 states.append(
                     dict(id=name, state="unavailable", error=redact_secrets(str(exc)))
                 )
+    project_root = _project_living_root(workspace, project, scope)
+    living_roots = [repo.root for repo in checkouts.values()]
+    if project_root is not None:
+        living_roots.append(project_root)
     query = (task, anchors, files, impact, expand)
-    page = Page.for_query(scope, checkouts, query, cursor) if rich else None
+    page = Page.for_query(scope, checkouts, query, cursor, living_roots=living_roots) if rich else None
     if expand:
         result = EvidenceSet(items=_expand(checkouts, expand))
     else:
@@ -478,6 +531,24 @@ def query_context(
             except _InvalidMember as exc:
                 del checkouts[exc.name]
                 states.append(dict(id=exc.name, state="unavailable", error=redact_secrets(exc)))
+    need_living = (
+        not page
+        or (page.kind != "repos" and not (page.kind == "evidence" and page.is_continuation))
+    )
+    living = (
+        collect_living_knowledge(
+            checkouts,
+            task=task,
+            anchors=anchors or [],
+            terms=terms,
+            selected=selected,
+            result=result,
+            discovered_symbols=_discovered_symbols(result),
+            project_root=project_root,
+        )
+        if need_living
+        else None
+    )
     for repo in checkouts.values():
         state = repo.metadata()
         if rich:
@@ -487,7 +558,7 @@ def query_context(
         states.append(state)
     states.sort(key=lambda row: row["id"])
     if page:
-        response = pack_task(states, result, budget=budget, page=page)
+        response = pack_task(states, result, budget=budget, page=page, living_knowledge=living)
     else:
         out = dict(
             schema="context.v1", partial=len(checkouts) != len(scope), repos=states,
@@ -496,7 +567,7 @@ def query_context(
         # v1 retains its original conservative lexical-tail bound.
         bound = min(len(result), max(len(result.items), budget // 80))
         items = [result.row(i) for i in range(bound)]
-        response = _pack(out, items, result.links, result.effects, budget)
+        response = _pack(out, items, result.links, result.effects, budget, living_knowledge=living)
     for repo in checkouts.values():
         repo.verify()
     return response
