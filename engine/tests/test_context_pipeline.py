@@ -1246,3 +1246,47 @@ def test_ripgrep_literal_search_on_eligible_checkout_files(tmp_path, commit_work
             actual = {p.removeprefix("./") for p in result.stdout.split("\0") if p}
             assert actual == eligible_paths
             assert actual - set(checkout.matches) == {"tracked.py"}
+
+
+def test_vue_is_indexed_as_text_only_evidence_without_api_relations(tmp_path, commit_workspace):
+    web, api = tmp_path / "web", tmp_path / "api"
+    atomic_write_text(
+        web / "src/Items.vue",
+        "<template><p>fetch('/items')</p></template>\n"
+        "<!-- fetch('/items') -->\n"
+        "<script setup>\n"
+        "fetch('/items')\n"
+        "</script>\n",
+    )
+    atomic_write_text(
+        web / "src/items.ts",
+        "export function loadItems() {\n    return fetch('/items');\n}\n",
+    )
+    atomic_write_text(
+        api / "main.py",
+        "@app.get('/items')\ndef list_items():\n    return []\n",
+    )
+    commit_workspace(web)
+    commit_workspace(api)
+
+    assert context_index.eligible("src/Items.vue")
+    assert context_index.eligible("src/items.ts")
+
+    index = context_index.build_context_index(
+        web, {"src/Items.vue": "blob-vue", "src/items.ts": "blob-ts"}, None
+    )
+    assert "src/Items.vue" not in index["records"]
+    assert [(r["kind"], r["role"], r["key"]) for r in index["records"]["src/items.ts"]] == [
+        ("http", "client", "GET /items")
+    ]
+
+    vue_doc = query_context([web, api], anchors=["/items"], files=["web:src/Items.vue"])
+    assert not vue_doc["partial"]
+    assert {(row["repo"], row["path"]) for row in vue_doc["evidence"]} == {
+        ("web", "src/Items.vue")
+    }
+    assert vue_doc["links"] == []
+
+    ts_doc = query_context([web, api], anchors=["/items"], files=["web:src/items.ts"])
+    assert not ts_doc["partial"]
+    assert _links(ts_doc) == {("web", "api", "http")}
