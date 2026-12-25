@@ -34,6 +34,8 @@ def test_v2_pages_cover_all_members_and_cannot_loop(monkeypatch, tmp_path):
         assert path == tmp_path and kwargs == request
         remaining = len(names) - len(pages[cursor]["repos"])
         return dict(
+            schema="context.v2",
+            page="repos",
             **pages[cursor],
             partial=False,
             coverage=dict(selected=4, inspected=4, omitted_repos=remaining),
@@ -42,6 +44,29 @@ def test_v2_pages_cover_all_members_and_cannot_loop(monkeypatch, tmp_path):
     verify = MODULE["verify_pages"]
     monkeypatch.setitem(verify.__globals__, "query_context", fetch)
     assert verify(tmp_path, request, first, names) == 2
+
+    def fetch_override(**overrides):
+        def _fetch(path, *, cursor, **kwargs):
+            row = fetch(path, cursor=cursor, **kwargs)
+            for key, value in overrides.items():
+                if value is None:
+                    row.pop(key, None)
+                else:
+                    row[key] = value
+            return row
+        return _fetch
+
+    monkeypatch.setitem(verify.__globals__, "query_context", fetch_override(schema="context.v1"))
+    with pytest.raises(RuntimeError, match="schema"):
+        verify(tmp_path, request, first, names)
+    monkeypatch.setitem(verify.__globals__, "query_context", fetch_override(page="evidence"))
+    with pytest.raises(RuntimeError, match="page='repos'"):
+        verify(tmp_path, request, first, names)
+    monkeypatch.setitem(verify.__globals__, "query_context", fetch_override(schema=None, page=None))
+    with pytest.raises(RuntimeError, match="schema"):
+        verify(tmp_path, request, first, names)
+
+    monkeypatch.setitem(verify.__globals__, "query_context", fetch)
     pages["next"]["continuations"] = {"repos": "next"}
     with pytest.raises(RuntimeError, match="cursor"):
         verify(tmp_path, request, first, names)

@@ -376,8 +376,12 @@ def create_ask_tools(workspace: Path) -> dict[str, Callable]:
                 if item.is_dir():
                     entries.append(f"  {item.name}/")
                 else:
-                    size = item.stat().st_size
-                    entries.append(f"  {item.name}  ({size} bytes)")
+                    try:
+                        detail = f"{item.stat().st_size} bytes"
+                    except OSError as exc:
+                        # A dangling symlink must not hide the entries beside it.
+                        detail = f"unavailable: {exc.strerror}"
+                    entries.append(f"  {item.name}  ({detail})")
         except OSError as exc:
             return f"Error listing '{path}': {exc}"
 
@@ -459,7 +463,7 @@ def create_ask_tools(workspace: Path) -> dict[str, Callable]:
 
                 if category == "code":
                     hit = ext in {
-                        ".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".kt", ".rb", ".php", ".cs", ".cpp", ".c", ".swift", ".dart", ".lua", ".sh", ".html", ".css", ".scss", ".sql",
+                        ".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".kt", ".rb", ".php", ".cs", ".cpp", ".c", ".h", ".hpp", ".swift", ".dart", ".lua", ".sh", ".html", ".css", ".scss", ".sql",
                     }
                 elif category in ext_map:
                     hit = ext in ext_map[category]
@@ -556,7 +560,7 @@ def create_ask_tools(workspace: Path) -> dict[str, Callable]:
         if not is_safe_path(ws, target):
             return f"Error: path '{file_path}' is outside the project."
 
-        limit = min(limit, 20)
+        limit = min(max(1, limit), 20)
         try:
             result = run_git(
                 ["log", f"--max-count={limit}", "--format=%h %ai %s", "--", file_path],

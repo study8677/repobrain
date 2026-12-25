@@ -68,9 +68,9 @@ Use this table to set the URL and suggest a model based on the provider:
 | Ollama 本地 | `http://localhost:11434/v1` | `llama3.2` (key can be `ollama`) |
 | 其他 | ask the user | ask the user |
 
-For non-Ollama providers ask the user to paste their key. For Ollama use `OPENAI_API_KEY=ollama` (the engine requires the field to be non-empty).
+For non-Ollama providers ask the user to paste their key. For Ollama use `OPENAI_API_KEY=ollama`, or leave it blank (a keyless server does not check it).
 
-非 Ollama 提供商需要让用户粘贴 API key。Ollama 使用 `OPENAI_API_KEY=ollama`（engine 要求该字段非空）。
+非 Ollama 提供商需要让用户粘贴 API key。Ollama 使用 `OPENAI_API_KEY=ollama`，也可以留空（无需 key 的服务器不会校验它）。
 
 ### 3b — Local host runners (no API key) / 本地 host runner（无 API key）
 

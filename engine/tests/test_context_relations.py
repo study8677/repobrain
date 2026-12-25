@@ -328,6 +328,96 @@ def test_never_guess_dynamic_or_comment_calls(path, text):
     assert extract_relations(path, text) == []
 
 
+@pytest.mark.parametrize(
+    ("call", "key"),
+    [
+        ("requests.get(url='https://api.example/orders')", "GET /orders"),
+        ("httpx.post(json=data, url='https://api.example/orders')", "POST /orders"),
+        ("self.client.put(url='https://api.example/orders', **opts)", "PUT /orders"),
+        (
+            "requests.request('PATCH', url='https://api.example/orders')",
+            "PATCH /orders",
+        ),
+        (
+            "requests.request(url='https://api.example/orders', method='DELETE')",
+            "DELETE /orders",
+        ),
+    ],
+)
+def test_python_client_url_keyword(call, key):
+    [row] = extract_relations("client.py", call)
+    assert (row["role"], row["key"], row["scope"]) == ("client", key, "api.example")
+
+
+@pytest.mark.parametrize(
+    ("path", "text"),
+    [
+        ("client.py", "requests.get(url=endpoint)"),
+        ("client.py", "requests.get(url='/orders/' + order_id)"),
+        ("client.py", "requests.get(url=f'/orders/{order_id}')"),
+        ("client.py", "requests.get('/orders', url='/refunds')"),
+        ("client.py", "requests.get(*args, url='/orders')"),
+        ("client.py", "requests.get(url='/orders', url='/refunds')"),
+        ("client.py", "requests.get(params=dict(url='/orders'))"),
+        ("client.py", "requests.request('GET', '/orders', url='/refunds')"),
+        ("client.py", "requests.request(verb, url='/orders')"),
+        ("app.py", "app.get(url='/orders')"),
+        ("client.ts", "axios.get(url = '/orders')"),
+    ],
+)
+def test_url_keyword_is_never_guessed(path, text):
+    assert extract_relations(path, text) == []
+
+
+@pytest.mark.parametrize("field_name", ["parcel", "package"])
+def test_proto_message_field_named_package_preserves_rpc_relations(field_name):
+    proto = f"""syntax = "proto3";
+package shipping.v1;
+
+message TrackRequest {{
+  string {field_name} = 1;
+}}
+
+message TrackResponse {{
+  string status = 1;
+}}
+
+service Shipping {{
+  rpc Track (TrackRequest) returns (TrackResponse);
+}}
+"""
+    extracted = extract_relations("shipping.proto", proto)
+    assert [(r["kind"], r["role"], r["key"], r["symbol"]) for r in extracted] == [
+        ("rpc", "server", "shipping.v1.Shipping/Track", "shipping.v1.Shipping.Track"),
+    ]
+    records = [
+        *_rows("cli", "main.py", "channel.unary_unary('/shipping.v1.Shipping/Track')"),
+        *_rows("srv", "shipping.proto", proto),
+    ]
+    links = link_relations(records)
+    assert [(e["source"], e["target"], e["confidence"]) for e in links] == [
+        (0, 1, "matched"),
+    ]
+    assert [r["index"] for r in impact_relations(records, links, [1])] == [0]
+
+
+def test_proto_message_field_named_package_without_file_package():
+    proto = """syntax = "proto3";
+
+message TrackRequest {
+  string package = 1;
+}
+
+service Shipping {
+  rpc Track (TrackRequest) returns (TrackResponse);
+}
+"""
+    extracted = extract_relations("shipping.proto", proto)
+    assert [(r["kind"], r["role"], r["key"], r["symbol"]) for r in extracted] == [
+        ("rpc", "server", "Shipping/Track", "Shipping.Track"),
+    ]
+
+
 def test_rpc_qualified_paths_prevent_collisions_and_disclose_declarations():
     records = [
         *_rows(
@@ -546,6 +636,29 @@ def handler(): pass
         ),
         (
             "api.py",
+            """router = APIRouter(prefix='/v1')
+@router.post(path='/shop')
+def handler(): pass
+""",
+            ["POST /v1/shop"],
+        ),
+        (
+            "api.py",
+            """@app.route(path='/health', methods=['GET'])
+def health(): pass
+""",
+            ["GET /health"],
+        ),
+        (
+            "api.py",
+            """router = APIRouter(prefix='/v1')
+@router.post(path=dynamic_path)
+def handler(): pass
+""",
+            [],
+        ),
+        (
+            "api.py",
             """router = APIRouter(prefix=service_prefix)
 @router.post('/shop')
 def handler(): pass
@@ -564,8 +677,143 @@ class ShopController {
         ),
         (
             "api.java",
+            """@RestController
+@RequestMapping("/v2")
+@RequiredArgsConstructor
+@Tag(name = "Shops", description = "Shop API")
+public class ShopController extends BaseController implements ShopApi {
+    @GetMapping("/shop")
+    public Shop getShop() { }
+}
+""",
+            ["GET /v2/shop"],
+        ),
+        (
+            "api.kt",
+            """@RequestMapping("/v2")
+class ShopController(private val service: ShopService) {
+    @GetMapping("/shop")
+    fun getShop() = service.get()
+}
+class HealthController {
+    @GetMapping("/health")
+    fun health() = "ok"
+}
+""",
+            ["GET /v2/shop", "GET /health"],
+        ),
+        (
+            "api.kt",
+            """@RequestMapping("/v2")
+class ShopController @Autowired constructor(
+    private val service: ShopService,
+    private val audit: AuditService,
+) : BaseController(), ShopApi {
+    @GetMapping("/shop")
+    fun getShop() = service.get()
+}
+""",
+            ["GET /v2/shop"],
+        ),
+        (
+            # A dynamic class path hides its routes, whatever the header length.
+            "api.kt",
+            """@RequestMapping(Paths.SHOP)
+class ShopController(private val service: ShopService) {
+    @GetMapping("/shop")
+    fun getShop() = service.get()
+}
+""",
+            [],
+        ),
+        (
+            # A handler mapping is not a class prefix for the class that follows.
+            "api.kt",
+            """class ShopController {
+    @RequestMapping("/shop", method = [RequestMethod.GET])
+    fun getShop() = service.get()
+}
+class HealthController {
+    @GetMapping("/health")
+    fun health() = "ok"
+}
+""",
+            ["GET /health"],
+        ),
+        (
+            "api.java",
             '@RequestMapping(path="/shop", method=RequestMethod.POST)',
             ["POST /shop"],
+        ),
+        (
+            "api.java",
+            """@RequestMapping("/orders")
+class ShopController {
+    @GetMapping(produces = "application/json")
+    public List<Order> orders() { }
+}
+""",
+            ["GET /orders"],
+        ),
+        (
+            "api.java",
+            """@RequestMapping("/orders/")
+class ShopController {
+    @GetMapping(produces = "application/json")
+    public List<Order> orders() { }
+}
+""",
+            ["GET /orders/"],
+        ),
+        (
+            "api.java",
+            """@RequestMapping("/")
+class ShopController {
+    @GetMapping(produces = "application/json")
+    public List<Order> orders() { }
+}
+""",
+            ["GET /"],
+        ),
+        (
+            "api.java",
+            """@RequestMapping("/orders")
+class ShopController {
+    @RequestMapping(method = RequestMethod.GET)
+    public List<Order> orders() { }
+}
+""",
+            ["GET /orders"],
+        ),
+        (
+            "api.java",
+            """@RequestMapping("/orders")
+class ShopController {
+    @GetMapping("/summary")
+    public Order summary() { }
+}
+""",
+            ["GET /orders/summary"],
+        ),
+        (
+            "api.java",
+            """@RequestMapping("/orders")
+class ShopController {
+    @GetMapping("/" + orderId)
+    public Order order() { }
+}
+""",
+            [],
+        ),
+        (
+            "api.java",
+            """@RequestMapping("/orders")
+class ShopController {
+    @RequestMapping(produces = "application/json")
+    public List<Order> orders() { }
+}
+""",
+            [],
         ),
         (
             "a.ts",
@@ -1228,3 +1476,45 @@ def test_unresolved_or_unrelated_instance_keeps_the_unprefixed_key(client_text):
     assert records[0]["role"] == "client"
     assert records[0]["key"] == "POST /refund"
     assert all(link["key"] != "POST /v2/refund" for link in link_relations(records))
+
+
+def test_vue_script_is_excluded_before_lexing_unlike_equivalent_typescript(monkeypatch):
+    from repobrain_engine.hub import context_extraction
+
+    lex_calls = []
+    real_lex = context_extraction._lex
+
+    def tracked_lex(text, is_python):
+        lex_calls.append(text)
+        return real_lex(text, is_python)
+
+    monkeypatch.setattr(context_extraction, "_lex", tracked_lex)
+
+    vue_source = "<script setup>\nfetch('/items')\n</script>\n"
+    ts_source = "fetch('/items')\n"
+
+    assert extract_relations("src/Items.vue", vue_source) == []
+    assert lex_calls == []
+
+    ts_records = extract_relations("src/items.ts", ts_source)
+    assert len(lex_calls) == 1
+    assert [(r["kind"], r["role"], r["key"], r["line"]) for r in ts_records] == [
+        ("http", "client", "GET /items", 1)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("src/Items.vue", "<template><p>fetch('/items')</p></template>\n"),
+        ("src/Items.vue", "<!-- fetch('/items') -->\n"),
+        (
+            "src/Items.vue",
+            "<script setup>\n// fetch('/items')\n/* fetch('/items') */\n</script>\n",
+        ),
+        ("src/items.ts", "// fetch('/items')\n/* fetch('/items') */\n"),
+        ("src/items.ts", 'const label = "fetch(\'/items\')";\n'),
+    ],
+)
+def test_vue_and_typescript_template_text_and_comments_produce_no_relations(path, source):
+    assert extract_relations(path, source) == []

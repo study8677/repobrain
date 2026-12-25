@@ -128,9 +128,14 @@ def _run_hub(workspace: Path, *args: str) -> int:
         console.print(f"[red]Unsupported engine command: {command}[/red]")
         return 1
 
+    engine_args = list(args[1:])
+    # Options have to come before "--"; everything after it is a literal argument.
+    options_end = engine_args.index("--") if "--" in engine_args else len(engine_args)
+    engine_args[options_end:options_end] = ["--workspace", str(workspace)]
+
     script_path = shutil.which(script_name)
     if script_path:
-        cmd = [script_path] + list(args[1:]) + ["--workspace", str(workspace)]
+        cmd = [script_path, *engine_args]
         return subprocess.run(cmd, check=False).returncode
 
     engine_dir = _REPO_ROOT / "engine"
@@ -140,9 +145,7 @@ def _run_hub(workspace: Path, *args: str) -> int:
             "-m",
             "repobrain_engine",
             command,
-            *args[1:],
-            "--workspace",
-            str(workspace),
+            *engine_args,
         ]
         return subprocess.run(cmd, cwd=str(engine_dir), check=False).returncode
 
@@ -216,15 +219,29 @@ def _git_commit_lag(workspace: Path, *, root: Path | None = None) -> str:
     if not re.fullmatch(r"[0-9a-fA-F]{4,64}", last_sha):
         return ".last_refresh_sha invalid"
     try:
-        result = _doctor_git(workspace, "rev-list", "--count", f"{last_sha}..HEAD")
+        result = _doctor_git(workspace, "rev-list", "--left-right", "--count", f"{last_sha}...HEAD")
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"git freshness unavailable ({type(exc).__name__})"
     if result.returncode:
         return f"git freshness unavailable (git rev-list exited {result.returncode})"
-    count = result.stdout.strip()
-    if not count.isdecimal():
+    counts = result.stdout.strip().split()
+    if len(counts) != 2 or not all(count.isdecimal() for count in counts):
         return "git freshness unavailable (invalid count)"
-    return f"{count} commit(s) behind HEAD"
+    ahead, behind = (int(count) for count in counts)
+    if ahead == 0 and behind == 0:
+        return "0 commit(s) behind HEAD"
+    if ahead == 0:
+        return f"{behind} commit(s) behind HEAD"
+    if behind == 0:
+        return (
+            f"knowledge from newer commit {last_sha[:12]} "
+            f"({ahead} commit(s) ahead of HEAD); run rb-refresh to update knowledge"
+        )
+    return (
+        f"knowledge from divergent commit {last_sha[:12]} "
+        f"({ahead} commit(s) ahead, {behind} commit(s) behind HEAD); "
+        "run rb-refresh to update knowledge"
+    )
 
 
 def _active_knowledge_root(workspace: Path) -> Path:
@@ -368,9 +385,15 @@ def init_cmd(
 ) -> None:
     """Inject RepoBrain context files into TARGET_DIR."""
 
-    target = Path(target_dir).resolve()
+    target = Path(target_dir).expanduser().resolve()
 
     # ── Pre-flight checks ───────────────────────────────────────────
+    if target.exists() and not target.is_dir():
+        console.print(
+            Text.assemble(("✗", "bold red"), f" Target is not a directory: {target}"),
+            soft_wrap=True,
+        )
+        raise typer.Exit(code=1)
     if not target.exists():
         target.mkdir(parents=True, exist_ok=True)
         console.print(f"[dim]Created directory [bold]{target}[/bold][/dim]")
@@ -465,9 +488,13 @@ def ask_cmd(
 ) -> None:
     """Ask a question about the project (requires LLM)."""
     workspace_path = Path(workspace).expanduser().resolve()
-    args = ["ask", question, *_scope_args(project, repo)]
+    # The engine would read a question such as "--json" as one of its own options.
+    literal = question.startswith("-")
+    args = ["ask", *([] if literal else [question]), *_scope_args(project, repo)]
     if json_output:
         args.append("--json")
+    if literal:
+        args.extend(["--", question])
     code = _run_hub(workspace_path, *args)
     raise typer.Exit(code=code)
 
@@ -488,21 +515,21 @@ def _run_scoped(workspace: list[str] | None, args: list[str]) -> int:
 
 @app.command("context")
 def context_cmd(
-    question: str | None = typer.Argument(None, help="Business task to look up locally (context.v2)."),
+    question: str | None = typer.Argument(None, help="Business task to look up locally; defaults to the context.v2 JSON schema."),
     workspace: list[str] | None = typer.Option(None, "--workspace", "-w", help="Repeat for independent Git roots."),
     project: str | None = typer.Option(None, "--project"),
     repo: list[str] | None = typer.Option(None, "--repo"),
-    task: str = typer.Option("", "--task", help="Business task to look up. Use either the positional question or --task, not both."),
+    task: str = typer.Option("", "--task", help="Business task to look up; defaults to the context.v1 JSON schema. Use either the positional question or --task, not both."),
     anchor: list[str] | None = typer.Option(None, "--anchor"),
     file: list[str] | None = typer.Option(None, "--file"),
     expand: list[str] | None = typer.Option(None, "--expand"),
     budget: int = typer.Option(6000, "--budget"),
     impact: bool = typer.Option(False, "--impact"),
-    schema: str | None = typer.Option(None, "--schema", help="Select context.v2 to retrieve published AI analysis."),
+    schema: str | None = typer.Option(None, "--schema", help="Explicit context.v1 or context.v2 schema; overrides the default selected by the input form."),
     cursor: str | None = typer.Option(None, "--cursor", help="Resume with the original task and scope."),
     json_output: bool = typer.Option(False, "--json", help="JSON is the default format."),
 ) -> None:
-    """Get local code evidence from one or more Git checkouts without a model."""
+    """Get local code evidence without a model. Positional questions default to context.v2; --task defaults to context.v1; --schema overrides either."""
     args = ["context", *_scope_args(project, repo), "--budget", str(budget)]
     if question is not None:
         if task:
@@ -582,7 +609,7 @@ def doctor_cmd(
     ),
 ) -> None:
     """Diagnose RepoBrain locally. Use --check-provider for a connectivity check."""
-    workspace_path = Path(workspace).resolve()
+    workspace_path = Path(workspace).expanduser().resolve()
     engine_ok, engine_detail = _engine_is_available()
     _doctor_print(f"{'✓' if engine_ok else '✗'} Engine install: {engine_detail}")
     blocking = not engine_ok
@@ -634,7 +661,11 @@ def report_cmd(
 ) -> None:
     """Log a report to .repobrain/memory/reports.md (no LLM needed)."""
     workspace_path = Path(workspace).expanduser().resolve()
-    target = append_to_memory(workspace_path, "reports.md", message)
+    try:
+        target = append_to_memory(workspace_path, "reports.md", message)
+    except ValueError as exc:
+        console.print(f"[red]Error: {exc}[/red]")
+        raise typer.Exit(code=2) from exc
     console.print(f"[green]Logged report to {target.relative_to(workspace_path)}[/green]")
 
 
@@ -646,7 +677,11 @@ def log_decision_cmd(
 ) -> None:
     """Log an architectural decision to .repobrain/decisions/log.md (no LLM needed)."""
     workspace_path = Path(workspace).expanduser().resolve()
-    target = append_decision(workspace_path, decision, rationale)
+    try:
+        target = append_decision(workspace_path, decision, rationale)
+    except ValueError as exc:
+        console.print(f"[red]Error: {exc}[/red]")
+        raise typer.Exit(code=2) from exc
     console.print(f"[green]Logged decision to {target.relative_to(workspace_path)}[/green]")
 
 

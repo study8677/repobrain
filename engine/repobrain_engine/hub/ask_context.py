@@ -95,15 +95,15 @@ def _host_routing_map(root: Path, documents: dict[str, Path]) -> str:
 
 
 def _structured_artifacts_available(workspace: Path) -> bool:
-    """Return whether agent.md routing and knowledge artifacts exist."""
+    """Return whether the module map and at least one agent document exist."""
     rb_dir = knowledge_root(workspace)
-    agents_dir = rb_dir / "agents"
-    if not ((rb_dir / "map.md").is_file() and agents_dir.is_dir()):
+    if not (rb_dir / "map.md").is_file():
         return False
-    return (
-        any(agents_dir.glob("*.md"))
-        or any(d.is_dir() for d in agents_dir.iterdir() if not d.name.startswith("."))
-    )
+    try:
+        return bool(_iter_agent_docs(rb_dir / "agents"))
+    except ValueError:
+        # A linked document is refused with its own message when the inventory is read.
+        return True
 
 
 def _prepend_workspace_health_notices(workspace: Path, answer: str) -> str:
@@ -179,20 +179,18 @@ def _count_commit_lag(workspace: Path, last_sha: str) -> int | None:
 
 def _load_degraded_status_modules(workspace: Path) -> list[str]:
     """Return modules marked partial/failed in status.json, if readable."""
-    status_path = knowledge_root(workspace) / "status.json"
-    try:
-        payload = json.loads(status_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, TypeError):
-        return []
-    modules = payload.get("modules")
+    from repobrain_engine.hub.refresh_lifecycle import read_json_object
+
+    payload = read_json_object(knowledge_root(workspace) / "status.json")
+    modules = payload.get("modules") if payload else None
     if not isinstance(modules, dict):
         return []
-    degraded = [
-        str(module)
+    # A hand-edited or damaged entry can have any JSON type; skip only that entry.
+    return sorted(
+        module
         for module, state in modules.items()
-        if state in {"partial", "failed"}
-    ]
-    return sorted(degraded)
+        if isinstance(state, str) and state in {"partial", "failed"}
+    )
 
 
 def _parse_router_output(output: str) -> list[str]:

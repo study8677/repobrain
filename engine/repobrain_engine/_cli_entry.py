@@ -41,12 +41,14 @@ def _parse_args(
     return parser.parse_args(list(argv))
 
 
-def _run_ask_pipeline(workspace: Path, question: str) -> AnswerResult:
+def _run_ask_pipeline(
+    workspace: Path, question: str, runner_settings: object = None
+) -> AnswerResult:
     """Run the ask pipeline for CLI entry points."""
     import asyncio
     from repobrain_engine.hub.ask_pipeline import ask_result
 
-    return asyncio.run(ask_result(workspace, question))
+    return asyncio.run(ask_result(workspace, question, runner_settings=runner_settings))
 
 
 def _split_answer_sections(answer_text: str) -> dict[str, object]:
@@ -239,6 +241,15 @@ def ask_main(argv: Sequence[str] | None = None) -> None:
         "human-formatted text. Errors are also emitted as JSON on stderr. "
         "Use this when an LLM or script calls rb-ask programmatically.",
     )
+    parser.add_argument(
+        "--profile",
+        default="",
+        metavar="NAME",
+        help="Use a named host-runner profile for this call only. Profiles are "
+        "read from ~/.config/repobrain/profiles.json (override the path with "
+        "RB_RUNNER_PROFILES). The project .env and scheduled refreshes keep "
+        "their own settings.",
+    )
     args = _parse_args(parser, argv)
 
     if args.repos and not args.project:
@@ -247,11 +258,37 @@ def ask_main(argv: Sequence[str] | None = None) -> None:
         parser.error("--repo requires --project for explicit model answers")
     workspace = Path(args.workspace).expanduser().resolve()
     with _workspace_command(workspace, as_json=args.json):
+        runner_settings = None
+        if args.profile:
+            from repobrain_engine.hub.runner_profiles import (
+                get_profile,
+                settings_with_profile,
+                validate_profile_settings,
+            )
+
+            profile = get_profile(args.profile)
+            runner_settings = settings_with_profile(profile)
+            validate_profile_settings(profile, runner_settings)
         partial = None
         if args.project:
+            from contextlib import nullcontext
+
+            from repobrain_engine.config import use_request_settings
             from repobrain_engine.hub.task_context import project_answer
 
-            answer_text, partial = project_answer(workspace, args.question, args.project, args.repos)
+            profile_scope = (
+                use_request_settings(runner_settings)
+                if runner_settings is not None
+                else nullcontext()
+            )
+            with profile_scope:
+                answer_text, partial = project_answer(
+                    workspace, args.question, args.project, args.repos
+                )
+        elif runner_settings is not None:
+            answer_text = _run_ask_pipeline(
+                workspace, args.question, runner_settings=runner_settings
+            )
         else:
             answer_text = _run_ask_pipeline(workspace, args.question)
         if args.json:

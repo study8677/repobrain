@@ -434,7 +434,11 @@ class TreeSitterLanguageAdapter:
             clean = clean.split(" as ")[0].strip()
             return [clean.replace("\\", ".")] if clean else []
         if ts_lang == "swift":
-            clean = re.sub(r"^import\s+(?:class|struct|enum|protocol|func|typealias\s+)?", "", text).strip()
+            clean = re.sub(
+                r"^import\s+(?:(?:class|struct|enum|protocol|func|typealias)\s+)?",
+                "",
+                text,
+            ).strip()
             return [clean] if clean else []
         return []
 
@@ -512,7 +516,9 @@ class TreeSitterLanguageAdapter:
         return (
             stem.startswith("test_")
             or stem.endswith("_test")
-            or stem.endswith("test") and filename != lower and filename.endswith(("Test.java", "Tests.java", "Test.kt", "Tests.cs", "Test.cs", "Tests.swift"))
+            or stem.endswith(("test", "tests"))
+            and filename != lower
+            and filename.endswith(("Test.java", "Tests.java", "Test.kt", "Tests.cs", "Test.cs", "Tests.swift"))
             or stem.endswith("_spec")
             or ".test." in lower
             or ".spec." in lower

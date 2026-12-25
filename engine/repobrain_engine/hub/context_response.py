@@ -274,7 +274,7 @@ def pack_task(
             if _size({**out, "checks": checks}) <= budget:
                 out["checks"] = checks
     else:
-        if cursors.pop("evidence", None) is not None and page.start == 0:
+        if cursors.pop("evidence", None) is not None:
             gaps.pop()
 
     out["omitted"] -= len(out["evidence"])

@@ -38,8 +38,36 @@ def test_base_url_routes_through_litellm():
     from agents.extensions.models.litellm_model import LitellmModel
     assert isinstance(result, LitellmModel)
     assert result.model == "openai/gpt-4o-mini"
-    assert result.api_key is None
     assert result.base_url == settings.OPENAI_BASE_URL
+
+
+def test_base_url_without_key_sends_placeholder_key():
+    """A keyless server works with a blank key; the OpenAI client needs one."""
+    settings = _make_settings(OPENAI_BASE_URL="http://localhost:8000/v1")
+    result = create_model(settings)
+    assert result.api_key == "no-key-required"
+
+
+def test_fallback_without_key_or_base_url_keeps_key_unset():
+    """A fallback on the default OpenAI endpoint gets no placeholder key."""
+    from repobrain_engine.hub._providers import ProviderConfig, use_provider
+
+    settings = _make_settings(OPENAI_BASE_URL="http://localhost:8000/v1")
+    with use_provider(ProviderConfig(model="gpt-4o-mini")):
+        result = create_model(settings)
+    assert result.base_url == "https://api.openai.com/v1"
+    assert result.api_key is None
+
+
+def test_keyless_fallback_with_base_url_sends_placeholder_key():
+    from repobrain_engine.hub._providers import ProviderConfig, use_provider
+
+    settings = _make_settings(OPENAI_API_KEY="sk-primary")
+    fallback = ProviderConfig(model="local", base_url="http://localhost:11434/v1")
+    with use_provider(fallback):
+        result = create_model(settings)
+    assert result.base_url == "http://localhost:11434/v1"
+    assert result.api_key == "no-key-required"
 
 
 def test_base_url_with_key_routes_through_litellm():

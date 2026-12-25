@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -153,6 +155,39 @@ async def test_mcp_initialization_error_closes_manager_and_stops_the_request(tmp
             await ask._ask_with_legacy_swarm(tmp_path, "why?")
     assert marker not in str(error.value)
     manager.shutdown.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_answer_survives_closing_several_mcp_servers(tmp_path, monkeypatch):
+    """Closing real server processes must not cancel the request that used them."""
+    from repobrain_engine import config
+    from repobrain_engine.hub import agents
+
+    script = tmp_path / "server.py"
+    script.write_text(
+        "from mcp.server.fastmcp import FastMCP\n"
+        "server = FastMCP('sample')\n"
+        "@server.tool()\n"
+        "def ping() -> str:\n"
+        "    return 'pong'\n"
+        "server.run()\n",
+        encoding="utf-8",
+    )
+    names = ["first", "second"]
+    servers = [{"name": name, "command": sys.executable, "args": [str(script)]} for name in names]
+    (tmp_path / "mcp_servers.json").write_text(json.dumps({"servers": servers}), encoding="utf-8")
+
+    async def answer(agent, **kwargs):
+        return [await agent[f"mcp_{name}_ping"]() for name in names]
+
+    monkeypatch.setenv("RB_ALLOW_MCP", "1")
+    monkeypatch.setattr(agents, "create_model", lambda _: "test")
+    monkeypatch.setattr(agents, "build_reviewer_agent", lambda *a, mcp_tools, **kw: mcp_tools)
+    monkeypatch.setattr(ask, "_run_with_optional_stream", answer)
+    with config.use_workspace_settings(tmp_path):
+        config.get_settings().MCP_ENABLED = True
+        config.get_settings().MCP_SERVERS_CONFIG = "mcp_servers.json"
+        assert await ask._ask_with_legacy_swarm(tmp_path, "why?") == ["pong", "pong"]
 
 
 @pytest.mark.asyncio

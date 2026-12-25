@@ -68,8 +68,8 @@ class PythonLanguageAdapter:
         source_lines = content.splitlines()
 
         for node in ast.iter_child_nodes(tree):
-            if isinstance(node, ast.ImportFrom) and node.module:
-                imports.append(node.module)
+            if isinstance(node, ast.ImportFrom):
+                imports.extend(self._imported_modules(node, rel_path))
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     imports.append(alias.name)
@@ -124,6 +124,20 @@ class PythonLanguageAdapter:
         rel_no_ext = rel_path[:-3]
         return rel_no_ext.replace("/", ".").replace("\\", ".")
 
+    def _imported_modules(self, node: ast.ImportFrom, rel_path: str) -> list[str]:
+        """Return the modules named by a ``from`` import, with relative ones resolved."""
+        module = node.module or ""
+        if node.level:
+            package = Path(rel_path).parent.parts
+            parents = node.level - 1
+            if parents > len(package):
+                return [module]
+            module = ".".join([*package[: len(package) - parents], *filter(None, [module])])
+        if node.module:
+            return [module]
+        # "from . import a, b" names the submodules, not the package.
+        return [".".join(filter(None, [module, alias.name])) for alias in node.names if alias.name != "*"]
+
     def _provided_modules(self, module_name: str, rel_path: str) -> list[str]:
         """Build module aliases preserved from the legacy Python grouping logic."""
         provided = [module_name, Path(rel_path).stem]
@@ -154,11 +168,23 @@ class PythonLanguageAdapter:
                 continue
             if len(test.ops) != 1 or len(test.comparators) != 1:
                 continue
+            if not isinstance(test.ops[0], ast.Eq):
+                continue
             left = test.left
             right = test.comparators[0]
-            if not isinstance(left, ast.Name) or left.id != "__name__":
-                continue
-            if isinstance(right, ast.Constant) and right.value == "__main__":
+            if (
+                isinstance(left, ast.Name)
+                and left.id == "__name__"
+                and isinstance(right, ast.Constant)
+                and right.value == "__main__"
+            ):
+                return True
+            if (
+                isinstance(right, ast.Name)
+                and right.id == "__name__"
+                and isinstance(left, ast.Constant)
+                and left.value == "__main__"
+            ):
                 return True
         return False
 
