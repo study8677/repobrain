@@ -536,7 +536,10 @@ def prune_generations(workspace: Path, *, keep_published: int | None = None) -> 
         return []
 
     active = read_current_pointer(workspace)
-    active_name = str(active["generation"]) if active else None
+    if active is None:
+        logger.warning("Deferring generation pruning: cannot identify the active generation from current.json.")
+        return []
+    active_name = str(active["generation"])
 
     published: list[Path] = []
     resumable: list[Path] = []
@@ -572,9 +575,7 @@ def prune_generations(workspace: Path, *, keep_published: int | None = None) -> 
         else:
             invalid_or_stale.append(entry)
 
-    keep_names: set[str] = set()
-    if active_name:
-        keep_names.add(active_name)
+    keep_names = {active_name}
     for entry in published:
         if len(keep_names) >= limit:
             break

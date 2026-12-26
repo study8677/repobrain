@@ -53,6 +53,27 @@ def test_clone_generation_hardlinks_agent_docs_and_isolates_atomic_writes(tmp_pa
     assert doc1.stat().st_ino != doc2.stat().st_ino
 
 
+def test_prune_preserves_reactivated_generation_on_pointer_read_error(tmp_path, monkeypatch) -> None:
+    from pathlib import Path
+    from unittest.mock import patch
+
+    monkeypatch.setenv("RB_KEEP_GENERATIONS", "2")
+    older = create_generation(tmp_path, "20260101-older", clone_active=False)
+    promote_generation(tmp_path, generation=older.name, head_sha="a" * 40, merkle_root="m1")
+    newer = create_generation(tmp_path, "20260102-newer", clone_active=False)
+    promote_generation(tmp_path, generation=newer.name, head_sha="b" * 40, merkle_root="m2")
+
+    # Switching back to an older commit reactivates its saved generation.
+    monkeypatch.setenv("RB_KEEP_GENERATIONS", "1")
+    with patch.object(Path, "read_text", side_effect=PermissionError("current.json unavailable")):
+        promote_generation(tmp_path, generation=older.name, head_sha="a" * 40, merkle_root="m1")
+
+    assert older.is_dir()
+    assert read_current_pointer(tmp_path)["generation"] == older.name
+    assert prune_generations(tmp_path) == [newer.name]
+    assert older.is_dir()
+
+
 def test_prune_generations_enforces_limit_and_protects_active_and_resumable(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("RB_KEEP_GENERATIONS", "2")
     gens = []
