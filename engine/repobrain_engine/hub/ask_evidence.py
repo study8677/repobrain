@@ -79,7 +79,7 @@ def _ground_sources(
     gaps: list[str],
 ) -> AnswerResult:
     """Resolve references in supplied evidence only. Keep gaps even if the model omits them."""
-    sources = []
+    sources: dict[str, None] = {}
     unsupported = False
 
     def resolve(value: str) -> str | None:
@@ -87,8 +87,8 @@ def _ground_sources(
         location = references.get(value)
         if location is None:
             unsupported = True
-        elif location not in sources:
-            sources.append(location)
+        else:
+            sources[location] = None
         return location
 
     for source in answer.sources:
@@ -105,7 +105,7 @@ def _ground_sources(
         gaps.append("A generated citation was outside the supplied evidence and was omitted.")
     if not sources:
         gaps.append("No matching source was cited. The generated explanation is unverified.")
-    return AnswerResult(body, sources, answer.limitations).with_limitations(gaps)
+    return AnswerResult(body, list(sources), answer.limitations).with_limitations(gaps)
 
 
 async def _evidence_reply(settings: Settings, question: str, context: str) -> AnswerResult:

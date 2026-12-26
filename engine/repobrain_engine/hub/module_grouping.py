@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -471,9 +471,9 @@ def _find_connected_components(
             continue
         # BFS from this file
         component: list[SourceFile] = []
-        queue = [f.rel_path]
+        queue = deque([f.rel_path])
         while queue:
-            current = queue.pop(0)
+            current = queue.popleft()
             if current in visited:
                 continue
             visited.add(current)

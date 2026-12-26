@@ -308,6 +308,10 @@ def test_adapter_examples(path, text, role, key):
         ("client.js", "fetch(`/items/${id}`)"),
         ("client.ts", "fetch('/x', opts)"),
         ("client.ts", "fetch('/x', {method: verb})"),
+        ("client.ts", "fetch('/x', {[k]: 'POST'})"),
+        ("client.ts", "fetch('/x', {['method']: verb})"),
+        ("client.ts", "fetch('/x', {['method']: 'POST', method: 'GET'})"),
+        ("client.ts", "fetch('/x', {method: 'POST', [k]: 'GET'})"),
         ("client.go", 'http.Get("/orders/" + suffix)'),
         ("api.py", 'topic = "refund"\npublish(topic, payload)'),
         ("api.py", 'publish("refund." + version, payload)'),
@@ -326,6 +330,32 @@ const example = "fetch('/example')";""",
 )
 def test_never_guess_dynamic_or_comment_calls(path, text):
     assert extract_relations(path, text) == []
+
+
+@pytest.mark.parametrize(
+    ("options", "key"),
+    [
+        ("{['method']: 'POST'}", "POST /x"),
+        ("{['headers']: [], method: 'PUT'}", "PUT /x"),
+        ("{['body']: {method: 'POST'}}", "GET /x"),
+        ("{body: [{method: 'POST'}]}", "GET /x"),
+    ],
+)
+def test_fetch_literal_computed_method_key(options, key):
+    [row] = extract_relations("client.ts", f"fetch('/x', {options})")
+    assert row["key"] == key
+
+
+@pytest.mark.parametrize(
+    ("call", "topic", "scope"),
+    [
+        ("publish([message], topic='order.new')", "order.new", ""),
+        ("publish('order.new', [message], namespace='orders')", "order.new", "orders"),
+    ],
+)
+def test_event_list_positional_arguments_preserve_relations(call, topic, scope):
+    [row] = extract_relations("worker.py", call)
+    assert (row["key"], row.get("scope", "")) == (topic, scope)
 
 
 @pytest.mark.parametrize(

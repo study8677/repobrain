@@ -108,6 +108,7 @@ def test_context_index_reextracts_python_path_kwarg_from_v6(tmp_path, commit_wor
     assert rebuilt["version"] > 6
     assert [r["key"] for r in rebuilt["records"]["routes.py"]] == ["POST /v1/shop"]
 
+
 def test_context_index_reextracts_python_rule_kwarg_from_v11(tmp_path, commit_workspace):
     ui, api = tmp_path / "ui", tmp_path / "api"
     atomic_write_text(ui / "orders.ts", "export function create() { return fetch('/orders', {method: 'POST'}) }\n")
@@ -126,7 +127,6 @@ def test_context_index_reextracts_python_rule_kwarg_from_v11(tmp_path, commit_wo
     cache["records"]["routes.py"] = []
     atomic_write_json(path, snapshot)
     before = path.read_bytes()
-
     result = query_context([ui, api], anchors=["/orders"], impact=True)
     assert not result["partial"]
     assert [item["key"] for item in result["links"]] == ["POST /orders"]
@@ -134,3 +134,20 @@ def test_context_index_reextracts_python_rule_kwarg_from_v11(tmp_path, commit_wo
     rebuilt = context_index.build_context_index(api, snapshot["file_hashes"], snapshot)
     assert rebuilt["version"] > 11
     assert [r["key"] for r in rebuilt["records"]["routes.py"]] == ["POST /orders"]
+
+
+@pytest.mark.parametrize("version", [7, 10])
+def test_context_index_reextracts_computed_fetch_methods(tmp_path, version):
+    atomic_write_text(tmp_path / "client.ts", "fetch('/orders', {['method']: 'POST'})")
+    hashes = {"client.ts": "unchanged"}
+    fresh = context_index.build_context_index(tmp_path, hashes, None)
+    [row] = fresh["records"]["client.ts"]
+    assert row["key"] == "POST /orders"
+    previous = {
+        "file_hashes": hashes,
+        "context_index": {
+            "version": version,
+            "records": {"client.ts": [dict(row, key="GET /orders")]},
+        },
+    }
+    assert context_index.build_context_index(tmp_path, hashes, previous) == fresh

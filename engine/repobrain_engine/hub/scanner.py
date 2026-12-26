@@ -865,9 +865,12 @@ def extract_git_insights(root: Path) -> str:
                 # A split module's id ("engine_hub") is not its path.
                 pathspec = f"{resolve_module_path(root, mod).relative_to(root).as_posix()}/"
             try:
-                result = run_git(["log", "--oneline", "--since=3 months ago", "--", pathspec], cwd=root)
+                result = run_git(
+                    ["rev-list", "--count", "--since=3 months ago", "HEAD", "--", pathspec],
+                    cwd=root,
+                )
                 if result.returncode == 0:
-                    count = len(result.stdout.strip().splitlines()) if result.stdout.strip() else 0
+                    count = result.stdout.strip()
                     freq_lines.append(f"- **{mod}**: {count} commits")
             except FileNotFoundError:
                 break
