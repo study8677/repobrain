@@ -21,10 +21,11 @@ from .living_knowledge import (
     LEGACY_DECISIONS_RELPATH,
     PITFALLS_FILENAME,
     RULES_FILENAME,
-    file_sha256,
+    _read_control_bytes,
+    _read_snapshot,
+    _safe_control_path,
     query_living_knowledge,
 )
-from .storage import control_root
 
 
 @dataclass(frozen=True)
@@ -298,10 +299,17 @@ _MODULE_SUFFIXES = (".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs",
 
 
 def _living_knowledge_paths(root: Path) -> list[Path]:
-    control = control_root(root)
-    if not control.is_dir():
-        return []
-    return [p for rel in _LIVING_KNOWLEDGE_FILES if (p := control / rel).is_file()]
+    root = root.expanduser().resolve()
+    return [path for name in _LIVING_KNOWLEDGE_FILES
+            if (path := _safe_control_path(root, name)).exists()]
+
+
+def _fingerprints(root: Path) -> list[tuple[str, str]]:
+    result = []
+    for path in _living_knowledge_paths(root):
+        data = _read_control_bytes(path).replace(b"\r\n", b"\n")
+        result.append((str(path), hashlib.sha256(data).hexdigest()))
+    return result
 
 
 def has_living_knowledge(root: Path) -> bool:
@@ -318,8 +326,7 @@ def living_knowledge_fingerprint_parts(roots: Iterable[Path]) -> list[tuple[str,
         if resolved in seen:
             continue
         seen.add(resolved)
-        for path in _living_knowledge_paths(resolved):
-            parts.append((str(path), file_sha256(path)))
+        parts.extend(_read_snapshot(resolved, lambda: _fingerprints(resolved)))
     return parts
 
 
@@ -487,6 +494,10 @@ def _shape_pitfall(item: Mapping[str, Any], *, repo: str | None) -> dict[str, An
         "priority": _priority_label(item),
         "status": str(item["status"]),
         "base_status": str(item["base_status"]),
+        "confidence": item["confidence"],
+        "decay_factor": item["decay_factor"],
+        "promotion_eligible": item["promotion_eligible"],
+        "promotion_reason": item["promotion_reason"],
         "is_fresh": bool(item["is_fresh"]),
         "is_drifted": bool(item["is_drifted"]),
         "is_expired": bool(item["is_expired"]),
@@ -528,6 +539,10 @@ def _shape_decision(item: Mapping[str, Any], *, repo: str | None) -> dict[str, A
         "priority": _priority_label(item),
         "status": str(item["status"]),
         "base_status": str(item["base_status"]),
+        "confidence": item["confidence"],
+        "decay_factor": item["decay_factor"],
+        "promotion_eligible": item["promotion_eligible"],
+        "promotion_reason": item["promotion_reason"],
         "is_fresh": bool(item["is_fresh"]),
         "is_drifted": bool(item["is_drifted"]),
         "is_expired": bool(item["is_expired"]),

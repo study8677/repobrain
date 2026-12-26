@@ -11,7 +11,7 @@ knowledge that humans and agents record while working:
     One JSON object per line describing an architectural decision with its
     rationale and invariants.
 ``.repobrain/guardrails.json``
-    Deterministic list of hard guardrail rules.  A pitfall that recurs
+    Deterministic list of hard guardrail rules.  A fresh, confident pitfall that recurs
     (``recurrence_count >= 2``) or that is recorded with an explicit guardrail
     spec *graduates* and its guardrail is synchronised into this file.
 ``.repobrain/rules.md`` / ``.repobrain/decisions/log.md``
@@ -46,30 +46,42 @@ line; nothing is skipped silently.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
+import math
 import os
 import re
+import stat
+import sys
+import unicodedata
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
+from itertools import combinations, islice
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable, Iterator, Literal, Mapping, Sequence, TypedDict
+from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Sequence, TypeVar, TypedDict
 
+import regex as timed_regex
 from pydantic import ValidationError
+
+if sys.version_info >= (3, 11):
+    from re import _parser as regex_parser
+else:
+    import sre_parse as regex_parser
 
 from ._utils import is_safe_path, redact_secrets, should_skip_dir
 from .contracts import EvidenceSpan
 from .storage import (
     _release_lease_lock,
     _win_lock_file,
-    atomic_write_json,
     atomic_write_text,
     control_root,
 )
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 PITFALLS_FILENAME = "pitfalls.jsonl"
 DECISIONS_FILENAME = "decisions.jsonl"
 GUARDRAILS_FILENAME = "guardrails.json"
@@ -82,8 +94,17 @@ DECISION_STATUSES = frozenset({"active", "needs_review", "expired"})
 GUARDRAIL_SOURCES = frozenset({"explicit", "derived", "manual"})
 GUARDRAIL_RECURRENCE_THRESHOLD = 2
 SIMILARITY_THRESHOLD = 0.6
+DEFAULT_HALF_LIFE_DAYS = 90.0
+PROMOTION_CONFIDENCE = 0.75
+LOW_CONFIDENCE = 0.5
 MIN_QUERY_SCORE = 2
+MAX_PATTERN_CHARS = 1000
+MAX_GLOB_CHARS = 4096
+REGEX_TIMEOUT_SECONDS = 0.05
 MAX_SCAN_BYTES = 2_000_000
+MAX_STORE_BYTES = 10_000_000
+MAX_DIAGNOSTIC_ERRORS = 100
+MAX_DUPLICATE_PAIRS = 10_000
 DEFAULT_MAX_RULES_CHARS = 8000
 
 PitfallStatus = Literal["active", "needs_review", "expired", "graduated_to_guardrail"]
@@ -92,7 +113,7 @@ RecordKind = Literal["pitfall", "decision"]
 
 
 class LivingKnowledgeError(ValueError):
-    """A persisted living-knowledge store is malformed or inconsistent."""
+    """Living knowledge is invalid or its store is inconsistent."""
 
 
 # ---------------------------------------------------------------------------
@@ -123,6 +144,7 @@ class Guardrail(TypedDict):
 
 
 class PitfallRecord(TypedDict):
+    schema_version: int
     id: str
     title: str
     symptom: str
@@ -132,6 +154,7 @@ class PitfallRecord(TypedDict):
     anchors: list[Anchor]
     terms: list[str]
     recurrence_count: int
+    last_seen_at: str
     expires_at: str | None
     status: PitfallStatus
     guardrail: Guardrail | None
@@ -140,10 +163,12 @@ class PitfallRecord(TypedDict):
 
 
 class DecisionRecord(TypedDict):
+    schema_version: int
     id: str
     title: str
     decision: str
     rationale: str
+    recurrence_count: int
     invariants: list[str]
     scope: list[str]
     anchors: list[Anchor]
@@ -262,21 +287,80 @@ def normalize_expires_at(value: object) -> str | None:
 # ---------------------------------------------------------------------------
 
 
-@contextmanager
-def _store_lock(root: Path) -> Iterator[None]:
-    """Serialise living-knowledge writers with a blocking OS file lock."""
+def _safe_control_path(root: Path, *parts: str, directory: bool = False) -> Path:
+    """Only ordinary files beneath real workspace control directories are allowed."""
     control = control_root(root)
-    control.mkdir(parents=True, exist_ok=True)
-    fd = os.open(control / LOCK_FILENAME, os.O_CREAT | os.O_RDWR, 0o600)
+    path = control.joinpath(*parts)
+    if not path.is_relative_to(control) or ".." in path.parts:
+        raise LivingKnowledgeError(f"Invalid control path: {path}")
+    current = root
+    for part in path.relative_to(root).parts:
+        current /= part
+        try:
+            mode = current.lstat().st_mode
+        except FileNotFoundError:
+            break
+        if stat.S_ISLNK(mode) or (hasattr(current, "is_junction") and current.is_junction()):
+            raise LivingKnowledgeError(f"Refusing symlink at {current}")
+        if (current != path or directory) and not stat.S_ISDIR(mode):
+            raise LivingKnowledgeError(f"Expected a directory at {current}")
+        if current == path and not directory and not stat.S_ISREG(mode):
+            raise LivingKnowledgeError(f"Expected a regular file at {path}")
+    if not is_safe_path(root, path):
+        raise LivingKnowledgeError(f"Control path escapes the workspace: {path}")
+    return path
+
+
+def _read_control_bytes(path: Path) -> bytes:
+    """Read a validated control path without blocking on a FIFO or trusting its size."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags | getattr(os, "O_BINARY", 0)), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise LivingKnowledgeError(f"Expected a regular file at {path}")
+        if info.st_size > MAX_STORE_BYTES:
+            raise LivingKnowledgeError(f"{path} exceeds MAX_STORE_BYTES={MAX_STORE_BYTES}")
+        data = stream.read(MAX_STORE_BYTES + 1)
+    if len(data) > MAX_STORE_BYTES:
+        raise LivingKnowledgeError(f"{path} exceeds MAX_STORE_BYTES={MAX_STORE_BYTES}")
+    if b"\x00" in data:
+        raise LivingKnowledgeError(f"{path} contains a NUL byte")
+    return data
+
+
+def _control_text(root: Path, name: str) -> str:
+    path = _safe_control_path(root, name)
     try:
+        return _read_control_bytes(path).decode("utf-8").replace("\r\n", "\n")
+    except FileNotFoundError:
+        return ""
+
+
+@contextmanager
+def _store_lock(root: Path, *, read_only: bool = False) -> Iterator[bool]:
+    """Yield whether a lock was acquired. Readers never create the lock file."""
+    path = _safe_control_path(root, LOCK_FILENAME)
+    flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    if read_only:
+        try:
+            fd = os.open(path, os.O_RDONLY | flags)
+        except FileNotFoundError:
+            yield False
+            return
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | flags, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise LivingKnowledgeError(f"Expected a regular file at {path}")
         if os.name == "nt":
-            _win_lock_file(fd, exclusive=True, non_blocking=False)
+            _win_lock_file(fd, exclusive=not read_only, non_blocking=False)
         else:
             import fcntl
 
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            fcntl.flock(fd, fcntl.LOCK_SH if read_only else fcntl.LOCK_EX)
         try:
-            yield
+            yield True
         finally:
             try:
                 _release_lease_lock(fd)
@@ -284,6 +368,28 @@ def _store_lock(root: Path) -> Iterator[None]:
                 logger.warning("Failed to release living-knowledge lock explicitly: %s", exc)
     finally:
         os.close(fd)
+
+
+_T = TypeVar("_T")
+
+
+def _read_snapshot(root: Path, read: Callable[[], _T]) -> _T:
+    """Retry a lockless checkout snapshot if its first writer started during the read."""
+    with _store_lock(root, read_only=True) as locked:
+        result = read()
+        if locked or not _safe_control_path(root, LOCK_FILENAME).exists():
+            return result
+    with _store_lock(root, read_only=True) as locked:
+        if not locked:
+            raise LivingKnowledgeError("Living knowledge lock disappeared during snapshot.")
+        return read()
+
+
+def _record_operation(root: Path, dry_run: bool, operation: Callable[[], _T]) -> _T:
+    if dry_run:
+        return _read_snapshot(root, operation)
+    with _store_lock(root):
+        return operation()
 
 
 def _workspace_root(workspace: Path | str) -> Path:
@@ -387,8 +493,44 @@ def _redact(value: str) -> str:
     return redact_secrets(value) if value else value
 
 
+def _redact_output(value: Any) -> Any:
+    """Sanitize nested public results after matching with the original IDs and patterns."""
+    if isinstance(value, dict):
+        return {key: _redact_output(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_output(item) for item in value]
+    return _redact(value) if isinstance(value, str) else value
+
+
+def _reject_secret(value: str, field: str) -> None:
+    if value != _redact(value):
+        raise ValueError(f"{field} appears to contain a secret; refusing to persist it.")
+
+
+def _validate_record_id(value: str, field: str) -> None:
+    if isinstance(value, str):
+        _reject_secret(value, field)
+    _validate_id(value, field)
+
+
 def _redact_list(values: list[str]) -> list[str]:
     return list(dict.fromkeys(_redact(item) for item in values))
+
+
+def _check_glob_lengths(entries: list[str], field: str) -> None:
+    if any(len(entry) > MAX_GLOB_CHARS for entry in entries):
+        raise LivingKnowledgeError(f"{field} entry exceeds {MAX_GLOB_CHARS} characters.")
+
+
+def _validate_scope(values: object, *, redact: bool = False) -> list[str]:
+    """Any scope key can become a pattern during symmetric matching."""
+    entries = _str_list(values, "scope")
+    _check_glob_lengths(entries, "scope")
+    if redact:
+        entries = _redact_list(entries)
+        # A short credential can expand to the longer redaction marker.
+        _check_glob_lengths(entries, "scope")
+    return entries
 
 
 def _int_line(value: object, field: str) -> int | None:
@@ -499,8 +641,9 @@ def _anchor_key(anchor: Mapping[str, Any]) -> tuple[Any, ...]:
 
 def _merge_anchors(existing: list[Anchor], incoming: list[Anchor]) -> list[Anchor]:
     merged = {_anchor_key(a): a for a in existing}
-    for anchor in incoming:  # Re-recorded anchors refresh their SHA-256.
-        merged[_anchor_key(anchor)] = anchor
+    for anchor in incoming:
+        # Recurrence does not constitute human review of changed source.
+        merged.setdefault(_anchor_key(anchor), anchor)
     return list(merged.values())
 
 
@@ -545,22 +688,100 @@ def _dice(left: set[str], right: set[str]) -> float:
     return 2 * len(left & right) / (len(left) + len(right))
 
 
+def _stem(word: str) -> str:
+    """Light inflection normalization, keeping identifiers and CJK bigrams intact."""
+    if not word.isascii() or "_" in word:
+        return word
+    if len(word) > 4 and word.endswith(("ies", "ied")):
+        return word[:-3] + "y"
+    if len(word) > 3 and word.endswith("s") and not word.endswith(("ss", "us", "is")):
+        word = word[:-1]
+    for ending in ("ing", "ed"):
+        if word.endswith(ending) and len(word) >= len(ending) + 3:
+            word = word[:-len(ending)]
+            if word[-1] == word[-2] and word[-1] in "bdfgmnprt":
+                word = word[:-1]
+            break
+    return word.removesuffix("e") if len(word) > 3 else word
+
+
+def _features(text: str) -> tuple[set[str], set[str]]:
+    text = unicodedata.normalize("NFKC", text)
+    text = re.sub(r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", text)
+    text = text.replace("_", " ").casefold()
+    tokens = {_stem(word) for word in text_features(text)}
+    compact = "".join(c for c in text if c.isalnum())
+    if not tokens and compact:
+        tokens.add(compact)
+    size = min(3, len(compact))
+    grams = {compact[i:i + size] for i in range(len(compact) - size + 1)} if size else set()
+    return tokens, grams
+
+
+def _affinity(left: Mapping[str, Any], right: Mapping[str, Any]) -> str | None:
+    """File and symbol conflicts override a common broad scope or generated ID."""
+    a, b = left.get("anchors") or [], right.get("anchors") or []
+    if a and b:
+        shared = {x["file"] for x in a} & {x["file"] for x in b}
+        compatible = False
+        for path in shared:
+            ls, rs = [
+                {x["symbol"] for x in group if x["file"] == path and x.get("symbol")}
+                for group in (a, b)
+            ]
+            if ls & rs:
+                return "same file and symbol"
+            if not ls or not rs:
+                compatible = True
+        return "same file" if compatible else None
+    left_keys, right_keys = _scope_keys(left), _scope_keys(right)
+    if bool(left_keys) != bool(right_keys) and all(
+        left.get(k, "") == right.get(k, "") for k in ("title", "symptom", "root_cause", "prevention_rule")
+    ):
+        return "identical text with global scope"
+    if not _scopes_overlap(left_keys, right_keys):
+        return None
+    return "overlapping scope" if left_keys else "global"
+
+
+def _similarity(left: Mapping[str, Any], right: Mapping[str, Any]) -> tuple[float, str]:
+    affinity = _affinity(left, right)
+    if affinity is None:
+        return 0.0, "incompatible anchors or scope"
+    fields = ("symptom", "root_cause", "prevention_rule", "title")
+    combined = [set(), set()]
+    grams = [set(), set()]
+    scores = {}
+    supporting_words = set()
+    for key in fields:
+        pairs = [_features(str(item.get(key) or "")) for item in (left, right)]
+        for i, (words, chars) in enumerate(pairs):
+            combined[i].update(words)
+            grams[i].update(chars)
+        scores[key] = _dice(pairs[0][0], pairs[1][0])
+        if key in ("symptom", "prevention_rule"):
+            supporting_words.update(pairs[0][0] & pairs[1][0])
+    tokens, chars = _dice(*combined), _dice(*grams)
+    weighted = 0.45 * scores["symptom"] + 0.35 * scores["prevention_rule"] + 0.20 * scores["title"]
+    score = 0.75 * max(tokens, weighted) + 0.25 * chars
+    # Location and a common cause alone cannot distinguish separate failures.
+    overlap = max(scores["symptom"], scores["prevention_rule"])
+    if overlap < 0.25 or (len(supporting_words) < 2 and overlap < 1.0):
+        score = min(score, 0.5)
+    elif len(combined[0] & combined[1]) >= 2:
+        cause = scores["root_cause"]
+        score = max(score, 0.45 * cause + 0.30 * overlap + 0.15 * tokens + 0.10 * chars)
+        bonus = {"same file and symbol": 0.20, "same file": 0.12,
+                 "overlapping scope": 0.07}.get(affinity, 0)
+        score += bonus * (1 - score ** 3)
+    reason = (f"{affinity}, token Dice {tokens:.2f}, trigram Dice {chars:.2f}, "
+              f"root cause Dice {scores['root_cause']:.2f}")
+    return round(min(score, 1.0), 4), reason
+
+
 def pitfall_similarity(left: Mapping[str, Any], right: Mapping[str, Any]) -> float:
-    """Bilingual Dice similarity over title / symptom / prevention_rule."""
-    title_s = _dice(text_features(str(left.get("title") or "")), text_features(str(right.get("title") or "")))
-    symptom_s = _dice(
-        text_features(str(left.get("symptom") or "")), text_features(str(right.get("symptom") or ""))
-    )
-    rule_s = _dice(
-        text_features(str(left.get("prevention_rule") or "")),
-        text_features(str(right.get("prevention_rule") or "")),
-    )
-    combined = _dice(
-        text_features(" ".join(str(left.get(f) or "") for f in ("title", "symptom", "prevention_rule"))),
-        text_features(" ".join(str(right.get(f) or "") for f in ("title", "symptom", "prevention_rule"))),
-    )
-    weighted = 0.25 * title_s + 0.45 * symptom_s + 0.30 * rule_s
-    return round(max(combined, weighted), 4)
+    """Score lexical and source evidence on a scale of zero to one."""
+    return _similarity(left, right)[0]
 
 
 def _scope_keys(record: Mapping[str, Any]) -> set[str]:
@@ -572,6 +793,11 @@ def _scope_keys(record: Mapping[str, Any]) -> set[str]:
 def _keys_overlap(left: str, right: str) -> bool:
     if left == right:
         return True
+    for path, pattern in ((left, right), (right, left)):
+        if len(pattern) > MAX_GLOB_CHARS:
+            continue
+        if ("*" in pattern or "?" in pattern) and glob_match(path, pattern):
+            return True
     for sep in ("/", ".", "::"):
         if left.startswith(right + sep) or right.startswith(left + sep):
             return True
@@ -657,28 +883,6 @@ def derive_forbidden_regex(prevention_rule: str, symptom: str = "") -> str | Non
     return "|".join(re.escape(span) for span in dict.fromkeys(spans))
 
 
-def _glob_regex(pattern: str) -> re.Pattern[str]:
-    out: list[str] = []
-    index = 0
-    while index < len(pattern):
-        if pattern.startswith("**/", index):
-            out.append("(?:.*/)?")
-            index += 3
-        elif pattern.startswith("**", index):
-            out.append(".*")
-            index += 2
-        elif pattern[index] == "*":
-            out.append("[^/]*")
-            index += 1
-        elif pattern[index] == "?":
-            out.append("[^/]")
-            index += 1
-        else:
-            out.append(re.escape(pattern[index]))
-            index += 1
-    return re.compile("".join(out) + r"\Z")
-
-
 def glob_match(path: str, pattern: str) -> bool:
     """Match a workspace-relative POSIX path against a guardrail glob.
 
@@ -688,14 +892,39 @@ def glob_match(path: str, pattern: str) -> bool:
     pattern = pattern.strip().removeprefix("./")
     if not pattern:
         return False
+    if len(pattern) > MAX_GLOB_CHARS:
+        raise LivingKnowledgeError(f"Glob exceeds {MAX_GLOB_CHARS} characters.")
     target = path if "/" in pattern else PurePosixPath(path).name
-    return _glob_regex(pattern).match(target) is not None
+    if "*" not in pattern and "?" not in pattern:
+        return target == pattern
+
+    # Reachable offsets after each token. Every offset is visited at most once
+    # per token, regardless of how many wildcard paths reach it.
+    offsets = {0}
+    end = len(target)
+    for token in re.findall(r"\*\*/|\*\*|.", pattern, re.DOTALL):
+        if not offsets:
+            return False
+        if token == "**/":
+            offsets.update(i + 1 for i in range(min(offsets), end) if target[i] == "/")
+        elif token == "**":
+            offsets = set(range(min(offsets), end + 1))
+        elif token == "*":
+            for i in range(min(offsets), end):
+                if i in offsets and target[i] != "/":
+                    offsets.add(i + 1)
+        elif token == "?":
+            offsets = {i + 1 for i in offsets if i < end and target[i] != "/"}
+        else:
+            offsets = {i + 1 for i in offsets if i < end and target[i] == token}
+    return end in offsets
 
 
 def _validate_globs(globs: list[str], field: str) -> list[str]:
+    _check_glob_lengths(globs, field)
     for glob in globs:
         if glob.startswith("/") or re.match(r"^[A-Za-z]:", glob) or ".." in PurePosixPath(glob).parts:
-            raise ValueError(f"{field} entry must be workspace-relative without '..': {glob!r}")
+            raise ValueError(f"{field} entry must be workspace-relative without '..': {_redact(glob)!r}")
     return globs
 
 
@@ -723,11 +952,79 @@ def _derive_scope_globs(root: Path, scope: list[str], anchors: list[Anchor]) -> 
     return sorted(dict.fromkeys(globs)) or ["**"]
 
 
-def _compile_forbidden(regex: str, case_sensitive: bool) -> re.Pattern[str]:
+def _pattern_risk(nodes: Any, repeated: bool = False, *, lint_flags: int | None = None) -> str | None:
+    """Include advisory checks only when diagnostics supply the effective regex flags."""
+    ignore_case = bool(lint_flags and lint_flags & re.IGNORECASE)
+    previous_repeat = None
+    for op, args in nodes:
+        name = str(op)
+        if name.startswith("GROUPREF"):
+            return "backreference"
+        if name in {"MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"}:
+            minimum, maximum, body = args
+            if minimum > 10_000 or (maximum != regex_parser.MAXREPEAT and maximum > 10_000):
+                return "excessive repetition bound"
+            if repeated and maximum > 1:
+                return "potentially expensive repeated group"
+            if repeated and lint_flags is not None and minimum < maximum:
+                return "potentially expensive repeated group with optional repetition"
+            # Identical repeated atoms and wildcards can consume the same text.
+            # Different classes such as digits followed by whitespace are common.
+            if previous_repeat and maximum > minimum and (
+                previous_repeat == body.data or str(previous_repeat[0][0]) == "ANY"
+                or (body.data and str(body.data[0][0]) == "ANY")
+            ):
+                return "potentially expensive adjacent repetitions"
+            if issue := _pattern_risk(body, repeated or maximum > 1, lint_flags=lint_flags):
+                return issue
+            previous_repeat = body.data if maximum > minimum else None
+            continue
+        previous_repeat = None
+        if name == "IN" and repeated and ignore_case:
+            # Python folds single-character alternatives such as (a|A) into IN.
+            literals = {chr(code) for kind, code in args if str(kind) == "LITERAL"}
+            if len({char.casefold() for char in literals}) < len(literals):
+                return "overlapping case-insensitive alternatives in repeated group"
+        elif name == "BRANCH":
+            if repeated:
+                initials = {chr(branch[0][1]) for branch in args[1]
+                            if branch and str(branch[0][0]) == "LITERAL"}
+                if ignore_case:
+                    initials = {char.casefold() for char in initials}
+                if len(initials) != len(args[1]):
+                    return "potentially expensive repeated group with alternatives"
+            for branch in args[1]:
+                if issue := _pattern_risk(branch, repeated, lint_flags=lint_flags):
+                    return issue
+        elif name in {"SUBPATTERN", "ASSERT", "ASSERT_NOT", "ATOMIC_GROUP"}:
+            flags = lint_flags
+            if name == "SUBPATTERN" and flags is not None:
+                flags = (flags | args[1]) & ~args[2]
+            body = args if name == "ATOMIC_GROUP" else args[-1]
+            if issue := _pattern_risk(body, repeated, lint_flags=flags):
+                return issue
+    return None
+
+
+def _compile_forbidden(pattern: str, case_sensitive: bool) -> re.Pattern[str]:
+    if len(pattern) > MAX_PATTERN_CHARS:
+        raise ValueError(f"Invalid forbidden_regex: exceeds {MAX_PATTERN_CHARS} characters.")
     try:
-        return re.compile(regex, 0 if case_sensitive else re.IGNORECASE)
-    except re.error as exc:
-        raise ValueError(f"Invalid forbidden_regex {regex!r}: {exc}") from None
+        return re.compile(pattern, 0 if case_sensitive else re.IGNORECASE)
+    except (re.error, OverflowError, RecursionError) as exc:
+        raise ValueError(_redact(f"Invalid forbidden_regex: {exc}")) from None
+
+
+def _executable_pattern(pattern: str, case_sensitive: bool) -> timed_regex.Pattern:
+    """Keep Python syntax validation, then use a timeout even for patterns that pass lint."""
+    compiled = _compile_forbidden(pattern, case_sensitive)
+    if issue := _pattern_risk(regex_parser.parse(pattern, compiled.flags)):
+        raise ValueError(f"Unsafe forbidden_regex: {issue}.")
+    try:
+        flags = timed_regex.VERSION0 if case_sensitive else timed_regex.VERSION0 | timed_regex.IGNORECASE
+        return timed_regex.compile(pattern, flags)
+    except (timed_regex.error, OverflowError, RecursionError) as exc:
+        raise ValueError(_redact(f"Invalid forbidden_regex: {exc}")) from None
 
 
 def _ci_snippet(guardrail_id: str, regex: str | None, globs: list[str], excludes: list[str]) -> str:
@@ -755,14 +1052,14 @@ def _build_guardrail(
 ) -> Guardrail:
     regex = forbidden_regex or derive_forbidden_regex(record["prevention_rule"], record["symptom"])
     if regex is not None:
-        redacted = _redact(regex)
-        if redacted != regex:
-            raise ValueError("forbidden_regex appears to contain a secret; refusing to persist it.")
+        _reject_secret(regex, "forbidden_regex")
         _compile_forbidden(regex, case_sensitive)
     globs = _validate_globs(
         scope_glob or _derive_scope_globs(root, record["scope"], record["anchors"]), "scope_glob"
     )
     excludes = _validate_globs(list(exclude_glob or []), "exclude_glob")
+    for glob in globs + excludes:
+        _reject_secret(glob, "guardrail glob")
     guardrail_id = f"guardrail-{record['id']}"
     return {
         "id": guardrail_id,
@@ -812,6 +1109,8 @@ def _validate_stored_anchor(root: Path, raw: object, where: str) -> Anchor:
 def _validate_stored_guardrail(raw: object, where: str) -> Guardrail:
     if not isinstance(raw, dict):
         raise LivingKnowledgeError(f"{where}: guardrail must be an object.")
+    if "schema_version" in raw:
+        _check_version(raw["schema_version"], where)
     try:
         guardrail_id = _validate_id(raw.get("id"), "guardrail id")  # type: ignore[arg-type]
         pitfall_id = raw.get("pitfall_id")
@@ -829,7 +1128,7 @@ def _validate_stored_guardrail(raw: object, where: str) -> Guardrail:
         globs = _validate_globs(_str_list(raw.get("scope_glob"), "scope_glob") or ["**"], "scope_glob")
         excludes = _validate_globs(_str_list(raw.get("exclude_glob"), "exclude_glob"), "exclude_glob")
         source = raw.get("source", "manual")
-        if source not in GUARDRAIL_SOURCES:
+        if not isinstance(source, str) or source not in GUARDRAIL_SOURCES:
             raise ValueError(f"source must be one of {sorted(GUARDRAIL_SOURCES)}.")
         title = _optional_text(raw.get("title"), "title")
         message = _optional_text(raw.get("message"), "message")
@@ -852,25 +1151,43 @@ def _validate_stored_guardrail(raw: object, where: str) -> Guardrail:
     }
 
 
+def _timestamp(value: str) -> datetime:
+    moment = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value)
+    if moment.tzinfo is None:
+        raise ValueError("Expected a timezone-aware timestamp.")
+    return moment.astimezone(timezone.utc)
+
+
+def _updated_stamp(record: Mapping[str, Any], moment: datetime) -> str:
+    fields = ("created_at", "updated_at", "last_seen_at")
+    return _iso(max(moment, *(_timestamp(record[key]) for key in fields if key in record)))
+
+
 def _validate_common(root: Path, raw: dict, where: str, statuses: frozenset[str]) -> dict[str, Any]:
     try:
         record_id = _validate_id(raw.get("id"), "id")  # type: ignore[arg-type]
         title = _require_text(raw.get("title"), "title")
         status = raw.get("status")
-        if status not in statuses:
+        if not isinstance(status, str) or status not in statuses:
             raise ValueError(f"status must be one of {sorted(statuses)}, got {status!r}.")
         created_at = _require_text(raw.get("created_at"), "created_at")
         updated_at = _require_text(raw.get("updated_at"), "updated_at")
+        _timestamp(created_at)
+        _timestamp(updated_at)
+        count = raw.get("recurrence_count", 1)
+        if type(count) is not int or count < 1:
+            raise ValueError("recurrence_count must be a positive integer.")
         expires_at = normalize_expires_at(raw.get("expires_at"))
-        scope = _str_list(raw.get("scope"), "scope")
+        scope = _validate_scope(raw.get("scope"))
     except ValueError as exc:
         raise LivingKnowledgeError(f"{where}: {exc}") from None
-    anchors_raw = raw.get("anchors") or []
+    anchors_raw = raw.get("anchors", [])
     if not isinstance(anchors_raw, list):
         raise LivingKnowledgeError(f"{where}: anchors must be a list.")
     anchors = [_validate_stored_anchor(root, item, where) for item in anchors_raw]
     return {
         "id": record_id,
+        "recurrence_count": count,
         "title": title,
         "scope": scope,
         "anchors": anchors,
@@ -890,14 +1207,15 @@ def _validate_pitfall(root: Path, raw: object, where: str) -> PitfallRecord:
         prevention_rule = _require_text(raw.get("prevention_rule"), "prevention_rule")
         root_cause = _optional_text(raw.get("root_cause"), "root_cause")
         terms = _str_list(raw.get("terms"), "terms")
-        count = raw.get("recurrence_count", 1)
-        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
-            raise ValueError(f"recurrence_count must be a positive integer, got {count!r}.")
+        last_seen = _require_text(raw.get("last_seen_at", common["updated_at"]), "last_seen_at")
+        _timestamp(last_seen)
     except ValueError as exc:
         raise LivingKnowledgeError(f"{where}: {exc}") from None
     guardrail_raw = raw.get("guardrail")
     guardrail = None if guardrail_raw is None else _validate_stored_guardrail(guardrail_raw, where)
     return {
+        "schema_version": SCHEMA_VERSION,
+        "recurrence_count": common["recurrence_count"],
         "id": common["id"],
         "title": common["title"],
         "symptom": symptom,
@@ -906,7 +1224,7 @@ def _validate_pitfall(root: Path, raw: object, where: str) -> PitfallRecord:
         "scope": common["scope"],
         "anchors": common["anchors"],
         "terms": terms,
-        "recurrence_count": count,
+        "last_seen_at": last_seen,
         "expires_at": common["expires_at"],
         "status": common["status"],
         "guardrail": guardrail,
@@ -926,6 +1244,8 @@ def _validate_decision(root: Path, raw: object, where: str) -> DecisionRecord:
     except ValueError as exc:
         raise LivingKnowledgeError(f"{where}: {exc}") from None
     return {
+        "schema_version": SCHEMA_VERSION,
+        "recurrence_count": common["recurrence_count"],
         "id": common["id"],
         "title": common["title"],
         "decision": decision,
@@ -940,37 +1260,226 @@ def _validate_decision(root: Path, raw: object, where: str) -> DecisionRecord:
     }
 
 
-def _read_jsonl(root: Path, filename: str, validator) -> list[dict]:
-    path = control_root(root) / filename
-    if not path.exists():
-        return []
-    try:
-        content = path.read_text(encoding="utf-8")
-    except UnicodeDecodeError as exc:
-        raise LivingKnowledgeError(f"{path}: not valid UTF-8: {exc}") from None
-    records: list[dict] = []
+@dataclass
+class _Store:
+    path: Path
+    content: str = ""
+    records: list[dict] = field(default_factory=list)
+    versions: set[int] = field(default_factory=set)
+    upgrades: dict[int, dict] = field(default_factory=dict)
+    errors: list[dict] = field(default_factory=list)
+    errors_truncated: bool = False
+    present: bool = False
+
+    def error(self, message: str, line: int | None = None) -> None:
+        if len(self.errors) >= MAX_DIAGNOSTIC_ERRORS:
+            self.errors_truncated = True
+        else:
+            self.errors.append({"line": line, "message": _redact(message)})
+
+
+def _schema(store: _Store, payload: dict, where: str) -> int:
+    # Original JSONL writers did not include a version. The guardrail envelope did.
+    default = None if store.path.name == GUARDRAILS_FILENAME else 1
+    version = payload.get("schema_version", default)
+    if type(version) is int:
+        store.versions.add(version)
+    return _check_version(version, where)
+
+
+def _check_version(version: object, where: str) -> int:
+    if type(version) is not int or version < 1:
+        raise LivingKnowledgeError(f"{where}: expected a positive integer schema_version.")
+    if version > SCHEMA_VERSION:
+        raise LivingKnowledgeError(
+            f"{where}: unsupported schema_version {version} (maximum {SCHEMA_VERSION}). "
+            "Upgrade RepoBrain before reading or modifying this store."
+        )
+    return version
+
+
+def _invalid_constant(value: str) -> None:
+    raise ValueError(f"Invalid JSON constant {value}.")
+
+
+def _read_store(root: Path, filename: str, *, diagnose: bool = False) -> _Store:
+    """Use the same validation for strict reads, migration and per-line diagnostics."""
+    store = _Store(control_root(root) / filename)
     seen: set[str] = set()
-    for lineno, line in enumerate(content.splitlines(), 1):
-        if not line.strip():
-            continue
-        where = f"{path}:{lineno}"
-        try:
-            payload = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise LivingKnowledgeError(f"{where}: malformed JSON: {exc.msg}") from None
-        record = validator(root, payload, where)
+
+    def issue(exc: Exception, line: int | None = None) -> None:
+        message = _redact(str(exc))
+        if not isinstance(exc, LivingKnowledgeError):
+            location = f"{store.path}:{line}" if line else str(store.path)
+            label = "malformed JSON" if isinstance(exc, json.JSONDecodeError) else "invalid store"
+            message = _redact(f"{location}: {label}: {message}")
+        if not diagnose:
+            raise LivingKnowledgeError(message) from exc
+        store.error(message, line)
+
+    def add(record: dict, where: str) -> None:
         if record["id"] in seen:
             raise LivingKnowledgeError(f"{where}: duplicate id {record['id']!r}.")
         seen.add(record["id"])
-        records.append(record)
-    return records
+        store.records.append(record)
+
+    try:
+        store.present = True
+        data = _read_control_bytes(_safe_control_path(root, filename))
+    except FileNotFoundError:
+        store.present = False
+        return store
+    except (OSError, LivingKnowledgeError) as exc:
+        issue(exc)
+        return store
+    if filename == GUARDRAILS_FILENAME:
+        try:
+            store.content = data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            issue(exc, data.count(b"\n", 0, exc.start) + 1)
+            return store
+        try:
+            payload = json.loads(store.content, parse_constant=_invalid_constant)
+            if not isinstance(payload, dict):
+                raise LivingKnowledgeError(f"{store.path}: expected a JSON object.")
+            version = _schema(store, payload, str(store.path))
+            items = payload.get("guardrails")
+            if not isinstance(items, list):
+                raise LivingKnowledgeError(f"{store.path}: 'guardrails' must be a list.")
+            if version < SCHEMA_VERSION:
+                store.upgrades[1] = {**payload, "schema_version": SCHEMA_VERSION}
+        except (ValueError, RecursionError) as exc:
+            issue(exc, getattr(exc, "lineno", None))
+            return store
+        for index, item in enumerate(items):
+            if store.errors_truncated:
+                break
+            where = f"{store.path}#guardrails[{index}]"
+            try:
+                add(_validate_stored_guardrail(item, where), where)
+            except (ValueError, OverflowError, RecursionError) as exc:
+                issue(exc)
+        return store
+
+    validator = _validate_pitfall if filename == PITFALLS_FILENAME else _validate_decision
+    for lineno, line in enumerate(io.BytesIO(data), 1):
+        if store.errors_truncated:
+            break
+        if not line.strip():
+            continue
+        where = f"{store.path}:{lineno}"
+        try:
+            payload = json.loads(line.decode("utf-8"), parse_constant=_invalid_constant)
+            if not isinstance(payload, dict):
+                raise LivingKnowledgeError(f"{where}: record must be a JSON object.")
+            version = _schema(store, payload, where)
+            record = validator(root, payload, where)
+            add(record, where)
+            if version < SCHEMA_VERSION:
+                upgraded = {**payload, "schema_version": SCHEMA_VERSION,
+                            "recurrence_count": record["recurrence_count"]}
+                if filename == PITFALLS_FILENAME:
+                    upgraded["last_seen_at"] = record["last_seen_at"]
+                store.upgrades[lineno] = upgraded
+        except (ValueError, OSError, OverflowError, RuntimeError) as exc:
+            issue(exc, lineno)
+    if store.upgrades and not store.errors:
+        store.content = data.decode("utf-8")
+    return store
 
 
-def _write_jsonl(root: Path, filename: str, records: Sequence[Mapping[str, Any]]) -> None:
-    atomic_write_text(
-        control_root(root) / filename,
-        "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in records),
+def _backup_legacy(root: Path, stores: Sequence[_Store]) -> list[str]:
+    """Protect both explicit migrations and implicit upgrades on ordinary writes."""
+    backups = []
+    stamp = _utc_now(None).strftime("%Y%m%dT%H%M%S%fZ")
+    for store in stores:
+        if store.upgrades:
+            backup = _safe_control_path(root, "backups", f"{store.path.name}.{stamp}.bak")
+            atomic_write_text(backup, store.content, newline="")
+            backups.append(backup.relative_to(root).as_posix())
+    return backups
+
+
+def migrate_living_knowledge(workspace: Path | str, *, dry_run: bool = False) -> dict[str, Any]:
+    """Validate all stores first, then snapshot every affected file before replacing any."""
+    root = _workspace_root(workspace)
+    if not root.is_dir():
+        raise FileNotFoundError(f"Workspace is not a directory: {root}")
+
+    def plan() -> list[tuple[_Store, str]]:
+        stores = [_read_store(root, name) for name in
+                  (PITFALLS_FILENAME, DECISIONS_FILENAME, GUARDRAILS_FILENAME)]
+        pending = [(store, _migration_content(store)) for store in stores if store.upgrades]
+        if pending:
+            _safe_control_path(root, "backups", directory=True)
+        return pending
+
+    pending = _read_snapshot(root, plan)
+    backups = []
+    if pending and not dry_run:
+        with _store_lock(root):
+            pending = plan()
+            backups = _backup_legacy(root, [store for store, _ in pending])
+            for store, content in pending:
+                atomic_write_text(_safe_control_path(root, store.path.name), content, newline="")
+    changes = {
+        store.path.name: {
+            "lines": list(store.upgrades) if store.path.name != GUARDRAILS_FILENAME else [],
+            "envelope": store.path.name == GUARDRAILS_FILENAME,
+            "from_version": 1,
+            "to_version": SCHEMA_VERSION,
+        }
+        for store, _ in pending
+    }
+    return {
+        "dry_run": dry_run,
+        "schema_version": SCHEMA_VERSION,
+        "changes": changes,
+        "files_changed": len(changes),
+        "backups": backups,
+    }
+
+
+def _checked_content(content: str, name: str) -> str:
+    if len(content.encode("utf-8")) > MAX_STORE_BYTES:
+        raise LivingKnowledgeError(f"{name} exceeds MAX_STORE_BYTES={MAX_STORE_BYTES}")
+    if "\x00" in content:
+        raise LivingKnowledgeError(f"{name} contains a NUL byte")
+    return content
+
+
+def _migration_content(store: _Store) -> str:
+    if store.path.name == GUARDRAILS_FILENAME:
+        content = json.dumps(store.upgrades[1], ensure_ascii=False, indent=2) + "\n"
+    else:
+        lines = store.content.split("\n")
+        for lineno, record in store.upgrades.items():
+            lines[lineno - 1] = json.dumps(record, ensure_ascii=False, sort_keys=True)
+        content = "\n".join(lines)
+    return _checked_content(content, store.path.name)
+
+
+def _save_records(root: Path, store: _Store, *, dry_run: bool = False) -> None:
+    """Validate related guardrails before replacing either file under the writer lock."""
+    guardrails = _read_store(root, GUARDRAILS_FILENAME) if store.path.name == PITFALLS_FILENAME else None
+    content = _checked_content(
+        "".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in store.records),
+        store.path.name,
     )
+    if guardrails:
+        ordered = _merged_guardrails(store.records, guardrails.records)
+        envelope = _checked_content(json.dumps(
+            {"schema_version": SCHEMA_VERSION, "guardrails": ordered}, ensure_ascii=False, indent=2,
+        ) + "\n", GUARDRAILS_FILENAME)
+    affected = [store, guardrails] if guardrails else [store]
+    if dry_run:
+        if any(item.upgrades for item in affected):
+            _safe_control_path(root, "backups", directory=True)
+        return
+    _backup_legacy(root, affected)
+    atomic_write_text(_safe_control_path(root, store.path.name), content, newline="")
+    if guardrails:
+        atomic_write_text(_safe_control_path(root, GUARDRAILS_FILENAME), envelope, newline="")
 
 
 # ---------------------------------------------------------------------------
@@ -1031,10 +1540,57 @@ def _check_anchor(root: Path, anchor: Mapping[str, Any]) -> DriftDetail | None:
     }
 
 
+def _confidence(view: Mapping[str, Any], now: datetime, half_life_days: float) -> dict[str, Any]:
+    """A first report starts at 0.65, a second at 0.85. Drift retains 40% of evidence."""
+    if (isinstance(half_life_days, bool) or not isinstance(half_life_days, (int, float))
+            or not math.isfinite(half_life_days) or half_life_days <= 0):
+        raise ValueError("half_life_days must be finite and positive.")
+    timestamp = view.get("last_seen_at") or view["updated_at"]
+    if view.get("legacy"):
+        # Legacy headings are free text. Unknown dates cannot establish recency.
+        try:
+            if _DATE_ONLY_RE.fullmatch(timestamp):
+                seen = datetime.fromisoformat(timestamp).replace(tzinfo=timezone.utc)
+            else:
+                seen = _timestamp(timestamp.replace(" UTC", "+00:00"))
+        except (ValueError, OverflowError):
+            seen = None
+    else:
+        seen = _timestamp(timestamp)
+    age = max(0.0, (now - seen).total_seconds() / 86400) if seen else None
+    decay = 0.5 ** (age / half_life_days) if age is not None else 0.0
+    count = view.get("recurrence_count", 1)
+    if type(count) is not int or count < 1:
+        raise ValueError("recurrence_count must be a positive integer.")
+    base = (0.65, 0.85, 0.95, 1.0)[min(count, 4) - 1]
+    freshness = 0.0 if view["is_expired"] else 0.4 if view["is_drifted"] else 1.0
+    confidence = round(base * decay * freshness, 6)
+    eligible = False
+    if "decision" in view:
+        reason = "decision"
+    elif not view["is_fresh"]:
+        reason = view["status"]
+    elif (view.get("guardrail") or {}).get("source") == "explicit":
+        eligible, reason = True, "explicit guardrail"
+    elif count < GUARDRAIL_RECURRENCE_THRESHOLD:
+        reason = "insufficient recurrence"
+    elif confidence < PROMOTION_CONFIDENCE:
+        reason = "low confidence"
+    else:
+        eligible, reason = True, "recurrence and confidence thresholds met"
+    return {
+        "confidence": confidence,
+        "decay_factor": round(decay, 6),
+        "promotion_eligible": eligible,
+        "promotion_reason": reason,
+    }
+
+
 def verify_record_freshness(
     workspace: Path | str,
     record: Mapping[str, Any],
     *,
+    half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Return a verified copy of a pitfall/decision record.
@@ -1047,7 +1603,7 @@ def verify_record_freshness(
     root = _workspace_root(workspace)
     moment = _utc_now(now)
     view = dict(record)
-    base_status = str(record.get("status") or "active")
+    base_status = str(record.get("base_status") or record.get("status") or "active")
     drift = [d for d in (_check_anchor(root, a) for a in record.get("anchors") or []) if d]
     reasons = [d["detail"] for d in drift]
     if base_status == "needs_review":
@@ -1073,6 +1629,7 @@ def verify_record_freshness(
             "drift_reasons": reasons,
         }
     )
+    view.update(_confidence(view, moment, half_life_days))
     return view
 
 
@@ -1082,7 +1639,8 @@ def verify_record_freshness(
 
 
 def load_pitfalls(
-    workspace: Path | str, *, now: datetime | None = None, verify: bool = True
+    workspace: Path | str, *, now: datetime | None = None, verify: bool = True,
+    half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
 ) -> list[dict[str, Any]]:
     """Load ``.repobrain/pitfalls.jsonl`` in file order.
 
@@ -1094,80 +1652,52 @@ def load_pitfalls(
             anchor path escaping the workspace.
     """
     root = _workspace_root(workspace)
-    records = _read_jsonl(root, PITFALLS_FILENAME, _validate_pitfall)
+    records = _read_store(root, PITFALLS_FILENAME).records
     if not verify:
         return [dict(r) for r in records]
     return [
-        {**verify_record_freshness(root, r, now=now), "source": f".repobrain/{PITFALLS_FILENAME}"}
+        {**verify_record_freshness(root, r, now=now, half_life_days=half_life_days), "source": f".repobrain/{PITFALLS_FILENAME}"}
         for r in records
     ]
 
 
 def load_decisions(
-    workspace: Path | str, *, now: datetime | None = None, verify: bool = True
+    workspace: Path | str, *, now: datetime | None = None, verify: bool = True,
+    half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
 ) -> list[dict[str, Any]]:
     """Load ``.repobrain/decisions.jsonl`` (same contract as :func:`load_pitfalls`)."""
     root = _workspace_root(workspace)
-    records = _read_jsonl(root, DECISIONS_FILENAME, _validate_decision)
+    records = _read_store(root, DECISIONS_FILENAME).records
     if not verify:
         return [dict(r) for r in records]
     return [
-        {**verify_record_freshness(root, r, now=now), "source": f".repobrain/{DECISIONS_FILENAME}"}
+        {**verify_record_freshness(root, r, now=now, half_life_days=half_life_days), "source": f".repobrain/{DECISIONS_FILENAME}"}
         for r in records
     ]
 
 
 def load_guardrails(workspace: Path | str) -> list[Guardrail]:
-    """Load ``.repobrain/guardrails.json`` (``{"schema_version": 1, "guardrails": [...]}``)."""
-    root = _workspace_root(workspace)
-    path = control_root(root) / GUARDRAILS_FILENAME
-    if not path.exists():
-        return []
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise LivingKnowledgeError(f"{path}: malformed JSON: {exc}") from None
-    if not isinstance(payload, dict) or payload.get("schema_version") != SCHEMA_VERSION:
-        raise LivingKnowledgeError(f"{path}: expected an object with schema_version {SCHEMA_VERSION}.")
-    items = payload.get("guardrails")
-    if not isinstance(items, list):
-        raise LivingKnowledgeError(f"{path}: 'guardrails' must be a list.")
-    guardrails: list[Guardrail] = []
-    seen: set[str] = set()
-    for index, item in enumerate(items):
-        guardrail = _validate_stored_guardrail(item, f"{path}#guardrails[{index}]")
-        if guardrail["id"] in seen:
-            raise LivingKnowledgeError(f"{path}: duplicate guardrail id {guardrail['id']!r}.")
-        seen.add(guardrail["id"])
-        guardrails.append(guardrail)
-    return guardrails
+    """Load a validated guardrail envelope from schema 1 or 2."""
+    return _read_store(_workspace_root(workspace), GUARDRAILS_FILENAME).records
 
 
-def _sync_guardrails(root: Path, pitfalls: Sequence[PitfallRecord]) -> list[Guardrail]:
-    """Rewrite guardrails.json from graduated pitfalls, keeping manual entries."""
+def _merged_guardrails(pitfalls: Sequence[PitfallRecord], existing: Sequence[Guardrail]) -> list[Guardrail]:
+    """Build guardrails.json from graduated pitfalls, keeping manual entries."""
     pitfall_ids = {p["id"] for p in pitfalls}
     merged: dict[str, Guardrail] = {
         g["id"]: g
-        for g in load_guardrails(root)
+        for g in existing
         if not g.get("pitfall_id") or g["pitfall_id"] not in pitfall_ids
     }
     for pitfall in pitfalls:
         if pitfall["status"] == "graduated_to_guardrail" and pitfall.get("guardrail"):
             merged[pitfall["guardrail"]["id"]] = pitfall["guardrail"]  # type: ignore[index]
-    ordered = [merged[key] for key in sorted(merged)]
-    atomic_write_json(
-        control_root(root) / GUARDRAILS_FILENAME,
-        {"schema_version": SCHEMA_VERSION, "guardrails": ordered},
-    )
-    return ordered
+    return [merged[key] for key in sorted(merged)]
 
 
 def load_rules_md(workspace: Path | str) -> dict[str, str] | None:
     """Return ``{"path": ".repobrain/rules.md", "content": ...}`` or ``None`` if absent/empty."""
-    path = control_root(_workspace_root(workspace)) / RULES_FILENAME
-    if not path.is_file():
-        return None
-    content = path.read_text(encoding="utf-8", errors="replace").strip()
+    content = _control_text(_workspace_root(workspace), RULES_FILENAME).strip()
     if not content:
         return None
     return {"path": f".repobrain/{RULES_FILENAME}", "content": redact_secrets(content)}
@@ -1184,10 +1714,7 @@ def load_legacy_decisions_md(workspace: Path | str) -> list[dict[str, Any]]:
     ``created_at``/``updated_at``.  Blocks without ``**Decision:**`` keep their
     whole body as ``decision`` so no content is dropped.
     """
-    path = control_root(_workspace_root(workspace)) / LEGACY_DECISIONS_RELPATH
-    if not path.is_file():
-        return []
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text = _control_text(_workspace_root(workspace), LEGACY_DECISIONS_RELPATH)
     blocks = re.split(r"(?m)^##[ \t]+", text)
     preamble = "\n".join(
         line for line in blocks[0].splitlines() if line.strip() and not line.lstrip().startswith("#")
@@ -1198,6 +1725,7 @@ def load_legacy_decisions_md(workspace: Path | str) -> list[dict[str, Any]]:
     )
     entries: list[dict[str, Any]] = []
     for heading, body in raw_entries:
+        marker = re.match(r"<!-- repobrain:decision:([A-Za-z0-9._-]{1,128}) -->\n", body)
         parts = _LEGACY_FIELD_RE.split(body)
         fields = {parts[i].casefold(): parts[i + 1].strip() for i in range(1, len(parts) - 1, 2)}
         decision = fields.get("decision") or body.strip() or heading
@@ -1218,9 +1746,137 @@ def load_legacy_decisions_md(workspace: Path | str) -> list[dict[str, Any]]:
                 "created_at": heading,
                 "updated_at": heading,
                 "legacy": True,
+                **({"decision_id": marker[1]} if marker else {}),
             }
         )
     return entries
+
+
+# ---------------------------------------------------------------------------
+# Health diagnostics
+# ---------------------------------------------------------------------------
+
+
+def _aligned_decisions(structured: list[dict], entries: list[dict]) -> tuple[set[str], list[dict]]:
+    """Prefer stable mirror IDs. Older logs only identify decisions by their text."""
+    ids = {d["id"] for d in structured}
+    by_text = {_squash(_redact(d["decision"])): d["id"] for d in structured}
+    matched, legacy_only = set(), []
+    for entry in entries:
+        key = entry.get("decision_id") or by_text.get(_squash(entry["decision"]))
+        if key in ids:
+            matched.add(key)
+        else:
+            legacy_only.append(entry)
+    return matched, legacy_only
+
+
+def _regex_warning(guardrail: Guardrail) -> str | None:
+    """Conservative lint only. Never run a user pattern against sample input."""
+    pattern = guardrail["forbidden_regex"]
+    if not pattern:
+        return "missing forbidden_regex"
+    compiled = _compile_forbidden(pattern, guardrail["case_sensitive"])
+    parsed = regex_parser.parse(pattern, compiled.flags)
+    if issue := _pattern_risk(parsed, lint_flags=compiled.flags):
+        return issue
+    if parsed.getwidth()[0] == 0:
+        return "matches empty string"
+    return None
+
+
+def diagnose_living_knowledge(
+    workspace: Path | str, *, now: datetime | None = None,
+    half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
+) -> dict[str, Any]:
+    """Inspect stores without taking a write lock, changing files or exposing record bodies."""
+    root = _workspace_root(workspace)
+
+    def snapshot():
+        stores = [_read_store(root, name, diagnose=True) for name in
+                  (PITFALLS_FILENAME, DECISIONS_FILENAME, GUARDRAILS_FILENAME)]
+        files, legacy = {}, {}
+        for name, loader in ((RULES_FILENAME, load_rules_md),
+                             (LEGACY_DECISIONS_RELPATH, load_legacy_decisions_md)):
+            info = {"present": True, "errors": []}
+            files[name] = info
+            try:
+                info["present"] = _safe_control_path(root, name).exists()
+                legacy[name] = loader(root)
+            except (OSError, UnicodeError, LivingKnowledgeError) as exc:
+                info["errors"].append({"line": None, "message": _redact(str(exc))})
+        return stores, files, legacy
+
+    stores, files, legacy = _read_snapshot(root, snapshot)
+    moment = _utc_now(now)
+    pitfalls, decisions, guardrails = stores
+    clock_skew = []
+    freshness = dict(active=0, needs_review=0, expired=0, graduated=0)
+    low_confidence, decayed = [], []
+    for store in (pitfalls, decisions):
+        for record in store.records:
+            try:
+                view = verify_record_freshness(root, record, now=moment, half_life_days=half_life_days)
+            except (OSError, LivingKnowledgeError, RuntimeError) as exc:
+                store.error(f"{record['id']}: {exc}")
+                continue
+            future = [key for key in ("created_at", "updated_at", "last_seen_at")
+                      if key in record and _timestamp(record[key]) > moment]
+            if future:
+                clock_skew.append({"file": store.path.name, "id": _redact(record["id"]), "fields": future})
+            status = view["status"]
+            freshness["graduated" if status == "graduated_to_guardrail" else status] += 1
+            summary = {"file": store.path.name, "id": _redact(record["id"]),
+                       "confidence": view["confidence"], "decay_factor": view["decay_factor"]}
+            if view["confidence"] < LOW_CONFIDENCE:
+                low_confidence.append(summary)
+            if view["decay_factor"] <= 0.5:
+                decayed.append(summary)
+
+    duplicates = []
+    truncated = math.comb(len(pitfalls.records), 2) > MAX_DUPLICATE_PAIRS
+    for left, right in islice(combinations(pitfalls.records, 2), MAX_DUPLICATE_PAIRS):
+        score, reason = _similarity(left, right)
+        if score >= SIMILARITY_THRESHOLD:
+            duplicates.append({"ids": [_redact(left["id"]), _redact(right["id"])],
+                               "match_score": score, "match_reason": reason})
+
+    specs, sync_issues = _guardrail_specs({p["id"]: p for p in pitfalls.records}, guardrails.records)
+    for issue in sync_issues:
+        guardrails.error(issue)
+    regex_checks = [{"id": _redact(spec["id"]), "warning": _regex_warning(spec)}
+                    for spec in specs.values()]
+
+    for store in stores:
+        files[store.path.name] = {
+            "present": store.present, "schema_versions": sorted(store.versions),
+            "migration_needed": 1 in store.versions, "valid_records": len(store.records),
+            "errors": store.errors, "errors_truncated": store.errors_truncated,
+        }
+    files[RULES_FILENAME]["nonempty"] = bool(legacy.get(RULES_FILENAME))
+    matched, legacy_only = _aligned_decisions(decisions.records, legacy.get(LEGACY_DECISIONS_RELPATH, []))
+    alignment = {
+        "rules_present": files[RULES_FILENAME]["present"],
+        "log_present": files[LEGACY_DECISIONS_RELPATH]["present"],
+        "matched": len(matched),
+        "legacy_only": [_redact(d["id"]) for d in legacy_only],
+        "structured_only": [_redact(d["id"]) for d in decisions.records if d["id"] not in matched],
+    }
+    migration_needed = any(1 in store.versions for store in stores)
+    errors = any(info["errors"] for info in files.values())
+    warning = (migration_needed or truncated or clock_skew or low_confidence or decayed or duplicates
+               or any(item["warning"] for item in regex_checks)
+               or alignment["legacy_only"] or alignment["structured_only"]
+               or (alignment["rules_present"] and not files[RULES_FILENAME]["nonempty"]))
+    return {
+        "status": "error" if errors else "warning" if warning else "ok",
+        "store_present": any(info["present"] for info in files.values()),
+        "schema_version": SCHEMA_VERSION, "migration_needed": migration_needed,
+        "files": files, "freshness": freshness, "low_confidence": low_confidence,
+        "decayed": decayed, "near_duplicates": duplicates,
+        "duplicate_checks_truncated": truncated, "clock_skew": clock_skew,
+        "guardrail_regex_checks": regex_checks, "legacy": alignment,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1230,23 +1886,22 @@ def load_legacy_decisions_md(workspace: Path | str) -> list[dict[str, Any]]:
 
 def _find_pitfall_match(
     existing: Sequence[PitfallRecord], candidate: Mapping[str, Any], explicit_id: str | None
-) -> tuple[int, str, float | None] | None:
-    ids = [p["id"] for p in existing]
-    if explicit_id is not None:
-        return (ids.index(explicit_id), "id", None) if explicit_id in ids else None
-    if candidate["id"] in ids:
-        return ids.index(candidate["id"]), "id", None
-    keys = _scope_keys(candidate)
-    scored = [
-        (-score, pitfall["id"], index)
-        for index, pitfall in enumerate(existing)
-        if _scopes_overlap(keys, _scope_keys(pitfall))
-        and (score := pitfall_similarity(candidate, pitfall)) >= SIMILARITY_THRESHOLD
-    ]
+) -> tuple[int, str, float, str] | None:
+    scored = []
+    for index, pitfall in enumerate(existing):
+        if explicit_id is not None:
+            if explicit_id == pitfall["id"]:
+                return index, "id", 1.0, "explicit id"
+            continue
+        if candidate["id"] == pitfall["id"] and _affinity(candidate, pitfall):
+            return index, "id", 1.0, "generated id and compatible source"
+        score, reason = _similarity(candidate, pitfall)
+        if score >= SIMILARITY_THRESHOLD:
+            scored.append((-score, pitfall["id"], index, reason))
     if not scored:
         return None
-    negative_score, _, index = min(scored)
-    return index, "similarity", -negative_score
+    negative_score, _, index, reason = min(scored)
+    return index, "similarity", -negative_score, reason
 
 
 def record_pitfall(
@@ -1266,6 +1921,8 @@ def record_pitfall(
     exclude_glob: Sequence[str] | str | None = None,
     case_sensitive: bool = True,
     guardrail_message: str | None = None,
+    dry_run: bool = False,
+    half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Record a pitfall occurrence, merging recurrences and escalating at 2 hits.
@@ -1275,16 +1932,17 @@ def record_pitfall(
     whose bilingual similarity is ``>= SIMILARITY_THRESHOLD``.
 
     On a match: ``recurrence_count += 1``; scope/terms/anchors are merged
-    (re-supplied anchors get fresh SHA-256s); empty text fields are filled;
+    (changed sources require rebaselining); empty text fields are filled;
     ``expires_at`` is replaced when given.  At ``recurrence_count >= 2`` the
-    pitfall becomes ``graduated_to_guardrail`` with a deterministic guardrail.
+    pitfall graduates if fresh and sufficiently confident.
     Supplying ``forbidden_regex``/``scope_glob``/``exclude_glob`` is an explicit
-    guardrail and graduates immediately.  ``guardrails.json`` is re-synced.
+    guardrail and graduates immediately if fresh.  ``guardrails.json`` is re-synced.
 
     Returns:
         The verified pitfall view (see :func:`verify_record_freshness`) plus
         ``recording = {"action": "created"|"merged", "match": "id"|"similarity"|None,
-        "similarity": float|None, "escalated": bool}``.
+        "similarity": float|None, "escalated": bool}``. The top-level match_score
+        and match_reason explain the evidence used. Dry runs share all validation.
 
     Raises:
         ValueError / FileNotFoundError: invalid input or anchors.
@@ -1297,20 +1955,21 @@ def record_pitfall(
     symptom_text = _redact(_require_text(symptom, "symptom"))
     rule_text = _redact(_require_text(prevention_rule, "prevention_rule"))
     cause_text = _redact(_optional_text(root_cause, "root_cause"))
-    scope_list = _redact_list(_str_list(scope, "scope"))
+    scope_list = _validate_scope(scope, redact=True)
     terms_list = _redact_list(_str_list(terms, "terms"))
     expiry = normalize_expires_at(expires_at)
     if pitfall_id is not None:
-        _validate_id(pitfall_id, "pitfall_id")
+        _validate_record_id(pitfall_id, "pitfall_id")
     built_anchors = [_build_anchor(root, item) for item in anchors or []]
     explicit_globs = _str_list(scope_glob, "scope_glob") or None
     explicit_excludes = _str_list(exclude_glob, "exclude_glob")
     explicit_regex = (forbidden_regex or "").strip() or None
     explicit_guardrail = bool(explicit_regex or explicit_globs or explicit_excludes)
     if explicit_regex is not None:
+        _reject_secret(explicit_regex, "forbidden_regex")
         _compile_forbidden(explicit_regex, case_sensitive)
 
-    candidate: dict[str, Any] = {
+    initial: dict[str, Any] = {
         "id": pitfall_id or _derive_id("pitfall", title_text, symptom_text),
         "title": title_text,
         "symptom": symptom_text,
@@ -1321,12 +1980,22 @@ def record_pitfall(
         "terms": terms_list,
     }
 
-    with _store_lock(root):
-        pitfalls = _read_jsonl(root, PITFALLS_FILENAME, _validate_pitfall)
+    def record_occurrence() -> dict[str, Any]:
+        candidate = dict(initial)
+        store = _read_store(root, PITFALLS_FILENAME)
+        pitfalls = store.records
         match = _find_pitfall_match(pitfalls, candidate, pitfall_id)
         if match is None:
+            used_ids = {p["id"] for p in pitfalls}
+            base_id = candidate["id"]
+            suffix = 2
+            while candidate["id"] in used_ids:
+                candidate["id"] = f"{base_id}-{suffix}"
+                suffix += 1
             record: dict[str, Any] = {
                 **candidate,
+                "schema_version": SCHEMA_VERSION,
+                "last_seen_at": stamp,
                 "recurrence_count": 1,
                 "expires_at": expiry,
                 "status": "active",
@@ -1336,12 +2005,13 @@ def record_pitfall(
             }
             pitfalls.append(record)  # type: ignore[arg-type]
             previous_status = None
-            match_kind, similarity = None, None
+            match_kind, similarity, reason = None, None, "no compatible match"
         else:
-            index, match_kind, similarity = match
+            index, match_kind, similarity, reason = match
             record = dict(pitfalls[index])
             previous_status = record["status"]
             record["recurrence_count"] += 1
+            record["last_seen_at"] = _updated_stamp(record, moment)
             record["scope"] = list(dict.fromkeys([*record["scope"], *scope_list]))
             record["terms"] = list(dict.fromkeys([*record["terms"], *terms_list]))
             record["anchors"] = _merge_anchors(record["anchors"], built_anchors)
@@ -1357,12 +2027,12 @@ def record_pitfall(
                     record["symptom"] = symptom_text
             if expiry is not None:
                 record["expires_at"] = expiry
-            record["updated_at"] = stamp
+            record["updated_at"] = record["last_seen_at"]
             pitfalls[index] = record  # type: ignore[assignment]
 
-        current = record.get("guardrail")
+        proposed = record.get("guardrail")
         if explicit_guardrail:
-            record["guardrail"] = _build_guardrail(
+            proposed = _build_guardrail(
                 root,
                 record,
                 forbidden_regex=explicit_regex,
@@ -1372,10 +2042,11 @@ def record_pitfall(
                 message=guardrail_message,
                 source="explicit",
             )
-        elif record["recurrence_count"] >= GUARDRAIL_RECURRENCE_THRESHOLD and (
-            current is None or current.get("source") == "derived"
-        ):
-            record["guardrail"] = _build_guardrail(
+        view = verify_record_freshness(
+            root, {**record, "guardrail": proposed}, now=moment, half_life_days=half_life_days,
+        )
+        if view["promotion_eligible"] and (not proposed or proposed["source"] == "derived"):
+            proposed = _build_guardrail(
                 root,
                 record,
                 forbidden_regex=None,
@@ -1385,34 +2056,36 @@ def record_pitfall(
                 message=guardrail_message,
                 source="derived",
             )
-        if record["guardrail"] is not None and (
-            explicit_guardrail or record["recurrence_count"] >= GUARDRAIL_RECURRENCE_THRESHOLD
-        ):
+        if view["promotion_eligible"]:
+            record["guardrail"] = proposed
             record["status"] = "graduated_to_guardrail"
+            view.update(status=record["status"], base_status=record["status"], was_graduated=True)
 
-        _write_jsonl(root, PITFALLS_FILENAME, pitfalls)
-        _sync_guardrails(root, pitfalls)
+        view["guardrail"] = record["guardrail"]
+        _save_records(root, store, dry_run=dry_run)
 
-    view = verify_record_freshness(root, record, now=moment)
-    view["source"] = f".repobrain/{PITFALLS_FILENAME}"
-    view["recording"] = {
-        "action": "created" if match is None else "merged",
-        "match": match_kind,
-        "similarity": similarity,
-        "escalated": record["status"] == "graduated_to_guardrail"
-        and previous_status != "graduated_to_guardrail",
-    }
-    return view
+        view["dry_run"] = dry_run
+        view["source"] = f".repobrain/{PITFALLS_FILENAME}"
+        view.update(match_score=similarity or 0.0, match_reason=reason)
+        view["recording"] = {
+            "action": "created" if match is None else "merged",
+            "match": match_kind,
+            "similarity": similarity if match_kind == "similarity" else None,
+            "escalated": record["status"] == "graduated_to_guardrail"
+            and previous_status != "graduated_to_guardrail",
+        }
+        return _redact_output(view)
+
+    return _record_operation(root, dry_run, record_occurrence)
 
 
-def _append_legacy_log(root: Path, moment: datetime, decision: str, rationale: str) -> str:
+def _legacy_log_content(root: Path, moment: datetime, record_id: str, decision: str, rationale: str) -> str:
     """Mirror a decision into ``decisions/log.md`` using ``rb log-decision``'s format."""
-    path = control_root(root) / LEGACY_DECISIONS_RELPATH
-    existing = path.read_text(encoding="utf-8") if path.exists() else ""
+    existing = _control_text(root, LEGACY_DECISIONS_RELPATH)
     stamp = moment.strftime("%Y-%m-%d %H:%M:%S UTC")
-    block = f"\n## {stamp}\n\n**Decision:** {decision}\n\n**Rationale:** {rationale}\n"
-    atomic_write_text(path, existing + block)
-    return f".repobrain/{LEGACY_DECISIONS_RELPATH}"
+    block = (f"\n## {stamp}\n<!-- repobrain:decision:{record_id} -->\n\n"
+             f"**Decision:** {decision}\n\n**Rationale:** {rationale}\n")
+    return _checked_content(existing + block, LEGACY_DECISIONS_RELPATH)
 
 
 def record_decision(
@@ -1427,6 +2100,8 @@ def record_decision(
     expires_at: str | date | datetime | None = None,
     decision_id: str | None = None,
     also_append_log_md: bool = True,
+    dry_run: bool = False,
+    half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Create or update (upsert by id) a decision in ``decisions.jsonl``.
@@ -1451,19 +2126,22 @@ def record_decision(
         _optional_text(title, "title") or decision_text.splitlines()[0].strip()[:80]
     )
     if decision_id is not None:
-        _validate_id(decision_id, "decision_id")
+        _validate_record_id(decision_id, "decision_id")
     record_id = decision_id or _derive_id("decision", title_text, decision_text)
     expiry = normalize_expires_at(expires_at)
     invariants_list = None if invariants is None else _redact_list(_str_list(invariants, "invariants"))
-    scope_list = None if scope is None else _redact_list(_str_list(scope, "scope"))
+    scope_list = None if scope is None else _validate_scope(scope, redact=True)
     built_anchors = None if anchors is None else [_build_anchor(root, item) for item in anchors]
 
-    log_md: str | None = None
-    with _store_lock(root):
-        decisions = _read_jsonl(root, DECISIONS_FILENAME, _validate_decision)
+    def record_occurrence() -> dict[str, Any]:
+        log_md: str | None = None
+        store = _read_store(root, DECISIONS_FILENAME)
+        decisions = store.records
         index = next((i for i, d in enumerate(decisions) if d["id"] == record_id), None)
         if index is None:
             record: dict[str, Any] = {
+                "schema_version": SCHEMA_VERSION,
+                "recurrence_count": 1,
                 "id": record_id,
                 "title": title_text,
                 "decision": decision_text,
@@ -1479,6 +2157,7 @@ def record_decision(
             decisions.append(record)  # type: ignore[arg-type]
         else:
             record = dict(decisions[index])
+            record["recurrence_count"] += 1
             record.update(
                 {"title": title_text, "decision": decision_text, "rationale": rationale_text}
             )
@@ -1493,16 +2172,22 @@ def record_decision(
                 record["expires_at"] = expiry
             if built_anchors is not None and record["status"] == "needs_review":
                 record["status"] = "active"
-            record["updated_at"] = stamp
+            record["updated_at"] = _updated_stamp(record, moment)
             decisions[index] = record  # type: ignore[assignment]
-        _write_jsonl(root, DECISIONS_FILENAME, decisions)
+        view = verify_record_freshness(root, record, now=moment, half_life_days=half_life_days)
         if index is None and also_append_log_md:
-            log_md = _append_legacy_log(root, moment, decision_text, rationale_text)
+            log_md = f".repobrain/{LEGACY_DECISIONS_RELPATH}"
+            content = _legacy_log_content(root, moment, record_id, decision_text, rationale_text)
+        _save_records(root, store, dry_run=dry_run)
+        if log_md and not dry_run:
+            atomic_write_text(_safe_control_path(root, LEGACY_DECISIONS_RELPATH), content, newline="")
 
-    view = verify_record_freshness(root, record, now=moment)
-    view["source"] = f".repobrain/{DECISIONS_FILENAME}"
-    view["recording"] = {"action": "created" if index is None else "updated", "log_md": log_md}
-    return view
+        view["dry_run"] = dry_run
+        view["source"] = f".repobrain/{DECISIONS_FILENAME}"
+        view["recording"] = {"action": "created" if index is None else "updated", "log_md": log_md}
+        return _redact_output(view)
+
+    return _record_operation(root, dry_run, record_occurrence)
 
 
 def rebaseline_anchors(
@@ -1528,9 +2213,9 @@ def rebaseline_anchors(
     root = _workspace_root(workspace)
     moment = _utc_now(now)
     filename = PITFALLS_FILENAME if kind == "pitfall" else DECISIONS_FILENAME
-    validator = _validate_pitfall if kind == "pitfall" else _validate_decision
     with _store_lock(root):
-        records = _read_jsonl(root, filename, validator)
+        store = _read_store(root, filename)
+        records = store.records
         index = next((i for i, r in enumerate(records) if r["id"] == record_id), None)
         if index is None:
             raise KeyError(f"No {kind} with id {record_id!r} in .repobrain/{filename}.")
@@ -1546,14 +2231,14 @@ def rebaseline_anchors(
             record["status"] = (
                 "graduated_to_guardrail" if kind == "pitfall" and record.get("guardrail") else "active"
             )
-        record["updated_at"] = _iso(moment)
-        records[index] = record  # type: ignore[assignment]
-        _write_jsonl(root, filename, records)
+        record["updated_at"] = _updated_stamp(record, moment)
         if kind == "pitfall":
-            _sync_guardrails(root, records)  # type: ignore[arg-type]
+            record["last_seen_at"] = record["updated_at"]
+        records[index] = record  # type: ignore[assignment]
+        _save_records(root, store)
     view = verify_record_freshness(root, record, now=moment)
     view["source"] = f".repobrain/{filename}"
-    return view
+    return _redact_output(view)
 
 
 # ---------------------------------------------------------------------------
@@ -1595,11 +2280,56 @@ def _iter_scan_files(root: Path, target_paths: Sequence[str | Path] | None) -> l
 
 def _guardrail_core(guardrail: Mapping[str, Any]) -> tuple[Any, ...]:
     return (
+        guardrail.get("pitfall_id"),
         guardrail.get("forbidden_regex"),
         tuple(guardrail.get("scope_glob") or ()),
         tuple(guardrail.get("exclude_glob") or ()),
         guardrail.get("case_sensitive", True),
     )
+
+
+def _guardrail_specs(pitfalls: dict[str, dict], guardrails: list[Guardrail]) -> tuple[dict[str, Guardrail], list[str]]:
+    """Resolve authoritative specs and report broken links in both directions."""
+    warnings: list[str] = []
+    specs: dict[str, Guardrail] = {}
+    for pitfall in pitfalls.values():
+        if pitfall["status"] != "graduated_to_guardrail":
+            if pitfall["status"] == "active" and pitfall.get("guardrail"):
+                warnings.append(f"pitfall {pitfall['id']} has a guardrail but is not graduated.")
+            continue
+        if pitfall.get("guardrail") is None:
+            warnings.append(f"pitfall {pitfall['id']} is graduated_to_guardrail but has no guardrail spec.")
+            continue
+        spec = pitfall["guardrail"]
+        if spec["pitfall_id"] != pitfall["id"] or spec["id"] in specs:
+            warnings.append(f"guardrail {spec['id']}: inconsistent source pitfall {pitfall['id']}.")
+        specs[spec["id"]] = spec
+    missing = set(specs) - {g["id"] for g in guardrails}
+    for key in sorted(missing):
+        warnings.append(f"guardrail {key}: missing from guardrails.json.")
+    for guardrail in guardrails:
+        source = pitfalls.get(guardrail.get("pitfall_id") or "")
+        if source is None and guardrail.get("pitfall_id"):
+            warnings.append(f"guardrail {guardrail['id']}: source pitfall {guardrail['pitfall_id']} "
+                            f"not found in {PITFALLS_FILENAME}.")
+        if guardrail["id"] in specs:
+            if _guardrail_core(guardrail) != _guardrail_core(specs[guardrail["id"]]):
+                warnings.append(
+                    f"guardrail {guardrail['id']}: guardrails.json is out of sync with pitfalls.jsonl; "
+                    "using pitfalls.jsonl."
+                )
+            continue
+        if source is not None and source["status"] != "graduated_to_guardrail":
+            warnings.append(
+                f"guardrail {guardrail['id']}: source pitfall {source['id']} is not graduated "
+                f"(base status {source['status']}); not enforced."
+            )
+            continue
+        if source is not None:
+            warnings.append(f"guardrail {guardrail['id']}: out of sync with pitfall {source['id']}.")
+        specs[guardrail["id"]] = guardrail
+
+    return specs, warnings
 
 
 def check_guardrails(
@@ -1625,42 +2355,16 @@ def check_guardrails(
             or missing.
     """
     root = _workspace_root(workspace)
-    pitfalls = {p["id"]: p for p in load_pitfalls(root, now=now, verify=True)}
-    warnings: list[str] = []
-    specs: dict[str, Guardrail] = {}
-    for pitfall in pitfalls.values():
-        if pitfall["base_status"] != "graduated_to_guardrail":
-            continue
-        if pitfall.get("guardrail") is None:
-            warnings.append(f"pitfall {pitfall['id']} is graduated_to_guardrail but has no guardrail spec.")
-            continue
-        specs[pitfall["guardrail"]["id"]] = pitfall["guardrail"]
-    for guardrail in load_guardrails(root):
-        if guardrail["id"] in specs:
-            if _guardrail_core(guardrail) != _guardrail_core(specs[guardrail["id"]]):
-                warnings.append(
-                    f"guardrail {guardrail['id']}: guardrails.json is out of sync with pitfalls.jsonl; "
-                    "using pitfalls.jsonl."
-                )
-            continue
-        source = pitfalls.get(guardrail.get("pitfall_id") or "")
-        if source is not None and source["base_status"] != "graduated_to_guardrail":
-            warnings.append(
-                f"guardrail {guardrail['id']}: source pitfall {source['id']} is not graduated "
-                f"(base status {source['base_status']}); not enforced."
-            )
-            continue
-        specs[guardrail["id"]] = guardrail
-
-    active: list[tuple[Guardrail, re.Pattern[str], dict | None]] = []
+    records, guardrails = _read_snapshot(
+        root, lambda: (load_pitfalls(root, verify=False), load_guardrails(root))
+    )
+    raw = {p["id"]: p for p in records}
+    specs, warnings = _guardrail_specs(raw, guardrails)
+    pitfalls = {key: verify_record_freshness(root, p, now=now) for key, p in raw.items()}
+    active: list[tuple[Guardrail, timed_regex.Pattern, dict | None]] = []
     for guardrail_id in sorted(specs):
         guardrail = specs[guardrail_id]
         source = pitfalls.get(guardrail.get("pitfall_id") or "")
-        if source is None and guardrail.get("pitfall_id"):
-            warnings.append(
-                f"guardrail {guardrail_id}: source pitfall {guardrail['pitfall_id']} not found in "
-                f"{PITFALLS_FILENAME}."
-            )
         if source is not None and source["is_expired"]:
             warnings.append(
                 f"guardrail {guardrail_id}: source pitfall {source['id']} expired "
@@ -1684,9 +2388,9 @@ def check_guardrails(
             warnings.append(f"guardrail {guardrail_id}: no forbidden_regex; nothing to enforce.")
             continue
         try:
-            compiled = _compile_forbidden(regex, guardrail.get("case_sensitive", True))
+            compiled = _executable_pattern(regex, guardrail.get("case_sensitive", True))
         except ValueError as exc:
-            raise LivingKnowledgeError(f"guardrail {guardrail_id}: {exc}") from None
+            raise LivingKnowledgeError(_redact(f"guardrail {guardrail_id}: {exc}")) from None
         active.append((guardrail, compiled, source))
 
     violations: list[GuardrailViolation] = []
@@ -1711,8 +2415,13 @@ def check_guardrails(
             checked_files += 1
             for lineno, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
                 for guardrail, compiled, source in applicable:
-                    if compiled.search(line) is None:
-                        continue
+                    try:
+                        if compiled.search(line, timeout=REGEX_TIMEOUT_SECONDS) is None:
+                            continue
+                    except TimeoutError as exc:
+                        raise LivingKnowledgeError(_redact(
+                            f"guardrail {guardrail['id']}: forbidden_regex timed out at {relative}:{lineno}"
+                        )) from exc
                     violations.append(
                         {
                             "guardrail_id": guardrail["id"],
@@ -1728,7 +2437,7 @@ def check_guardrails(
                     )
     violations.sort(key=lambda v: (v["file"], v["line"], v["guardrail_id"]))
     passed = not violations
-    return {
+    return _redact_output({
         "status": "PASS" if passed else "FAIL",
         "passed": passed,
         "exit_code": 0 if passed else 1,
@@ -1736,7 +2445,7 @@ def check_guardrails(
         "checked_files": checked_files,
         "violations": violations,
         "warnings": warnings,
-    }
+    })
 
 
 # ---------------------------------------------------------------------------
@@ -1768,7 +2477,7 @@ def _score_record(
         for key in keys:
             if path == key:
                 best = max(best, 40)
-            elif _keys_overlap(path, key) or (("*" in key or "?" in key) and glob_match(path, key)):
+            elif _keys_overlap(path, key):
                 best = max(best, 25)
         if best == 0 and guardrail is not None:
             globs = guardrail.get("scope_glob") or []
@@ -1841,6 +2550,7 @@ def query_living_knowledge(
     max_decisions: int = 5,
     include_rules: bool = True,
     max_rules_chars: int = DEFAULT_MAX_RULES_CHARS,
+    half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Retrieve the highest-priority living knowledge for a task.
@@ -1851,6 +2561,8 @@ def query_living_knowledge(
     record matches.  Ordering: fresh graduated guardrails, fresh active items,
     ``needs_review``, ``expired``; then score; then id.  Every matched stale
     item yields a warning even when it falls outside the ``max_*`` limits.
+    Oversized wildcard paths are ignored with a warning. Malformed stores
+    raise ``LivingKnowledgeError`` with the offending file and line.
 
     Returns:
         ``{"query", "paths", "symbols", "rules": {"path", "content",
@@ -1861,31 +2573,41 @@ def query_living_knowledge(
     """
     root = _workspace_root(workspace)
     moment = _utc_now(now)
+    warnings: list[str] = []
     path_list: list[str] = []
-    for raw in paths or []:
+    for index, raw in enumerate(paths or []):
+        text = str(raw).strip()
+        if len(text) > MAX_GLOB_CHARS and ("*" in text or "?" in text):
+            warnings.append(f"Ignored paths[{index}]: glob exceeds {MAX_GLOB_CHARS} characters.")
+            continue
         try:
             _, relative = _resolve_inside(root, raw, what="Query")
         except ValueError:
-            relative = str(raw).strip().removeprefix("./").rstrip("/")  # Non-path module names.
+            relative = text.removeprefix("./").rstrip("/")  # Non-path module names.
         if relative and relative not in path_list:
             path_list.append(relative)
     symbol_list = _str_list(list(symbols or []), "symbols")
     query_text = (query or "").strip()
     query_cf = query_text.casefold()
     query_tokens = text_features(query_cf)
-    match_all = not (query_text or path_list or symbol_list)
+    # Ignoring an invalid filter must not turn a scoped request into a full listing.
+    match_all = not (query_text or path_list or symbol_list or warnings)
 
-    pitfalls = load_pitfalls(root, now=moment, verify=True)
-    decisions = load_decisions(root, now=moment, verify=True)
-    known = {(_squash(d["decision"]), _squash(d["rationale"])) for d in decisions}
-    for entry in load_legacy_decisions_md(root):
-        if (_squash(entry["decision"]), _squash(entry["rationale"])) in known:
-            continue
-        view = verify_record_freshness(root, entry, now=moment)
+    def snapshot():
+        return (load_pitfalls(root, verify=False), load_decisions(root, verify=False),
+                load_legacy_decisions_md(root), load_guardrails(root),
+                load_rules_md(root) if include_rules else None)
+
+    pitfalls, decisions, legacy, stored_guardrails, loaded = _read_snapshot(root, snapshot)
+    _, legacy_only = _aligned_decisions(decisions, legacy)
+    for records, filename in ((pitfalls, PITFALLS_FILENAME), (decisions, DECISIONS_FILENAME)):
+        for index, record in enumerate(records):
+            view = verify_record_freshness(root, record, now=moment, half_life_days=half_life_days)
+            records[index] = {**view, "source": f".repobrain/{filename}"}
+    for entry in legacy_only:
+        view = verify_record_freshness(root, entry, now=moment, half_life_days=half_life_days)
         view["source"] = f".repobrain/{LEGACY_DECISIONS_RELPATH}"
         decisions.append(view)
-
-    warnings: list[str] = []
 
     min_score = 1 if len(query_tokens) == 1 and not path_list and not symbol_list else MIN_QUERY_SCORE
 
@@ -1918,7 +2640,7 @@ def query_living_knowledge(
             )
             seen_guardrails.add(pitfall["guardrail"]["id"])
     pitfall_ids = {p["id"] for p in pitfalls}
-    for guardrail in load_guardrails(root):
+    for guardrail in stored_guardrails:
         if guardrail["id"] in seen_guardrails or (guardrail.get("pitfall_id") in pitfall_ids):
             continue
         matched_guardrail = match_all
@@ -1945,18 +2667,16 @@ def query_living_knowledge(
             seen_guardrails.add(guardrail["id"])
 
     rules = None
-    if include_rules:
-        loaded = load_rules_md(root)
-        if loaded is not None:
-            content = loaded["content"]
-            truncated = len(content) > max_rules_chars
-            rules = {
-                "path": loaded["path"],
-                "content": content[:max_rules_chars] if truncated else content,
-                "truncated": truncated,
-            }
+    if loaded is not None:
+        content = loaded["content"]
+        truncated = len(content) > max_rules_chars
+        rules = {
+            "path": loaded["path"],
+            "content": content[:max_rules_chars] if truncated else content,
+            "truncated": truncated,
+        }
 
-    return {
+    return _redact_output({
         "query": query_text,
         "paths": path_list,
         "symbols": symbol_list,
@@ -1971,7 +2691,7 @@ def query_living_knowledge(
             "pitfalls_returned": len(top_pitfalls),
             "decisions_returned": len(top_decisions),
         },
-    }
+    })
 
 
 def _status_tag(record: Mapping[str, Any], default: str) -> str:
@@ -2064,6 +2784,7 @@ def format_living_knowledge_for_ask(
     max_decisions: int = 5,
     include_rules: bool = True,
     max_rules_chars: int = DEFAULT_MAX_RULES_CHARS,
+    half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
     now: datetime | None = None,
 ) -> str:
     """Query living knowledge and render it as Markdown ready for ``rb-ask``."""
@@ -2077,6 +2798,7 @@ def format_living_knowledge_for_ask(
             max_decisions=max_decisions,
             include_rules=include_rules,
             max_rules_chars=max_rules_chars,
+            half_life_days=half_life_days,
             now=now,
         )
     )

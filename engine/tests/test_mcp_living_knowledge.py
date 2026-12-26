@@ -250,3 +250,48 @@ async def test_mcp_error_handling_secret_redaction_and_env_isolation(
     assert secret not in check_err
 
     assert os.environ["WORKSPACE_PATH"] == sentinel
+
+@pytest.mark.asyncio
+async def test_diagnose_living_knowledge_is_read_only_and_workspace_scoped(tmp_path, monkeypatch):
+    server = _build_server(tmp_path, monkeypatch)
+    name = "diagnose_living_knowledge"
+    tool = next(item for item in await server.list_tools() if item.name == name)
+    assert tool.annotations.readOnlyHint and not tool.inputSchema["properties"]
+    with pytest.raises(ValueError, match="Unsupported diagnose_living_knowledge"):
+        await server.call_tool(name, {"workspace": ".."})
+    diagnose = server._tool_manager.get_tool(name).fn
+    assert not (await diagnose())["store_present"]
+    assert not (tmp_path / ".repobrain").exists()
+    atomic_write_text(tmp_path / ".repobrain/decisions.jsonl", '{"broken":')
+    assert (await diagnose())["status"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_stdio_diagnosis_annotations_and_write_previews(tmp_path, monkeypatch):
+    server = _build_server(tmp_path, monkeypatch)
+    assert "diagnose_living_knowledge" in server.instructions
+    ws = tmp_path / "repo"
+    ws.mkdir()
+    async with _stdio_session(tmp_path, "--workspace", str(ws)) as client:
+        tools = {item.name: item for item in (await client.list_tools()).tools}
+        for name in ("get_context", "diagnose_living_knowledge", "check_guardrails"):
+            assert tools[name].annotations.readOnlyHint
+        for name, args in (
+            ("record_pitfall", dict(title="Bug", symptom="Crash", prevention_rule="Validate")),
+            ("record_decision", dict(decision="Use SQLite", rationale="Local storage")),
+        ):
+            assert tools[name].inputSchema["properties"]["dry_run"]["default"] is False
+            preview = await client.call_tool(name, dict(args, dry_run=True))
+            assert not preview.isError and preview.structuredContent["dry_run"]
+            if name == "record_pitfall":
+                for field in ("confidence", "decay_factor", "promotion_eligible",
+                              "promotion_reason", "match_score", "match_reason"):
+                    assert field in preview.structuredContent and field in tools[name].description
+        response = await client.call_tool("diagnose_living_knowledge", {})
+        assert not response.isError and not response.structuredContent["store_present"]
+        assert not (ws / ".repobrain").exists()
+        atomic_write_text(ws / ".repobrain/pitfalls.jsonl", "broken")
+        response = await client.call_tool("diagnose_living_knowledge", {})
+        assert not response.isError and response.structuredContent["status"] == "error"
+        assert response.structuredContent["files"]["pitfalls.jsonl"]["errors"][0]["line"] == 1
+        assert not (ws / ".repobrain/living_knowledge.lock").exists()

@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import Context, FastMCP
+from mcp.types import ToolAnnotations
 
 from repobrain_engine.config import use_workspace_settings
 from repobrain_engine.hub._utils import redact_secrets as _redact_secrets
@@ -209,7 +210,8 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
             " Use ask_project for a separate model-generated answer. "
             "Use refresh_project to update the knowledge base when requested. "
             "Use record_pitfall, record_decision, and check_guardrails to manage "
-            "and verify living project knowledge."
+            "and verify living project knowledge. Use diagnose_living_knowledge to inspect "
+            "store integrity and freshness without writing."
         )
     mcp = RepoBrainMCP("RepoBrain Knowledge Hub", instructions=instructions)
 
@@ -221,7 +223,7 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
         except Exception as exc:
             raise ValueError(_format_tool_error("roots/list", exc)) from None
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     async def get_context(
         ctx: Context,
         task: str = "",
@@ -341,11 +343,12 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
         exclude_glob: list[str] | None = None,
         case_sensitive: bool = True,
         guardrail_message: str | None = None,
+        dry_run: bool = False,
         ctx: Context = None,
     ) -> dict[str, Any]:
         """Record a project pitfall in .repobrain/pitfalls.jsonl.
 
-        Merges matching recurrences and automatically graduates a pitfall to a
+        Merges matching recurrences and automatically graduates a fresh, confident pitfall to a
         hard guardrail in .repobrain/guardrails.json on its second occurrence
         (or immediately when an explicit forbidden_regex/scope_glob is given).
 
@@ -354,7 +357,9 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
 
         Returns the verified pitfall record plus recording metadata
         (action, match, similarity, escalated), recurrence_count, status, and
-        guardrail.
+        guardrail. Includes confidence, decay_factor, promotion_eligible,
+        promotion_reason, match_score and match_reason. Set dry_run to preview
+        the result without changing any files.
         """
         from repobrain_engine.hub.living_knowledge import (
             record_pitfall as _record_pitfall,
@@ -380,6 +385,7 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
                     exclude_glob=exclude_glob,
                     case_sensitive=case_sensitive,
                     guardrail_message=guardrail_message,
+                    dry_run=dry_run,
                 )
 
         try:
@@ -397,13 +403,14 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
         expires_at: str | None = None,
         decision_id: str | None = None,
         also_append_log_md: bool = True,
+        dry_run: bool = False,
         ctx: Context = None,
     ) -> dict[str, Any]:
         """Record an architectural decision in .repobrain/decisions.jsonl.
 
         Upserts by decision_id (or deterministic id derived from title and
         decision) and mirrors new entries into .repobrain/decisions/log.md
-        when also_append_log_md is true.
+        when also_append_log_md is true. Set dry_run to preview without writing.
 
         Anchors accept workspace-relative strings ("path", "path:line",
         "path:start-end") or objects with file, line, end_line, quote, symbol.
@@ -430,12 +437,28 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
                     expires_at=expires_at,
                     decision_id=decision_id,
                     also_append_log_md=also_append_log_md,
+                    dry_run=dry_run,
                 )
 
         try:
             return await asyncio.to_thread(_run)
         except Exception as exc:  # MCP errors must not expose private diagnostics.
             raise ValueError(_format_tool_error("record_decision", exc)) from None
+
+    async def diagnose_living_knowledge(ctx: Context = None) -> dict[str, Any]:
+        """Report local store integrity, schema, freshness, duplicate and guardrail warnings."""
+        from repobrain_engine.hub.living_knowledge import diagnose_living_knowledge as diagnose
+
+        target = await resolve(ctx)
+
+        def _run() -> dict[str, Any]:
+            with use_workspace_settings(target):
+                return diagnose(target)
+
+        try:
+            return await asyncio.to_thread(_run)
+        except Exception as exc:  # Match the other MCP tools' private error handling.
+            raise ValueError(_format_tool_error("diagnose_living_knowledge", exc)) from None
 
     async def check_guardrails(
         target_paths: list[str] | None = None,
@@ -478,7 +501,8 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
         mcp.tool()(refresh_project)
         mcp.tool()(record_pitfall)
         mcp.tool()(record_decision)
-        mcp.tool()(check_guardrails)
+        mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))(check_guardrails)
+        mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))(diagnose_living_knowledge)
     mcp.run(transport="stdio")
 
 
