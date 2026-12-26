@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Read the Go module path without a trailing comment or quotes on the `module`
+  line of `go.mod`, such as `// Deprecated: ...`, so that imports of the
+  module's own packages resolve.
 - Rank a definition above calls that share a line with another declaration, such
   as `const result = computeTotal(order)`. Only the declared name gets the
   definition bonus (#461).

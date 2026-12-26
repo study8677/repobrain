@@ -13,6 +13,10 @@ _PACKAGE_RE = re.compile(
     r"^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?://[^\n]*)?$",
     re.MULTILINE,
 )
+# The module path in go.mod: bare or quoted, and without a trailing comment.
+_GO_MOD_MODULE_RE = re.compile(
+    r"""^\s*module\s+(?:"(?P<quoted>[^"]+)"|`(?P<raw>[^`]+)`|(?P<bare>(?:(?!//)[^\s"`])+))"""
+)
 _IMPORT_SINGLE_RE = re.compile(r'^\s*import\s+(?:[A-Za-z_][A-Za-z0-9_]*\s+)?(?:"([^"]+)")', re.MULTILINE)
 _IMPORT_BLOCK_START_RE = re.compile(r"^\s*import\s*\(\s*(?://.*)?$")
 _IMPORT_BLOCK_END_RE = re.compile(r"^\s*\)\s*(?://.*)?$")
@@ -389,9 +393,9 @@ class GoLanguageAdapter:
             if go_mod.is_file():
                 try:
                     for line in go_mod.read_text(encoding="utf-8").splitlines():
-                        stripped = line.strip()
-                        if stripped.startswith("module "):
-                            return stripped.split(None, 1)[1].strip(), current
+                        match = _GO_MOD_MODULE_RE.match(line)
+                        if match:
+                            return match["quoted"] or match["raw"] or match["bare"], current
                 except OSError:
                     return None, None
             if current == workspace_resolved or current.parent == current:

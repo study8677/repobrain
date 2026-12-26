@@ -690,6 +690,35 @@ def test_knowledge_graph_file_limits_remain_configurable(
     assert len(symbol_node_ids) == 2
 
 
+@pytest.mark.parametrize(
+    "module_line",
+    [
+        "module example.com/app // Deprecated: use example.com/app/v2 instead.",
+        "module example.com/app// comment",
+        'module "example.com/app"',
+        "module `example.com/app` // quoted",
+        "module\texample.com/app",
+    ],
+)
+def test_go_module_path_is_read_from_every_module_line_form(
+    tmp_path: Path, module_line: str
+) -> None:
+    """Imports of the module's own packages must resolve however go.mod names it."""
+    (tmp_path / "go.mod").write_text(f"{module_line}\n\ngo 1.22\n", encoding="utf-8")
+    _write_text(tmp_path / "repo" / "store.go", "package repo\n\ntype Store struct{}\n")
+    _write_text(
+        tmp_path / "service" / "handler.go",
+        'package service\n\nimport "example.com/app/repo"\n\nvar _ repo.Store\n',
+    )
+
+    store = analyze_source_file(tmp_path, tmp_path / "repo" / "store.go")
+    handler = analyze_source_file(tmp_path, tmp_path / "service" / "handler.go")
+
+    assert store.package_identity == "example.com/app/repo"
+    assert handler.package_identity == "example.com/app/service"
+    assert handler.imports == [store.package_identity]
+
+
 def test_go_module_grouping_uses_semantic_package_and_import_signals(
     tmp_path: Path,
 ) -> None:
