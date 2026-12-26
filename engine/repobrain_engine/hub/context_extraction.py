@@ -414,10 +414,11 @@ def _http(
     args: list[list[str]],
     body: list[str],
     prefix: str | None,
-    python: bool,
+    ext: str,
 ) -> tuple[str, str, str] | None:
     method = name.upper()
     owner = receiver.lower()
+    python = ext == ".py"
     url = _literal(args[0])
     role = "client"
     class_only = False
@@ -479,7 +480,12 @@ def _http(
         if len(args) < offset + 2:
             return None
         method = _literal(args[offset]).upper()
-        if name != "request" and args[offset] in (['""'], ["``"]):
+        if (
+            ext == ".go"
+            and receiver == "http"
+            and name != "request"
+            and args[offset] in (['""'], ["``"])
+        ):
             method = "GET"  # net/http: an empty method means GET
         url = _python_url(args, 1) if python else _literal(args[offset + 1])
     elif method in _VERBS:
@@ -777,7 +783,7 @@ def extract_relations(path: str, text: str) -> list[dict]:
             details = _event(name, receiver, args, body)
         else:
             prefix = class_prefix if i < class_end else prefixes.get(receiver, "")
-            details = _http(name, receiver, decorated, args, body, prefix, ext == ".py")
+            details = _http(name, receiver, decorated, args, body, prefix, ext)
         if not details:
             continue
         role, key, scope = details

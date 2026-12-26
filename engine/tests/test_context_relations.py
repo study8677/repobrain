@@ -435,6 +435,17 @@ def test_url_keyword_is_never_guessed(path, text):
     ("path", "text"),
     [
         ("client.go", 'http.NewRequest(method, "https://api.example.org/x", nil)'),
+        # Only net/http reads an empty method as GET.
+        ("client.go", 'builder.NewRequest("", "/orders", nil)'),
+        ("client.go", 'NewRequest("", "/orders", nil)'),
+        ("client.go", 'builder.NewRequestWithContext(ctx, "", "/orders", nil)'),
+        ("client.py", 'builder.NewRequest("", "/orders", None)'),
+        ("client.py", 'http.NewRequest("", "/orders", None)'),
+        ("client.py", 'http.NewRequestWithContext(ctx, "", "/orders", None)'),
+        ("client.ts", 'client.NewRequest("", "/orders", null)'),
+        ("client.ts", 'http.NewRequest("", "/orders", null)'),
+        ("client.ts", "http.NewRequestWithContext(ctx, ``, '/orders', null)"),
+        ("Client.java", 'http.NewRequest("", "/orders", null)'),
         ("client.ts", "axios('/x', config)"),
         ("client.ts", "axios('/x', { ...config })"),
         ("client.ts", "axios('/x', { method })"),
