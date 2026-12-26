@@ -17,6 +17,11 @@ _PACKAGE_RE = re.compile(
 _GO_MOD_MODULE_RE = re.compile(
     r"""^\s*module\s+(?:"(?P<quoted>[^"]+)"|`(?P<raw>[^`]+)`|(?P<bare>(?:(?!//)[^\s"`])+))"""
 )
+# A numeric escape in a "quoted" path. Valid module paths are ASCII without
+# backslashes or control characters, so no other escape can appear in one.
+_GO_ASCII_ESCAPE_RE = re.compile(
+    r"\\(?:(?:x|u00|U000000)(?P<hex>[0-7][0-9A-Fa-f])|(?P<octal>[01][0-7]{2}))"
+)
 _IMPORT_SINGLE_RE = re.compile(r'^\s*import\s+(?:[A-Za-z_][A-Za-z0-9_]*\s+)?(?:"([^"]+)")', re.MULTILINE)
 _IMPORT_BLOCK_START_RE = re.compile(r"^\s*import\s*\(\s*(?://.*)?$")
 _IMPORT_BLOCK_END_RE = re.compile(r"^\s*\)\s*(?://.*)?$")
@@ -395,12 +400,21 @@ class GoLanguageAdapter:
                     for line in go_mod.read_text(encoding="utf-8").splitlines():
                         match = _GO_MOD_MODULE_RE.match(line)
                         if match:
-                            return match["quoted"] or match["raw"] or match["bare"], current
+                            if match["quoted"]:
+                                return self._decode_ascii_escapes(match["quoted"]), current
+                            return match["raw"] or match["bare"], current
                 except OSError:
                     return None, None
             if current == workspace_resolved or current.parent == current:
                 return None, None
             current = current.parent
+
+    def _decode_ascii_escapes(self, text: str) -> str:
+        """Decode the numeric ASCII escapes of an interpreted Go string."""
+        return _GO_ASCII_ESCAPE_RE.sub(
+            lambda match: chr(int(match["hex"], 16) if match["hex"] else int(match["octal"], 8)),
+            text,
+        )
 
     def _normalize_spaces(self, text: str) -> str:
         """Normalize whitespace for declaration parsing."""
