@@ -320,7 +320,7 @@ def _read_context_file(path: Path, label: str) -> str | None:
         return None
 
     try:
-        content = path.read_text(encoding="utf-8").strip()
+        content = path.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         return None
 
@@ -328,6 +328,35 @@ def _read_context_file(path: Path, label: str) -> str | None:
         return None
 
     return f"--- {label} ---\n{content}"
+
+
+def _fit_context_sources(sources: list[tuple[str, str]], budget: int) -> list[str]:
+    """Return the ``(label, text)`` sources that fit ``budget``, in priority order.
+
+    A source that does not fit leaves room for the smaller ones after it. The
+    first such source then fills what is left with its beginning.
+    """
+    fitted: dict[int, str] = {}
+    oversized: list[int] = []
+    for index, (_, text) in enumerate(sources):
+        if len(text) > budget:
+            oversized.append(index)
+            continue
+        fitted[index] = text
+        budget -= len(text)
+
+    if oversized:
+        logger.warning(
+            "ask: context sources not included in full, RB_ASK_CONTEXT_MAX_CHARS is too small: %s",
+            ", ".join(sources[index][0] for index in oversized),
+        )
+        marker = "\n... [truncated by RB_ASK_CONTEXT_MAX_CHARS]"
+        label, text = sources[oversized[0]]
+        room = budget - len(marker)
+        if room > len(f"--- {label} ---\n"):
+            fitted[oversized[0]] = text[:room] + marker
+
+    return [fitted[index] for index in sorted(fitted)]
 
 
 def _build_ask_context(workspace: Path, question: str = "") -> str:
@@ -376,24 +405,20 @@ def _build_ask_context(workspace: Path, question: str = "") -> str:
                     rest.append(entry)
             prioritized_sources = top + rest
 
-    for path, label in prioritized_sources:
-        rendered = _read_context_file(path, label)
-        if rendered:
-            if sum(len(p) for p in context_parts) + len(rendered) > max_chars:
-                break
-            context_parts.append(rendered)
-
     memory_dir = control_root(workspace) / "memory"
     if memory_dir.exists():
-        for memory_file in sorted(memory_dir.glob("*.md")):
-            rendered = _read_context_file(
-                memory_file,
-                f".repobrain/memory/{memory_file.name}",
-            )
-            if rendered:
-                if sum(len(p) for p in context_parts) + len(rendered) > max_chars:
-                    break
-                context_parts.append(rendered)
+        prioritized_sources.extend(
+            (memory_file, f".repobrain/memory/{memory_file.name}")
+            for memory_file in sorted(memory_dir.glob("*.md"))
+        )
+
+    rendered_sources = [
+        (label, rendered)
+        for path, label in prioritized_sources
+        if (rendered := _read_context_file(path, label))
+    ]
+    budget = max_chars - sum(len(part) for part in context_parts)
+    context_parts.extend(_fit_context_sources(rendered_sources, budget))
 
     return "\n\n".join(context_parts) if context_parts else "(no context available)"
 

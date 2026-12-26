@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Keep `AGENTS.md`, `CONTEXT.md` and conventions in the `rb-ask` context when
+  `structure.md` is larger than `RB_ASK_CONTEXT_MAX_CHARS`, and later memory files
+  when an earlier one does not fit. Such a source used to end the selection. The
+  first one is now truncated into the space that is left, a warning names every
+  incomplete source, and bytes that are not UTF-8 no longer stop the command.
 - Rank a definition above calls that share a line with another declaration, such
   as `const result = computeTotal(order)`. Only the declared name gets the
   definition bonus (#461).
