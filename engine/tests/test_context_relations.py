@@ -679,6 +679,67 @@ def health(): pass
 """,
             ["GET /health"],
         ),
+        # #4: literal path= + dynamic rule= -> must return []
+        (
+            "api.py",
+            """@app.route(path='/orders', rule=dynamic_rule, methods=['POST'])
+def create_order(): pass
+""",
+            [],
+        ),
+        # #5: dynamic path= + literal rule= -> must return []
+        (
+            "api.py",
+            """@app.route(path=dynamic_path, rule='/orders', methods=['POST'])
+def create_order(): pass
+""",
+            [],
+        ),
+        # #6: conditional rule= expression -> must return []
+        (
+            "api.py",
+            """@app.route(rule=['/orders'][0] if enabled else '/other', methods=['POST'])
+def create_order(): pass
+""",
+            [],
+        ),
+        # literal rule= without methods= -> defaults to GET
+        (
+            "api.py",
+            """@app.route(rule='/orders')
+def list_orders(): pass
+""",
+            ["GET /orders"],
+        ),
+        # duplicate identical route args -> must return []
+        (
+            "api.py",
+            """@app.route('/orders', rule='/orders', methods=['POST'])
+def create_order(): pass
+""",
+            [],
+        ),
+        (
+            "api.py",
+            """@app.route(rule='/orders', methods=['POST'])
+def create_order(): pass
+""",
+            ["POST /orders"],
+        ),
+        (
+            "api.py",
+            """@app.route(rule=dynamic_rule, methods=['POST'])
+def create_order(): pass
+""",
+            [],
+        ),
+        (
+            "api.py",
+            """@app.route('/orders', rule='/other', methods=['POST'])
+def create_order(): pass
+""",
+            [],
+        ),
         (
             "api.py",
             """router = APIRouter(prefix='/v1')
