@@ -257,6 +257,38 @@ def test_js_dynamic_handler_does_not_inherit_the_registration_function(chain):
             "client",
             "POST /x",
         ),
+        # Go and Axios document GET as the method when none is given.
+        (
+            "client.go",
+            'http.NewRequest("", "https://api.example.org/x", nil)',
+            "client",
+            "GET /x",
+        ),
+        (
+            "client.go",
+            'http.NewRequestWithContext(ctx, "", "https://api.example.org/x", nil)',
+            "client",
+            "GET /x",
+        ),
+        ("client.ts", "axios('/x')", "client", "GET /x"),
+        ("client.ts", "axios('/x', { timeout: 5 })", "client", "GET /x"),
+        ("client.ts", "axios('/x', { method: 'post' })", "client", "POST /x"),
+        ("client.ts", "axios('/x', { ['method']: 'post' })", "client", "POST /x"),
+        (
+            "client.ts",
+            "axios('/x', { headers: { [name]: 'v' }, params: [1] })",
+            "client",
+            "GET /x",
+        ),
+        ("client.ts", "axios({ url: '/x' })", "client", "GET /x"),
+        (
+            "client.ts",
+            "axios({ url: '/x', [`method`]: 'put' })",
+            "client",
+            "PUT /x",
+        ),
+        ("client.ts", "fetch('/x', { ['method']: 'DELETE' })", "client", "DELETE /x"),
+        ("client.ts", "axios.request({ url: '/x' })", "client", "GET /x"),
         ("worker.py", '@bus.subscribe("orders.v1")', "subscriber", "orders.v1"),
         (
             "worker.ts",
@@ -396,6 +428,69 @@ def test_python_client_url_keyword(call, key):
     ],
 )
 def test_url_keyword_is_never_guessed(path, text):
+    assert extract_relations(path, text) == []
+
+
+@pytest.mark.parametrize(
+    ("path", "text"),
+    [
+        ("client.go", 'http.NewRequest(method, "https://api.example.org/x", nil)'),
+        # Only net/http reads an empty method as GET.
+        ("client.go", 'builder.NewRequest("", "/orders", nil)'),
+        ("client.go", 'NewRequest("", "/orders", nil)'),
+        ("client.go", 'builder.NewRequestWithContext(ctx, "", "/orders", nil)'),
+        ("client.py", 'builder.NewRequest("", "/orders", None)'),
+        ("client.py", 'http.NewRequest("", "/orders", None)'),
+        ("client.py", 'http.NewRequestWithContext(ctx, "", "/orders", None)'),
+        ("client.ts", 'client.NewRequest("", "/orders", null)'),
+        ("client.ts", 'http.NewRequest("", "/orders", null)'),
+        ("client.ts", "http.NewRequestWithContext(ctx, ``, '/orders', null)"),
+        ("Client.java", 'http.NewRequest("", "/orders", null)'),
+        ("client.ts", "axios('/x', config)"),
+        ("client.ts", "axios('/x', { ...config })"),
+        ("client.ts", "axios('/x', { method })"),
+        ("client.ts", "axios(url)"),
+        ("client.ts", "axios(config)"),
+        ("client.ts", "axios({ url: '/x', ...config })"),
+        ("client.ts", "axios({ url: '/x', method })"),
+        ("client.ts", "axios({ url: '/x', method: verb })"),
+        (
+            "client.ts",
+            "axios('/x', { method: ['post'].includes(verb) ? 'post' : 'get' })",
+        ),
+        (
+            "client.ts",
+            "axios({ url: '/x', method: ['post'].includes(verb) ? 'post' : 'get' })",
+        ),
+        (
+            "client.ts",
+            "fetch('/x', { method: ['POST'].includes(verb) ? 'POST' : 'GET' })",
+        ),
+        ("client.ts", "axios('/x', { ['method']: ['post'][index] })"),
+        ("client.ts", "axios('/x', { method: ['post'] || verb, timeout: 5 })"),
+        # Options that are an expression, not one complete object literal.
+        ("client.ts", "axios('/x', {post: {method: 'post'}}[verb] || {})"),
+        ("client.ts", "axios('/x', {post: {method: 'post'}}[verb])"),
+        ("client.ts", "axios('/x', {} && {method: verb} || {})"),
+        ("client.ts", "axios({url: '/x', a: {method: 'post'}}[verb] || {})"),
+        ("client.ts", "axios.request({url: '/x'} && config || {})"),
+        ("client.ts", "fetch('/x', {post: {method: 'POST'}}[verb] || {})"),
+        ("client.ts", "axios('/x', { method: verb ? 'post' : 'get' })"),
+        ("client.ts", "axios('/x', { method: 'post' && verb })"),
+        ("client.ts", "axios('/x', { method: ('post', verb) })"),
+        ("client.ts", "axios('/x', { [key]: 'post' })"),
+        ("client.ts", "axios('/x', { ['me' + rest]: 'post' })"),
+        ("client.ts", "axios('/x', { method: 'post', [key]: 'put' })"),
+        ("client.ts", "axios('/x', { ['method']: verb })"),
+        ("client.ts", "axios('/x', { get method() { return verb } })"),
+        ("client.ts", "axios({ url: '/x', [key]: 'post' })"),
+        ("client.ts", "fetch('/x', { [key]: 'POST' })"),
+        ("client.ts", "client.request({ url: '/x' })"),
+        ("client.py", "requests.request(url='/x')"),
+        ("client.py", "requests.request('', '/x')"),
+    ],
+)
+def test_http_method_default_is_never_guessed(path, text):
     assert extract_relations(path, text) == []
 
 

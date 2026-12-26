@@ -104,11 +104,24 @@ def _literal(tokens: list[str]) -> str:
     return value
 
 
+def _is_object(tokens: list[str]) -> bool:
+    """True for one complete {...} literal, not an expression that contains one."""
+    depth = 0
+    for i, t in enumerate(tokens):
+        if t in ("(", "[", "{"):
+            depth += 1
+        elif t in (")", "]", "}"):
+            depth -= 1
+        if not depth:
+            return t == "}" and i == len(tokens) - 1
+    return False
+
+
 def _field(tokens: list[str], *keys: str, computed_keys: bool = False) -> str | None:
     """Inspect outer arguments or a flat options object, never nested payloads.
 
     None means absent. Empty string means dynamic or conflicting.
-    Computed keys are only interpreted for JavaScript fetch options.
+    Computed keys and getters are only interpreted for JavaScript HTTP options.
     """
     if tokens[:1] == ["{"] and tokens[-1:] == ["}"]:
         tokens = tokens[1:-1]
@@ -139,6 +152,9 @@ def _field(tokens: list[str], *keys: str, computed_keys: bool = False) -> str | 
             depth -= 1
         if depth or i and tokens[i - 1] != ",":
             continue
+        follow = tokens[i + 1 : i + 2]
+        if computed_keys and t == "get" and follow not in ([], [","], [":"]):
+            return ""  # a getter computes the value of its key
         if (
             tokens[i : i + 3] == [".", ".", "."]
             or t == "*"
@@ -153,6 +169,8 @@ def _field(tokens: list[str], *keys: str, computed_keys: bool = False) -> str | 
         if j < len(tokens) and tokens[j] in ("[", "{"):
             if tokens[j + 2 : j + 3] not in (["]"], ["}"]):
                 return ""
+            if tokens[j + 3 : j + 4] not in ([], [","], ["}"], ["]"]):
+                return ""  # part of an expression, ["post"].includes(verb)
             j += 1
         if j + 1 < len(tokens) and tokens[j + 1] not in (",", "}", "]"):
             return ""
@@ -396,17 +414,18 @@ def _http(
     args: list[list[str]],
     body: list[str],
     prefix: str | None,
-    python: bool,
+    ext: str,
 ) -> tuple[str, str, str] | None:
     method = name.upper()
     owner = receiver.lower()
+    python = ext == ".py"
     url = _literal(args[0])
     role = "client"
     class_only = False
     if name == "fetch":
         if len(args) == 1:
             method = "GET"
-        elif args[1][:1] == ["{"] and args[1][-1:] == ["}"]:
+        elif _is_object(args[1]):
             explicit = _field(args[1], "method", computed_keys=True)
             method = (explicit if explicit is not None else "GET").upper()
         else:
@@ -437,14 +456,37 @@ def _http(
     elif name == "HandleFunc" and " " in url:
         role = "server"
         method, url = url.split(" ", 1)
+    elif name == "axios" and url:
+        # axios(url) and axios(url, {...}); the method defaults to GET.
+        explicit = None
+        if len(args) > 1:
+            if not _is_object(args[1]):
+                return None
+            explicit = _field(args[1], "method", computed_keys=True)
+        method = (explicit if explicit is not None else "GET").upper()
     elif name == "axios" or name == "request" and not url:
-        method = (_field(body, "method") or "").upper()
-        url = _field(body, "url") or ""
+        options = args[0][:1] == ["{"]
+        if options:
+            if not _is_object(args[0]):
+                return None
+            body = args[0]
+        explicit = _field(body, "method", computed_keys=options)
+        if explicit is None and options and "axios" in (name, owner):
+            explicit = "GET"
+        method = (explicit or "").upper()
+        url = _field(body, "url", computed_keys=options) or ""
     elif name in {"request", "NewRequest", "NewRequestWithContext"}:
         offset = int(name == "NewRequestWithContext")
         if len(args) < offset + 2:
             return None
         method = _literal(args[offset]).upper()
+        if (
+            ext == ".go"
+            and receiver == "http"
+            and name != "request"
+            and args[offset] in (['""'], ["``"])
+        ):
+            method = "GET"  # net/http: an empty method means GET
         url = _python_url(args, 1) if python else _literal(args[offset + 1])
     elif method in _VERBS:
         if decorated or owner in {
@@ -741,7 +783,7 @@ def extract_relations(path: str, text: str) -> list[dict]:
             details = _event(name, receiver, args, body)
         else:
             prefix = class_prefix if i < class_end else prefixes.get(receiver, "")
-            details = _http(name, receiver, decorated, args, body, prefix, ext == ".py")
+            details = _http(name, receiver, decorated, args, body, prefix, ext)
         if not details:
             continue
         role, key, scope = details

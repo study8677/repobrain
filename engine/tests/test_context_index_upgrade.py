@@ -155,3 +155,16 @@ def test_context_index_reextracts_computed_fetch_methods(tmp_path, version):
         },
     }
     assert context_index.build_context_index(tmp_path, hashes, previous) == fresh
+
+
+def test_context_index_v11_reextracts_axios_default_method(tmp_path):
+    atomic_write_text(tmp_path / "client.ts", "axios('/orders')")
+    hashes = {"client.ts": "unchanged"}
+    fresh = context_index.build_context_index(tmp_path, hashes, None)
+    [row] = fresh["records"]["client.ts"]
+    assert row["key"] == "GET /orders"
+    previous = {
+        "file_hashes": hashes,
+        "context_index": {"version": 11, "records": {}},
+    }
+    assert context_index.build_context_index(tmp_path, hashes, previous) == fresh
