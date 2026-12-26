@@ -253,6 +253,90 @@ def test_auto_refresh_first_run_triggers_when_kb_missing(tmp_path: Path) -> None
     assert reason == "no knowledge base found"
 
 
+def _write_map_and_documents(tmp_path: Path, entries: list[str]) -> Path:
+    """Write map.md and the given agents/ entries; a trailing slash makes a directory."""
+    rb_dir = _write_repobrain(tmp_path, sha=None)
+    (rb_dir / "map.md").write_text("api: docs", encoding="utf-8")
+    agents_dir = rb_dir / "agents"
+    agents_dir.mkdir()
+    for entry in entries:
+        path = agents_dir / entry
+        if entry.endswith("/"):
+            path.mkdir()
+        else:
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("agent docs", encoding="utf-8")
+    return agents_dir
+
+
+_EMPTY_INVENTORIES = [
+    pytest.param([], id="empty-agents"),
+    pytest.param(["api/"], id="empty-group"),
+    pytest.param([".draft.md"], id="hidden-document"),
+    pytest.param(["api/.draft.md"], id="hidden-group-document"),
+    pytest.param(["notes.txt", "api/notes.txt"], id="other-files"),
+]
+
+
+@pytest.mark.parametrize("entries", [["api.md"], ["api/group.md"], [".draft.md", "api/group.md"]])
+def test_agent_documents_make_routing_available(tmp_path: Path, entries: list[str]) -> None:
+    from repobrain_engine.hub.ask_pipeline import _structured_artifacts_available
+
+    _write_map_and_documents(tmp_path, entries)
+
+    assert _structured_artifacts_available(tmp_path)
+
+
+@pytest.mark.parametrize("mode", ["stale", "off"])
+@pytest.mark.parametrize("entries", _EMPTY_INVENTORIES)
+@pytest.mark.asyncio
+async def test_empty_inventory_is_reviewed_directly_with_reminder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    entries: list[str],
+    mode: str,
+) -> None:
+    from repobrain_engine.config import reset_settings
+    from repobrain_engine.hub import ask_pipeline as ask_mod
+
+    monkeypatch.setenv("WORKSPACE_PATH", str(tmp_path))
+    monkeypatch.setenv("RB_ASK_AUTO_REFRESH", mode)
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic")
+    monkeypatch.delenv("RB_HOST_RUNNER", raising=False)
+    reset_settings()
+    _write_map_and_documents(tmp_path, entries)
+
+    async def _direct_review(workspace: Path, question: str) -> str:
+        return "direct review"
+
+    monkeypatch.setattr(ask_mod, "answer_from_documents", lambda *args: pytest.fail("Nothing to route"))
+    monkeypatch.setattr(ask_mod, "_ask_with_legacy_swarm", _direct_review)
+
+    assert await ask_mod.ask_pipeline(tmp_path, "What changed?") == "direct review"
+    reminder = "[refresh-needed] no knowledge base found"
+    assert (reminder in capsys.readouterr().err) == (mode == "stale")
+
+
+@pytest.mark.asyncio
+async def test_linked_document_is_still_refused_by_the_inventory(tmp_path: Path) -> None:
+    from repobrain_engine.hub import ask_pipeline as ask_mod
+    from repobrain_engine.hub.ask_documents import DocumentInventory
+
+    outside = tmp_path / "outside.md"
+    outside.write_text("not part of the knowledge base", encoding="utf-8")
+    agents_dir = _write_map_and_documents(tmp_path, [])
+    try:
+        (agents_dir / "api.md").symlink_to(outside)
+    except OSError:
+        pytest.skip("Symlinks are not available")
+
+    # The availability check must neither raise nor hide the refusal behind a direct review.
+    assert ask_mod._structured_artifacts_available(tmp_path)
+    with pytest.raises(ValueError, match="Refusing linked knowledge document"):
+        DocumentInventory.collect(tmp_path)
+
+
 def test_legacy_first_only_now_warns_on_any_committed_drift(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

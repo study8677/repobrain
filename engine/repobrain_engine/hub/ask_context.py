@@ -95,15 +95,15 @@ def _host_routing_map(root: Path, documents: dict[str, Path]) -> str:
 
 
 def _structured_artifacts_available(workspace: Path) -> bool:
-    """Return whether agent.md routing and knowledge artifacts exist."""
+    """Return whether the module map and at least one agent document exist."""
     rb_dir = knowledge_root(workspace)
-    agents_dir = rb_dir / "agents"
-    if not ((rb_dir / "map.md").is_file() and agents_dir.is_dir()):
+    if not (rb_dir / "map.md").is_file():
         return False
-    return (
-        any(agents_dir.glob("*.md"))
-        or any(d.is_dir() for d in agents_dir.iterdir() if not d.name.startswith("."))
-    )
+    try:
+        return bool(_iter_agent_docs(rb_dir / "agents"))
+    except ValueError:
+        # A linked document is refused with its own message when the inventory is read.
+        return True
 
 
 def _prepend_workspace_health_notices(workspace: Path, answer: str) -> str:

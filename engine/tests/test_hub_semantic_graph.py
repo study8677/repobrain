@@ -8,7 +8,8 @@ from pathlib import Path
 import pytest
 
 from repobrain_engine.hub.knowledge_graph import build_knowledge_graph
-from repobrain_engine.hub.module_grouping import group_files, load_module_files
+from repobrain_engine.hub.language_adapters.go_adapter import GoLanguageAdapter
+from repobrain_engine.hub.module_grouping import build_file_dependency_graph, group_files, load_module_files
 from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
 from repobrain_engine.hub.scanner import full_scan
 from repobrain_engine.hub.semantic_index import analyze_source_file
@@ -48,6 +49,51 @@ def test_python_semantic_graph_preserves_imports_and_definitions(tmp_path: Path)
         "to": "symbol:demo/service.py:run",
         "type": "defines",
     } in edges
+
+
+def test_python_adapter_resolves_relative_imports(tmp_path: Path) -> None:
+    """Relative imports point at modules of the importing package."""
+    path = tmp_path / "shop" / "orders" / "service.py"
+    path.parent.mkdir(parents=True)
+    _write_text(
+        path,
+        (
+            "import json\n"
+            "from . import pricing, stock as inventory\n"
+            "from .models import Order\n"
+            "from .. import settings\n"
+            "from ..core.db import connect\n"
+            "from ... import setup\n"
+            "from ....outside import thing\n"
+            "from shop.audit import log\n"
+        ),
+    )
+
+    semantics = analyze_source_file(tmp_path, path)
+
+    assert semantics.imports == [
+        "json",
+        "shop.orders.pricing",
+        "shop.orders.stock",
+        "shop.orders.models",
+        "shop.settings",
+        "shop.core.db",
+        "setup",
+        "outside",
+        "shop.audit",
+    ]
+
+
+def test_python_relative_import_does_not_link_a_same_named_module(tmp_path: Path) -> None:
+    """``from .models import X`` groups with its own package's models only."""
+    for package in ("billing", "users"):
+        (tmp_path / "app" / package).mkdir(parents=True)
+        _write_text(tmp_path / "app" / package / "models.py", "class Model:\n    pass\n")
+    _write_text(tmp_path / "app" / "billing" / "service.py", "from .models import Model\n")
+
+    graph = build_file_dependency_graph(load_module_files(tmp_path / "app", tmp_path), tmp_path)
+
+    assert graph["app/billing/service.py"] == {"app/billing/models.py"}
 
 
 def test_go_adapter_extracts_package_imports_symbols_entrypoints_and_tests(
@@ -396,6 +442,67 @@ def test_typescript_adapter_ignores_import_like_text_inside_strings(
     assert semantics.imports == ["src/real", "src/lazy", "@scope/real"]
 
 
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        pytest.param('  import "./setup";\n', ["src/setup"], id="spaces"),
+        pytest.param('\timport "./setup";\n', ["src/setup"], id="tab"),
+        pytest.param('\nimport "./setup";\n', ["src/setup"], id="blank-line"),
+        pytest.param('\r\nimport "./setup";\r\n', ["src/setup"], id="crlf-blank-line"),
+        pytest.param('// startup\nimport "./setup";\n', ["src/setup"], id="line-comment"),
+        pytest.param('/* startup */ import "./setup";\n', ["src/setup"], id="block-comment"),
+        pytest.param(
+            '/*\n * startup\n */\n\nimport "./setup";\n',
+            ["src/setup"],
+            id="multi-line-comment",
+        ),
+        pytest.param(
+            'import { start } from "./start";\n\n'
+            'import "./setup";\n\n'
+            '// patches\nimport "./polyfill";\n\n'
+            'import "./setup";\n',
+            ["src/start", "src/setup", "src/polyfill"],
+            id="source-order-without-duplicates",
+        ),
+        pytest.param(
+            'import "./setup"\n\nimport "./polyfill"\nimport React from "react"\n',
+            ["src/setup", "src/polyfill", "react"],
+            id="source-order-without-semicolons",
+        ),
+    ],
+)
+def test_typescript_adapter_reads_side_effect_imports_after_blank_space(
+    tmp_path: Path, source: str, expected: list[str]
+) -> None:
+    """Indentation, blank lines and comments should not hide a side-effect import."""
+    # Bytes, so that the CRLF case reaches the adapter as written.
+    main = tmp_path / "src" / "main.ts"
+    main.parent.mkdir(parents=True)
+    main.write_bytes(source.encode("utf-8"))
+
+    assert analyze_source_file(tmp_path, main).imports == expected
+
+
+def test_typescript_adapter_ignores_side_effect_imports_outside_code(tmp_path: Path) -> None:
+    """Blank space must not turn quoted or commented import text into edges."""
+    main = tmp_path / "src" / "main.ts"
+    _write_text(
+        main,
+        (
+            "const sample = `\n\n"
+            '  import "./template-fake";\n'
+            "`;\n\n"
+            '  // import "./line-comment-fake";\n\n'
+            "/*\n\n"
+            '  import "./block-comment-fake";\n'
+            "*/\n\n"
+            '  import "./real";\n'
+        ),
+    )
+
+    assert analyze_source_file(tmp_path, main).imports == ["src/real"]
+
+
 def test_go_knowledge_graph_contains_semantic_edges(tmp_path: Path) -> None:
     """A Go workspace should contribute non-zero semantic graph edges."""
     _write_go_workspace(tmp_path)
@@ -439,6 +546,7 @@ def test_typescript_knowledge_graph_contains_adapter_summary_and_import_edges(
         tmp_path / "src" / "service.ts",
         (
             'import { User } from "./types";\n\n'
+            'import "./setup";\n\n'
             "export function loadUser(id: string): User {\n"
             "    return { id };\n"
             "}\n"
@@ -453,6 +561,11 @@ def test_typescript_knowledge_graph_contains_adapter_summary_and_import_edges(
     assert {
         "from": "file:src/service.ts",
         "to": "module:src/types",
+        "type": "imports",
+    } in edges
+    assert {
+        "from": "file:src/service.ts",
+        "to": "module:src/setup",
         "type": "imports",
     } in edges
     assert {
@@ -866,6 +979,71 @@ def _write_text(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
 
 
+def test_python_adapter_keeps_whole_signatures(tmp_path: Path) -> None:
+    """A definition that spans several lines keeps its parameters and return type."""
+    path = tmp_path / "jobs.py"
+    _write_text(
+        path,
+        (
+            "def run(\n    name: str,  # :)\n    sep: str = \"):\",\n    key=lambda x: x,\n"
+            ") -> dict[str, int]:\n    return {}\n\n"
+            "def short(a: int) -> int: return a\n\n"
+            "class Job(\n    Base,\n):\n"
+            "    async def wait(\n        self,\n        seconds: float,\n    ) -> None:\n        pass\n"
+        ),
+    )
+
+    semantics = analyze_source_file(tmp_path, path)
+
+    run = 'def run(\n    name: str,  # :)\n    sep: str = "):",\n    key=lambda x: x,\n) -> dict[str, int]:'
+    assert [symbol.signature for symbol in semantics.symbols] == [
+        run,
+        "def short(a: int) -> int: return a",
+        "class Job(\n    Base,\n):",
+    ]
+    assert run in semantics.signature_summary
+    assert (
+        "    async def wait(\n        self,\n        seconds: float,\n    ) -> None:"
+        in semantics.signature_summary
+    )
+
+
+@pytest.mark.parametrize("separator", ["\x0b", "\x0c", "\x1c", "\x85", "\u2028", "\u2029"])
+def test_python_adapter_splits_lines_like_the_parser(tmp_path: Path, separator: str) -> None:
+    """Characters that only str.splitlines treats as line breaks must not shift signatures."""
+    path = tmp_path / "text.py"
+    _write_text(
+        path,
+        (
+            f'TEXT = """a{separator}b\n"""\n\n'
+            f'def split(sep="{separator}"):\n    return sep\n\n'
+            "class Page:\n    def number(self) -> int:\n        return 1\n"
+        ),
+    )
+
+    semantics = analyze_source_file(tmp_path, path)
+
+    assert [symbol.signature for symbol in semantics.symbols] == [
+        f'def split(sep="{separator}"):',
+        "class Page:",
+    ]
+    assert "    def number(self) -> int:" in semantics.signature_summary
+
+
+def test_python_adapter_keeps_a_lambda_in_the_return_annotation(tmp_path: Path) -> None:
+    """The colon of a lambda does not end the signature."""
+    path = tmp_path / "annotations.py"
+    nested = "def nested() -> lambda x=lambda: 1: (\n    x\n):"
+    _write_text(path, f"def f(x) -> lambda y: (\n    y\n):\n    pass\n\n{nested}\n    pass\n")
+
+    semantics = analyze_source_file(tmp_path, path)
+
+    assert [symbol.signature for symbol in semantics.symbols] == [
+        "def f(x) -> lambda y: (\n    y\n):",
+        nested,
+    ]
+
+
 def test_typescript_adapter_preserves_nested_test_target_paths(tmp_path: Path) -> None:
     """Removing __tests__ must keep nested subdirectories in inferred target paths."""
     from repobrain_engine.hub.language_adapters.typescript_adapter import TypeScriptLanguageAdapter
@@ -895,3 +1073,56 @@ def test_typescript_adapter_preserves_nested_test_target_paths(tmp_path: Path) -
         _write_text(file_path, content)
         record = adapter.analyze(workspace, file_path, rel_path, content)
         assert record.test_targets == expected, f"{rel_path}: {record.test_targets!r} != {expected!r}"
+
+
+def test_go_adapter_indexes_grouped_type_declarations(tmp_path: Path) -> None:
+    """Types inside ``type ( ... )`` are indexed, their fields and methods are not."""
+    content = """package demo
+
+type ( // grouped
+\tUser struct {
+\t\tID int
+\t}
+\tRepo interface {
+\t\tGet(id int) User
+\t}
+\tID = int
+)
+
+type Plain struct{}
+"""
+    path = tmp_path / "demo.go"
+    path.write_text(content, encoding="utf-8")
+
+    semantics = GoLanguageAdapter().analyze(tmp_path, path, "demo.go", content)
+
+    assert [(s.name, s.kind, s.line) for s in semantics.symbols] == [
+        ("User", "struct", 4),
+        ("Repo", "interface", 7),
+        ("ID", "type", 10),
+        ("Plain", "struct", 13),
+    ]
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        "type (User struct{ ID int; Age int }; Repo interface{ Get(); Put() })",
+        "type (\n\tUser struct{}; Repo interface{}\n)",
+        "type (User struct{}\n\tRepo interface{})",
+        "type (User struct{}; /* a; b) */ Repo interface{};)",
+    ],
+)
+def test_go_adapter_splits_grouped_types_on_semicolons(tmp_path: Path, block: str) -> None:
+    """Grouped types sharing a line are all indexed, nested members are not."""
+    content = f"package demo\n\n{block}\n\ntype Plain struct{{}}\n"
+    path = tmp_path / "demo.go"
+    path.write_text(content, encoding="utf-8")
+
+    semantics = GoLanguageAdapter().analyze(tmp_path, path, "demo.go", content)
+
+    assert [(s.name, s.kind) for s in semantics.symbols] == [
+        ("User", "struct"),
+        ("Repo", "interface"),
+        ("Plain", "struct"),
+    ]
