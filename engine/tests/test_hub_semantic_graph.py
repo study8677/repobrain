@@ -443,6 +443,44 @@ def test_go_adapter_extracts_generic_declarations(tmp_path: Path) -> None:
     assert "- func Map[T, U any](in []T, f func(T) U) []U {" in semantics.signature_summary
 
 
+@pytest.mark.parametrize(
+    ("brackets", "generic"),
+    [
+        ("[T any]", True),
+        ("[K comparable, V any]", True),
+        ("[T []int]", True),
+        ("[T [3]int]", True),
+        ("[T <-chan int]", True),
+        ("[T ~int]", True),
+        ("[T *C,]", True),
+        ("[T *interface{ M() }]", True),
+        ("[T interface{ M() }]", True),
+        ("[]", False),
+        ("[3]", False),
+        ("[N]", False),
+        ("[N * 2]", False),
+        ("[N*C]", False),
+        ("[N - 1]", False),
+        ("[len(names)]", False),
+        ("[max(N, 2)]", False),
+        ("[pkg.N]", False),
+    ],
+)
+@pytest.mark.parametrize("space", ["", " "])
+def test_go_adapter_tells_type_parameters_from_array_lengths(
+    tmp_path: Path, brackets: str, generic: bool, space: str
+) -> None:
+    """The contents of the brackets decide, not the space before them."""
+    path = tmp_path / "grid.go"
+    _write_text(path, f"package grid\n\ntype Grid{space}{brackets}struct{{ X int }}\n")
+
+    semantics = analyze_source_file(tmp_path, path)
+
+    assert [(symbol.kind, symbol.name) for symbol in semantics.symbols] == [
+        ("struct" if generic else "type", "Grid")
+    ]
+
+
 def test_javascript_adapter_extracts_commonjs_and_export_symbols(tmp_path: Path) -> None:
     """JS files should use the TS/JS adapter instead of generic fallback."""
     _write_text(

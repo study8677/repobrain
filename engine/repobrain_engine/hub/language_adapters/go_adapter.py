@@ -24,6 +24,12 @@ _TYPE_RE = re.compile(
 )
 _TYPE_FALLBACK_RE = re.compile(r"^type\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\b")
 _TYPE_BLOCK_START_RE = re.compile(r"^\s*type\s*\(")
+# The start of a type parameter without a comma: a name followed by a type, as in
+# "T any", "T []int", "T <-chan int" or "T *interface{}". An array length is an
+# expression instead: "3", "N", "N * 2", "len(x)". Like Go, read "T *C" as a product.
+_TYPE_PARAMETER_RE = re.compile(
+    r"\s*\w+(?:\s+\w|\s*\[[^\]]*\]\s*[\w*(\[]|\s*\[\s*\]|\s*<-|\s*\*\s*interface\b)"
+)
 
 # Comments and literals, whose brackets do not count, or one bracket.
 _GO_TOKEN_RE = re.compile(
@@ -364,14 +370,23 @@ class GoLanguageAdapter:
         header = self._normalize_spaces(self._blank_comments_and_literals(declaration))
 
         start = header.find("[")
-        # Type parameters follow the name directly: "Stack[T any]", not "Grid [3]int".
-        if start < 0 or not re.fullmatch(r"type\s+\w+", header[:start]):
+        if start < 0 or not re.fullmatch(r"type\s+\w+\s*", header[:start]):
             return header
         depth = 0
+        has_comma = False
         for end in range(start, len(header)):
-            depth += {"[": 1, "]": -1}.get(header[end], 0)
+            char = header[end]
+            if char in "([{":
+                depth += 1
+            elif char in ")]}":
+                depth -= 1
+            elif char == "," and depth == 1:
+                has_comma = True
             if depth == 0:
-                return self._normalize_spaces(f"{header[:start]} {header[end + 1 :]}")
+                inner = header[start + 1 : end]
+                if has_comma or "~" in inner or _TYPE_PARAMETER_RE.match(inner):
+                    return self._normalize_spaces(f"{header[:start]} {header[end + 1 :]}")
+                return header  # An array or slice type.
         return header
 
     def _receiver_type(self, receiver: str) -> str:
