@@ -465,6 +465,60 @@ def test_build_ask_context_includes_root_and_memory_docs(tmp_path: Path) -> None
     assert "Auth module needs cleanup" in context
 
 
+def test_build_ask_context_keeps_small_docs_next_to_an_oversized_structure(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """structure.md may be larger than the whole budget; the other docs must stay."""
+    monkeypatch.setenv("RB_ASK_CONTEXT_MAX_CHARS", "2000")
+    memory_dir = tmp_path / ".repobrain" / "memory"
+    memory_dir.mkdir(parents=True)
+    (tmp_path / ".repobrain" / "structure.md").write_text(
+        "FIRST ROW\n" + "x" * 5000 + "\nLAST ROW", encoding="utf-8"
+    )
+    (tmp_path / "AGENTS.md").write_text("Use the service layer", encoding="utf-8")
+    (memory_dir / "a.md").write_text("y" * 5000, encoding="utf-8")
+    (memory_dir / "b.md").write_text("Auth module needs cleanup", encoding="utf-8")
+
+    with caplog.at_level("WARNING"):
+        context = _build_ask_context(tmp_path)
+
+    assert "Use the service layer" in context
+    assert "Auth module needs cleanup" in context
+    # The leftover budget goes to the source with the highest priority.
+    assert "FIRST ROW" in context
+    assert "LAST ROW" not in context
+    assert "[truncated by RB_ASK_CONTEXT_MAX_CHARS]" in context
+    assert context.index("FIRST ROW") < context.index("Use the service layer")
+    assert "yyy" not in context
+    assert len(context) <= 2000 + len("\n\n") * 2
+    assert ".repobrain/structure.md" in caplog.text
+    assert ".repobrain/memory/a.md" in caplog.text
+
+
+def test_build_ask_context_reads_a_source_that_is_not_utf8(tmp_path: Path) -> None:
+    (tmp_path / "AGENTS.md").write_bytes("Règle: use the service layer".encode("latin-1"))
+
+    context = _build_ask_context(tmp_path)
+
+    assert "gle: use the service layer" in context
+
+
+def test_build_ask_context_is_complete_and_quiet_within_budget(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    (tmp_path / "CONTEXT.md").write_text("Use the service layer", encoding="utf-8")
+    (tmp_path / "AGENTS.md").write_text("Read the docs first", encoding="utf-8")
+    expected = (
+        "--- CONTEXT.md ---\nUse the service layer\n\n--- AGENTS.md ---\nRead the docs first"
+    )
+    # The separator between two sources is not part of the budget.
+    monkeypatch.setenv("RB_ASK_CONTEXT_MAX_CHARS", str(len(expected) - len("\n\n")))
+
+    with caplog.at_level("WARNING"):
+        assert _build_ask_context(tmp_path) == expected
+    assert not caplog.records
+
+
 def test_load_project_context_includes_conventions_and_registry(tmp_path: Path) -> None:
     """_load_project_context must surface project-wide docs to the agent-md path.
 
