@@ -17,13 +17,19 @@ _IMPORT_SINGLE_RE = re.compile(r'^\s*import\s+(?:[A-Za-z_][A-Za-z0-9_]*\s+)?(?:"
 _IMPORT_BLOCK_START_RE = re.compile(r"^\s*import\s*\(\s*(?://.*)?$")
 _IMPORT_BLOCK_END_RE = re.compile(r"^\s*\)\s*(?://.*)?$")
 _FUNC_RE = re.compile(
-    r"^func\s*(?:\((?P<receiver>[^)]+)\)\s*)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\(",
+    r"^func\s*(?:\((?P<receiver>[^)]+)\)\s*)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*[\[(]",
 )
 _TYPE_RE = re.compile(
     r"^type\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s+(?P<kind>struct|interface)\b",
 )
 _TYPE_FALLBACK_RE = re.compile(r"^type\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\b")
 _TYPE_BLOCK_START_RE = re.compile(r"^\s*type\s*\(")
+# The start of a type parameter without a comma: a name followed by a type, as in
+# "T any", "T []int", "T <-chan int" or "T *interface{}". An array length is an
+# expression instead: "3", "N", "N * 2", "len(x)". Like Go, read "T *C" as a product.
+_TYPE_PARAMETER_RE = re.compile(
+    r"\s*\w+(?:\s+\w|\s*\[[^\]]*\]\s*[\w*(\[]|\s*\[\s*\]|\s*<-|\s*\*\s*interface\b)"
+)
 
 # Comments and literals, whose brackets do not count, or one bracket.
 _GO_TOKEN_RE = re.compile(
@@ -162,7 +168,7 @@ class GoLanguageAdapter:
                 )
                 continue
 
-            type_match = _TYPE_RE.match(self._normalize_spaces(declaration))
+            type_match = _TYPE_RE.match(self._type_header(declaration))
             if type_match:
                 symbols.append(
                     SymbolDef(
@@ -359,12 +365,36 @@ class GoLanguageAdapter:
                 break
         return "\n".join(collected)
 
+    def _type_header(self, declaration: str) -> str:
+        """Return a type declaration without its comments and type parameters."""
+        header = self._normalize_spaces(self._blank_comments_and_literals(declaration))
+
+        start = header.find("[")
+        if start < 0 or not re.fullmatch(r"type\s+\w+\s*", header[:start]):
+            return header
+        depth = 0
+        has_comma = False
+        for end in range(start, len(header)):
+            char = header[end]
+            if char in "([{":
+                depth += 1
+            elif char in ")]}":
+                depth -= 1
+            elif char == "," and depth == 1:
+                has_comma = True
+            if depth == 0:
+                inner = header[start + 1 : end]
+                if has_comma or "~" in inner or _TYPE_PARAMETER_RE.match(inner):
+                    return self._normalize_spaces(f"{header[:start]} {header[end + 1 :]}")
+                return header  # An array or slice type.
+        return header
+
     def _receiver_type(self, receiver: str) -> str:
         """Extract the receiver type name from a Go method receiver."""
-        pieces = receiver.split()
+        # Cut the type parameters first: they can contain spaces, as in "c *Cache[K, V]".
+        pieces = receiver.split("[", 1)[0].split()
         type_part = pieces[-1] if pieces else receiver
-        normalized = type_part.lstrip("*")
-        return normalized.split("[", 1)[0]
+        return type_part.lstrip("*")
 
     def _package_identity(self, workspace: Path, abs_path: Path, rel_path: str) -> str:
         """Resolve the import-style package identity for a Go file."""
