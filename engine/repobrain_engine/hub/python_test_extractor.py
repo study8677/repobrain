@@ -24,7 +24,7 @@ class PythonTestEntry:
     scenario: str | None
 
 
-def extract_python_tests(source: str, path: str) -> list[PythonTestEntry]:
+def extract_python_tests(source: str | bytes, path: str) -> list[PythonTestEntry]:
     """Extract test index entries from Python source without executing it.
 
     ``path`` is preserved verbatim in every returned entry. When no test can be
@@ -57,7 +57,7 @@ def extract_python_tests(source: str, path: str) -> list[PythonTestEntry]:
 
 
 def extract_python_tests_from_file(file_path: str | Path, *, path: str | None = None) -> list[PythonTestEntry]:
-    """Extract test entries from a UTF-8 Python file.
+    """Extract test entries using the encoding declared in the Python source.
 
     ``path`` is the value to record in each entry and defaults to the POSIX form
     of ``file_path``. An unreadable file yields the same path-only entry as a
@@ -66,8 +66,8 @@ def extract_python_tests_from_file(file_path: str | Path, *, path: str | None = 
     file_path = Path(file_path)
     display_path = path if path is not None else file_path.as_posix()
     try:
-        source = file_path.read_text(encoding="utf-8-sig")
-    except (OSError, UnicodeDecodeError):
+        source = file_path.read_bytes()
+    except OSError:
         return [_unidentified(display_path)]
     return extract_python_tests(source, display_path)
 

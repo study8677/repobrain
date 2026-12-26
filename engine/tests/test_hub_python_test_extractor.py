@@ -86,6 +86,22 @@ def test_utf8_bom_preserves_test_metadata(tmp_path: Path) -> None:
     assert extract_python_tests_from_file(with_bom, path="tests/test_cart.py") == expected
 
 
+def test_source_encoding_declaration_preserves_scenario(tmp_path: Path) -> None:
+    source = tmp_path / "test_menu.py"
+    source.write_bytes(b'# coding: latin-1\ndef test_menu():\n    """Caf\xe9 menu."""\n')
+
+    assert extract_python_tests_from_file(source, path="test_menu.py") == [
+        PythonTestEntry("test_menu.py", "test_menu", "Café menu.")
+    ]
+
+
+def test_unknown_source_encoding_preserves_path(tmp_path: Path) -> None:
+    source = tmp_path / "test_menu.py"
+    source.write_bytes(b"# coding: no-such-encoding\ndef test_menu(): pass\n")
+
+    assert extract_python_tests_from_file(source, path="test_menu.py") == [PythonTestEntry("test_menu.py", None, None)]
+
+
 def test_invalid_utf8_preserves_path(tmp_path: Path) -> None:
     malformed = tmp_path / "test_bad_encoding.py"
     malformed.write_bytes(b"\xff\xfe\x00def test_cart():\n    pass\n")
