@@ -17,3 +17,51 @@ build source-linked knowledge. Then `rb context "How does checkout work?"`
 retrieves a local `context.v2` response. Add `--project shop.json` to both
 commands for a trusted project. `rb ask "..." --project shop.json` explicitly
 sends selected evidence to the invoking workspace's model.
+
+## Living rules and pitfalls
+
+Run `rb init . --dry-run` to see which files would change. Remove `--dry-run`
+to install or update the managed instructions for Codex, Claude Code, Cursor,
+Windsurf and Cline. Keep custom instructions outside the RepoBrain markers.
+Even `--force` preserves that text. It resets other templates.
+
+With the engine installed, preview changes before recording them.
+
+```bash
+rb log-pitfall --title "Duplicate refund" --symptom "Retry pays twice" \
+  --root-cause "Missing idempotency check" --rule "Validate the request key" \
+  --anchor src/refunds.py --dry-run --json
+rb log-decision "Store amounts in cents" "Avoid rounding errors" --dry-run
+rb check-guardrails
+rb doctor
+rb migrate --dry-run
+rb migrate
+```
+
+Use an existing file for the anchor. The log commands validate anchors even
+in previews. Automatic matching combines normalized words, CJK bigrams,
+character trigrams and compatible source locations. Use a stable `--id` to
+identify a specific record. Inspect `match_score` and `match_reason` in the
+pitfall output to see why it matched.
+
+Confidence starts at 0.65, rises to 0.85 on recurrence, then to 0.95 and 1.0.
+It halves every 90 days since the last observation or decision update.
+Engine callers can set `half_life_days`. Drift retains 40% of the decayed
+score. Expired entries score zero. Automatic promotion requires two
+observations, fresh sources and at least 0.75 confidence. An explicit
+guardrail can graduate on the first fresh report. Review changed source
+before accepting it with the engine's `rebaseline_anchors` function.
+
+`rb doctor` reports store and host issues offline. The single-workspace
+MCP tool `diagnose_living_knowledge` returns structured diagnostics.
+Both MCP recording tools accept `dry_run=true` for a read-only preview.
+Guardrail patterns are limited to 1,000 characters and globs to 4,096.
+`rb check-guardrails` stops with an error for unsafe repetitions,
+backreferences or searches exceeding 50 ms per line. Use `rb doctor` to
+identify patterns that need revision. A living knowledge file must be
+a regular file of at most 10,000,000 bytes. Doctor reports truncated
+results after 100 errors per file or 10,000 duplicate comparisons.
+Repair invalid records before migrating.
+Schema v1 remains readable. Migration and writes that upgrade legacy files
+first save timestamped originals in `.repobrain/backups/`. Each file is
+replaced atomically. Repeating a completed migration creates no backups.

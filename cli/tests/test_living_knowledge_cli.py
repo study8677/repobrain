@@ -100,7 +100,7 @@ def test_log_pitfall_first_hit_and_second_hit_auto_graduation(tmp_path: Path) ->
     guardrails_payload = json.loads(
         (tmp_path / ".repobrain" / "guardrails.json").read_text(encoding="utf-8")
     )
-    assert guardrails_payload["schema_version"] == 1
+    assert guardrails_payload["schema_version"] == 2
     assert len(guardrails_payload["guardrails"]) == 1
     assert guardrails_payload["guardrails"][0]["forbidden_regex"] == r"os\.system\("
 

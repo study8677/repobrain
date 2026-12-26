@@ -129,7 +129,6 @@ def test_init_expands_home_relative_and_absolute_target(tmp_path: Path, monkeypa
     monkeypatch.setenv("HOME", str(fake_home))
     monkeypatch.setenv("USERPROFILE", str(fake_home))
     monkeypatch.setattr("rb_cli.cli._get_templates_dir", lambda: templates)
-    monkeypatch.setattr("rb_cli.cli.time.sleep", lambda _: None)
     monkeypatch.chdir(fake_cwd)
 
     for raw, root in [
@@ -156,7 +155,6 @@ def test_init_keeps_customized_files_of_a_home_relative_target(tmp_path: Path, m
     monkeypatch.setenv("HOME", str(fake_home))
     monkeypatch.setenv("USERPROFILE", str(fake_home))
     monkeypatch.setattr("rb_cli.cli._get_templates_dir", lambda: templates)
-    monkeypatch.setattr("rb_cli.cli.time.sleep", lambda _: None)
     monkeypatch.chdir(fake_cwd)
 
     result = runner.invoke(app, ["init", "~/demo"])

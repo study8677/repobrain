@@ -14,7 +14,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-import time
 from importlib import resources as importlib_resources
 from importlib.util import find_spec
 from pathlib import Path
@@ -30,6 +29,7 @@ from rb_cli.doctor_provider import (
     load_workspace_env as _load_workspace_env,
     provider_routes,
 )
+from rb_cli.host_adapters import check_host_adapters, plan_init
 from rb_cli.reader import append_to_memory
 from rich.panel import Panel
 from rich.text import Text
@@ -65,32 +65,6 @@ def _get_templates_dir() -> Path:
     templates = pkg_root / "templates"
     # importlib.resources may return a Traversable; resolve to a real Path.
     return Path(str(templates))
-
-
-def _copy_tree(src: Path, dst: Path, force: bool = False) -> list[str]:
-    """Recursively copy *src* into *dst*, preserving dotfiles.
-
-    Args:
-        src: Source directory to copy from.
-        dst: Destination directory to copy into.
-        force: If True, overwrite existing files.
-
-    Returns relative paths of copied files, excluding preserved existing files.
-    """
-    created: list[str] = []
-    for item in sorted(src.rglob("*")):
-        if item.name == "__pycache__":
-            continue
-        relative = item.relative_to(src)
-        target = dst / relative
-        if item.is_dir():
-            target.mkdir(parents=True, exist_ok=True)
-        else:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if force or not target.exists():
-                shutil.copy2(item, target)
-                created.append(str(relative))
-    return created
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]  # cli/src/rb_cli/cli.py → repo root
@@ -380,61 +354,63 @@ def init_cmd(
         False,
         "--force",
         "-f",
-        help="Overwrite existing files instead of skipping them.",
+        help="Overwrite unmanaged templates. Host customizations outside managed blocks are preserved.",
+    ),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview file changes without writing."),
+    json_output: bool = typer.Option(
+        False, "--json", help="List template actions as JSON.",
     ),
 ) -> None:
     """Inject RepoBrain context files into TARGET_DIR."""
 
-    target = Path(target_dir).expanduser().resolve()
+    target = Path(target_dir).expanduser()
+    if target.is_symlink():
+        _emit_cli_error(f"Refusing symlink at {target}", json_output=json_output, exit_code=1)
+    target = target.resolve()
 
     # ── Pre-flight checks ───────────────────────────────────────────
     if target.exists() and not target.is_dir():
+        if json_output:
+            _emit_cli_error(f"Target is not a directory: {target}", json_output=True, exit_code=1)
         console.print(
             Text.assemble(("✗", "bold red"), f" Target is not a directory: {target}"),
             soft_wrap=True,
         )
         raise typer.Exit(code=1)
-    if not target.exists():
-        target.mkdir(parents=True, exist_ok=True)
-        console.print(f"[dim]Created directory [bold]{target}[/bold][/dim]")
-
     templates = _get_templates_dir()
-    if not templates.exists():
-        console.print(
-            "[bold red]✗[/bold red] Templates directory not found. "
-            "Is the package installed correctly?",
-        )
-        raise typer.Exit(code=1)
+    if not templates.is_dir():
+        _emit_cli_error("Templates directory not found. Check the CLI installation.",
+                        json_output=json_output, exit_code=1)
 
-    # ── Copy templates with spinner ─────────────────────────────────
-    with console.status(
-        "[cyan]⚛  Injecting RepoBrain context files…[/cyan]",
-        spinner="dots",
-    ):
-        created = _copy_tree(templates, target, force=force)
-        # let the user enjoy the spinner for a beat
-        time.sleep(0.6)
+    try:
+        changes = plan_init(templates, target, force=force)
+        actions = {c.path.relative_to(target).as_posix(): c.action for c in changes}
+        if not dry_run:
+            for change in changes:
+                change.apply()
+    except (OSError, ValueError) as exc:
+        _emit_cli_error(str(exc), json_output=json_output, exit_code=1)
 
-    # ── Create artifacts scaffold ───────────────────────────────────
-    with console.status(
-        "[magenta]📂  Scaffolding artifacts directory…[/magenta]",
-        spinner="dots",
-    ):
-        (target / "artifacts" / "logs").mkdir(parents=True, exist_ok=True)
-        (target / "artifacts" / ".gitkeep").touch()
-        (target / "artifacts" / "logs" / ".gitkeep").touch()
-        time.sleep(0.3)
+    if json_output:
+        typer.echo(json.dumps({"dry_run": dry_run, "files": actions}, indent=2))
+        return
+    if dry_run:
+        typer.echo("Dry run (no files written)")
+        for name, action in actions.items():
+            typer.echo(f"{action:9}  {name}")
+        return
 
     # ── Success panel ───────────────────────────────────────────────
     tree = Tree(f"[bold green]{target.name}/[/bold green]")
-    for path_str in created:
-        tree.add(f"[dim]{path_str}[/dim]")
+    for path_str, action in actions.items():
+        if action != "unchanged" and not path_str.startswith("artifacts/"):
+            tree.add(Text(f"{action} {path_str}", style="dim"))
     artifacts_node = tree.add("[bold green]artifacts/[/bold green]")
     artifacts_node.add("[dim]logs/[/dim]")
 
     console.print()
     if not force:
-        console.print("[dim]Existing template files are preserved; use --force to overwrite them.[/dim]")
+        console.print("[dim]Custom text is preserved. Use --force to reset unmanaged templates.[/dim]")
     console.print(tree)
     console.print()
 
@@ -599,6 +575,60 @@ def refresh_cmd(
     raise typer.Exit(code=code)
 
 
+def _doctor_living(workspace: Path, engine_ok: bool) -> bool:
+    """Print advisory adapter issues and block on corrupt knowledge stores."""
+    templates = _get_templates_dir()
+    problems = check_host_adapters(templates)
+    if problems:
+        _doctor_print(f"✗ Bundled host adapters: {problems}")
+    else:
+        issues = check_host_adapters(workspace, canonical_dir=templates)
+        if issues:
+            detail = ", ".join(f"{name} ({issue})" for name, issue in issues.items())
+            _doctor_print(f"⚠ Host adapters: {detail}. Run rb init to synchronize.")
+        else:
+            _doctor_print("✓ Host adapters: managed commands are consistent")
+    if not engine_ok or find_spec("repobrain_engine") is None:
+        _doctor_print("⚠ Living knowledge: engine module unavailable")
+        return bool(problems)
+    try:
+        report = _import_living_knowledge().diagnose_living_knowledge(workspace)
+    except (RuntimeError, OSError, ValueError) as exc:
+        _doctor_print(f"✗ Living knowledge: {_redact_cli_error(str(exc))}")
+        return True
+    status = report["status"]
+    prefix = {"ok": "✓", "warning": "⚠", "error": "✗"}[status]
+    presence = "present" if report["store_present"] else "absent"
+    _doctor_print(f"{prefix} Living knowledge: {status}, store {presence}, schema v{report['schema_version']}")
+    for name, info in report["files"].items():
+        if info.get("migration_needed"):
+            _doctor_print(f"⚠ {name}: migration needed. Preview with rb migrate --dry-run")
+        if info.get("errors_truncated"):
+            _doctor_print(f"⚠ {name}: diagnostic error limit reached, results truncated")
+        for error in info["errors"]:
+            _doctor_print(f"✗ {name}: {error['message']}")
+    if report["store_present"]:
+        if report["legacy"]["rules_present"] and not report["files"]["rules.md"]["nonempty"]:
+            _doctor_print("⚠ rules.md is empty or unreadable")
+        counts = ", ".join(f"{key}={value}" for key, value in report["freshness"].items())
+        _doctor_print(f"Freshness: {counts}, low confidence={len(report['low_confidence'])}, "
+                      f"decayed={len(report['decayed'])}")
+        for skew in report.get("clock_skew", []):
+            _doctor_print(f"⚠ {skew['file']} {skew['id']}: future timestamps {', '.join(skew['fields'])}")
+        if report.get("duplicate_checks_truncated"):
+            _doctor_print("⚠ Near duplicate comparisons truncated")
+        for pair in report["near_duplicates"]:
+            _doctor_print(f"⚠ Near duplicates: {', '.join(pair['ids'])} ({pair['match_score']})")
+        for check in report["guardrail_regex_checks"]:
+            if check["warning"]:
+                _doctor_print(f"⚠ Guardrail {check['id']}: {check['warning']}")
+        legacy = report["legacy"]
+        _doctor_print(f"Legacy alignment: rules.md present={legacy['rules_present']}, "
+                      f"decisions/log.md matched={legacy['matched']}, "
+                      f"legacy only={len(legacy['legacy_only'])}, structured only={len(legacy['structured_only'])}")
+    return bool(problems) or status == "error"
+
+
 @app.command("doctor")
 def doctor_cmd(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
@@ -649,6 +679,7 @@ def doctor_cmd(
         knowledge_prefix, knowledge_detail = "⚠", f"validation failed ({type(exc).__name__})"
     _doctor_print(f"{knowledge_prefix} Knowledge base health: {knowledge_detail}")
 
+    blocking = _doctor_living(workspace_path, engine_ok) or blocking
     _doctor_print(f"✓ Log location: rb-mcp diagnostic log: {_mcp_log_path()}")
 
     raise typer.Exit(code=1 if blocking else 0)
@@ -712,6 +743,22 @@ def _split_csv_options(values: list[str] | None) -> list[str]:
     return items
 
 
+@app.command("migrate")
+def migrate_cmd(
+    workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Validate and preview without writing."),
+    json_output: bool = typer.Option(False, "--json", help="Emit the migration plan as JSON."),
+) -> None:
+    """Upgrade living knowledge stores with timestamped pre-migration backups."""
+    try:
+        result = _import_living_knowledge().migrate_living_knowledge(workspace, dry_run=dry_run)
+    except (RuntimeError, ValueError, OSError) as exc:
+        _emit_cli_error(str(exc), json_output=json_output, exit_code=1)
+    if not json_output:
+        typer.echo("Dry run (no files written)" if dry_run else "Migration complete")
+    typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+
+
 @app.command("log-decision")
 def log_decision_cmd(
     decision: str = typer.Argument(..., help="The decision made."),
@@ -748,6 +795,7 @@ def log_decision_cmd(
         help="Optional stable decision identifier.",
     ),
     workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview the verified record without writing."),
     json_output: bool = typer.Option(
         False,
         "--json",
@@ -777,6 +825,7 @@ def log_decision_cmd(
     try:
         result = lk.record_decision(
             workspace_path,
+            dry_run=dry_run,
             decision=decision,
             rationale=rationale,
             title=title,
@@ -794,7 +843,9 @@ def log_decision_cmd(
     except OSError as exc:
         _emit_cli_error(str(exc), json_output=json_output, exit_code=1)
 
-    if json_output:
+    if dry_run and not json_output:
+        typer.echo("Dry run (no files written)")
+    if json_output or dry_run:
         typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
         return
 
@@ -889,13 +940,14 @@ def log_pitfall_cmd(
         help="Optional custom message shown when the guardrail triggers.",
     ),
     workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview the verified record without writing."),
     json_output: bool = typer.Option(
         False,
         "--json",
         help="Emit the recorded pitfall and recording metadata as JSON.",
     ),
 ) -> None:
-    """Record a recurring pitfall in .repobrain/pitfalls.jsonl (auto-graduates to guardrails.json on 2nd hit)."""
+    """Record a recurring pitfall in .repobrain/pitfalls.jsonl (fresh, confident recurrences graduate to guardrails.json)."""
     for label, value in (
         ("Title", title),
         ("Symptom", symptom),
@@ -917,6 +969,7 @@ def log_pitfall_cmd(
     try:
         result = lk.record_pitfall(
             workspace_path,
+            dry_run=dry_run,
             title=title,
             symptom=symptom,
             prevention_rule=prevention_rule,
@@ -939,7 +992,9 @@ def log_pitfall_cmd(
     except OSError as exc:
         _emit_cli_error(str(exc), json_output=json_output, exit_code=1)
 
-    if json_output:
+    if dry_run and not json_output:
+        typer.echo("Dry run (no files written)")
+    if json_output or dry_run:
         typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
         return
 
@@ -949,7 +1004,8 @@ def log_pitfall_cmd(
             (
                 f"Logged pitfall {result['id']} "
                 f"(action: {recording['action']}, status: {result['status']}, "
-                f"recurrence_count: {result['recurrence_count']}) "
+                f"recurrence_count: {result['recurrence_count']}, confidence: {result['confidence']}, "
+                f"promotion: {result['promotion_reason']}) "
                 f"to {result['source']}",
                 "green",
             )

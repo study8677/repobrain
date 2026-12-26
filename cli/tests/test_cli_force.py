@@ -24,7 +24,6 @@ def test_init_reports_only_copied_templates(tmp_path: Path, monkeypatch, force: 
     target.mkdir()
     (target / "custom.txt").write_text("my customization", encoding="utf-8")
     monkeypatch.setattr(cli, "_get_templates_dir", lambda: templates)
-    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
 
     args = ["init", str(target)]
     if force:
@@ -133,7 +132,6 @@ def test_init_next_step_cd_is_one_shell_argument(
     # Wide enough that the panel does not wrap the path.
     monkeypatch.setenv("TERM", "xterm")
     monkeypatch.setattr(cli, "console", Console(width=1000, color_system=None))
-    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
     target = tmp_path / name
 
     result = runner.invoke(app, ["init", str(target)])
