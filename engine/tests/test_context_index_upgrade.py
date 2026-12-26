@@ -107,3 +107,34 @@ def test_context_index_reextracts_python_path_kwarg_from_v6(tmp_path, commit_wor
     rebuilt = context_index.build_context_index(api, snapshot["file_hashes"], snapshot)
     assert rebuilt["version"] > 6
     assert [r["key"] for r in rebuilt["records"]["routes.py"]] == ["POST /v1/shop"]
+
+
+def test_context_index_reextracts_bom_prefixed_python_owner_from_v9(tmp_path, commit_workspace):
+    api = tmp_path / "api"
+    api.mkdir()
+    body = "def load_orders():\n    return requests.get('/orders')\n"
+    (api / "main.py").write_bytes(b"\xef\xbb\xbf" + body.encode("utf-8"))
+    commit_workspace(api)
+
+    assert not refresh_project([api], scan_only=True)["partial"]
+    path = knowledge_root(api) / "snapshot.json"
+    snapshot = json.loads(path.read_text(encoding="utf-8"))
+    cache = snapshot["context_index"]
+    cache["version"] = 9
+    # v9 read the BOM as source text, so the Python owner was never attached.
+    cache["records"]["main.py"] = context_index.extract_relations(
+        "main.py", "\ufeff" + body
+    )
+    atomic_write_json(path, snapshot)
+    before = path.read_bytes()
+
+    result = query_context(api, anchors=["/orders"], impact=True)
+    assert not result["partial"]
+    assert any(item.get("contract") == "GET /orders" for item in result["evidence"])
+    assert path.read_bytes() == before
+    rebuilt = context_index.build_context_index(api, snapshot["file_hashes"], snapshot)
+    assert rebuilt["version"] > 9
+    assert rebuilt["records"]["main.py"] == context_index.extract_relations(
+        "main.py", body
+    )
+    assert rebuilt["records"]["main.py"][0]["owner"] == 1
