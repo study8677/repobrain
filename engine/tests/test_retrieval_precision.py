@@ -51,3 +51,33 @@ def test_same_name_candidates_do_not_short_circuit_answer(tmp_path):
     for repo in ("web", "other"):
         atomic_write_text(tmp_path / repo / "main.py", "def refund_order(): pass\n")
     assert ask_retrieval._build_retrieval_semantic_answer(tmp_path, "refund_order") is None
+
+
+@pytest.mark.parametrize(
+    ("source", "end"),
+    [
+        ("sync_order() {\n  true\n}\n", 4),
+        ("sync_order()\n{\n  true\n}\n", 5),
+        ("function sync_order {\n  true\n}\n", 4),
+        ("function sync_order\n# Sends one order.\n{\n  true\n}\n", 6),
+        ("function sync_order() { true; }\n", 2),
+    ],
+    ids=["same-line", "next-line", "keyword", "keyword-next-line", "one-line"],
+)
+def test_shell_functions_are_found_in_each_common_form(tmp_path, source, end):
+    atomic_write_text(tmp_path / "func.sh", f"#!/bin/bash\n{source}sync_order now\n")
+    (found,) = ask_retrieval._find_shell_function_defs(tmp_path, ["sync_order"])
+    assert (found["start"], found["end"]) == (2, end)
+    assert ask_retrieval._find_shell_call_sites(tmp_path, "sync_order") == [f"func.sh:{end + 1}: sync_order now"]
+
+
+@pytest.mark.parametrize("shebang", ["#!/bin/bash", "#!/bin/sh", "#!/usr/bin/env bash", "#!/usr/bin/env -S bash -e"])
+def test_shell_scripts_without_an_extension_are_searched(tmp_path, shebang):
+    atomic_write_text(tmp_path / "deploy", f"{shebang}\nsync_order() {{ true; }}\n")
+    atomic_write_text(tmp_path / "other", "#!/usr/bin/env python3\nsync_order() { true; }\n")
+    assert [m["file"] for m in ask_retrieval._find_shell_function_defs(tmp_path, ["sync_order"])] == ["deploy"]
+
+
+def test_calls_are_not_reported_as_shell_functions(tmp_path):
+    atomic_write_text(tmp_path / "func.sh", "sync_order\nfunction_name=sync_order\necho sync_order() text\n")
+    assert ask_retrieval._find_shell_function_defs(tmp_path, ["sync_order", "function_name"]) == []

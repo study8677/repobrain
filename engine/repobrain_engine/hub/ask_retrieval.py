@@ -15,6 +15,13 @@ from repobrain_engine.hub._constants import SKIP_DIRS
 from repobrain_engine.hub.storage import knowledge_root
 from repobrain_engine.hub.working_context import current_working_context
 
+_SHELL_SHEBANG = re.compile(r"#!\s*\S*/(?:env\s+(?:-S\s+)?)?(?:ba|da|k|z)?sh\b")
+# `name() {`, `function name {` and `function name() {`; the brace may be on a later line.
+_SHELL_FUNCTION_DEF = re.compile(
+    r"^\s*(?:function\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(\s*\))?|([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\))"
+    r"\s*(\{|$|#)"
+)
+
 
 def _iter_python_files(workspace: Path) -> list[Path]:
     """Collect python files under workspace with lightweight skip rules."""
@@ -42,7 +49,7 @@ def _iter_shell_files(workspace: Path) -> list[Path]:
             if fname in {"Dockerfile", "Makefile"}:
                 continue
             try:
-                if p.is_file() and p.read_text(encoding="utf-8", errors="ignore").startswith("#!/usr/bin/env bash"):
+                if p.is_file() and _SHELL_SHEBANG.match(p.read_text(encoding="utf-8", errors="ignore")):
                     files.append(p)
             except OSError:
                 continue
@@ -136,13 +143,29 @@ def _find_call_sites(workspace: Path, func_name: str, limit: int = 12) -> list[s
     return calls
 
 
+def _match_shell_function_def(lines: list[str], index: int) -> tuple[str, int] | None:
+    """Return the function defined on a line and the index of the line that opens its body."""
+    match = _SHELL_FUNCTION_DEF.match(lines[index])
+    if not match:
+        return None
+    name = match.group(1) or match.group(2)
+    if match.group(3) == "{":
+        return name, index
+    for body in range(index + 1, len(lines)):
+        stripped = lines[body].strip()
+        if stripped.startswith("{"):
+            return name, body
+        if stripped and not stripped.startswith("#"):
+            break
+    return None
+
+
 def _find_shell_function_defs(workspace: Path, identifiers: list[str]) -> list[dict[str, object]]:
     """Find shell function definitions matching identifiers."""
     if not identifiers:
         return []
     targets = {x.lower() for x in identifiers}
     matches: list[dict[str, object]] = []
-    def_pattern = re.compile(r"^\s*(?:function\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(\)\s*\{")
 
     for fpath in _iter_shell_files(workspace):
         try:
@@ -153,20 +176,19 @@ def _find_shell_function_defs(workspace: Path, identifiers: list[str]) -> list[d
 
         i = 0
         while i < len(lines):
-            line = lines[i]
-            m = def_pattern.match(line)
+            m = _match_shell_function_def(lines, i)
             if not m:
                 i += 1
                 continue
 
-            name = m.group(1)
+            name, body = m
             if name.lower() not in targets:
                 i += 1
                 continue
 
             start = i + 1
-            brace_balance = line.count("{") - line.count("}")
-            j = i + 1
+            brace_balance = lines[body].count("{") - lines[body].count("}")
+            j = body + 1
             while j < len(lines) and brace_balance > 0:
                 brace_balance += lines[j].count("{") - lines[j].count("}")
                 j += 1
@@ -190,7 +212,6 @@ def _find_shell_function_defs(workspace: Path, identifiers: list[str]) -> list[d
 def _find_shell_call_sites(workspace: Path, func_name: str, limit: int = 12) -> list[str]:
     """Find shell call sites for a function name."""
     call_pattern = re.compile(rf"\b{re.escape(func_name)}\b")
-    def_pattern = re.compile(r"^\s*(?:function\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(\)\s*\{")
     calls: list[str] = []
     for fpath in _iter_shell_files(workspace):
         try:
@@ -201,7 +222,7 @@ def _find_shell_call_sites(workspace: Path, func_name: str, limit: int = 12) -> 
         for i, line in enumerate(lines, start=1):
             if not call_pattern.search(line):
                 continue
-            if def_pattern.match(line):
+            if _match_shell_function_def(lines, i - 1):
                 continue
             stripped = line.strip()
             if not stripped or stripped.startswith("#"):
