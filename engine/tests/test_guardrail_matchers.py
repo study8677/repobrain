@@ -1,9 +1,15 @@
 """Regression cases for executable matchers and prose-only recurrences."""
 
 import json
+import re
 
 import pytest
 from repobrain_engine.hub import living_knowledge as lk
+from repobrain_engine.hub._guardrail_matchers import (
+    Source,
+    match_call_universal,
+    match_regex,
+)
 from repobrain_engine.hub.storage import atomic_write_json, atomic_write_text
 
 
@@ -170,3 +176,131 @@ def test_legacy_pitfall_call_prefix_checks_aliases_but_manual_regex_stays_litera
     atomic_write_text(tmp_path / "app.py", "# round()\nnearest = round; nearest(x)\n")
     violation, = lk.check_guardrails(tmp_path)["violations"]
     assert violation["matcher"] == "ast_call" and violation["line"] == 2
+
+
+@pytest.mark.parametrize(("path", "trivia"), [
+    ("code.py", '"""round()"""\n# round()'),
+    ("code.js", '`round() ${round()}`\n// round()'),
+    ("code.ts", '/* round() */\n"round()"'),
+    ("code.tsx", "<p title='round()'>{/* round() */}</p>"),
+    ("code.go", "`round()\nround()`"),
+    ("code.rs", 'r#"round("foo")"# // round()'),
+    ("code.java", '"""round()\nround()"""'),
+    ("code.cpp", 'R"tag(round("x"))tag" /* round() */'),
+    ("code.cs", '@"round(""x"")" // round()'),
+    ("code.rb", "'round()' # round()"),
+    ("code.php", "<?php /* round() */ # round()"),
+    ("code.sql", "'round()' -- round()"),
+    ("code.sh", "echo 'round()' # round()"),
+    ("code.lua", "--[[ round()\nround() ]]"),
+    ("code.ps1", "<# round()\nround() #>"),
+    ("code.asm", 'db "round()" ; round()'),
+    ("code.html", '<!-- round() --><script>"round()"</script>'),
+    ("code.vue", '<script setup lang="ts">/* round() */</script><style>/* round() */</style>'),
+    ("code.xyz", '# round()\n// round()\n/* round() */ "round()"'),
+])
+def test_both_helpers_ignore_trivia_and_find_multiline_calls(path, trivia):
+    line = trivia.count("\n") + 2
+    source = trivia + "\r\nMath.round\r\n(x)"
+    hits = match_call_universal(source, path, "round")
+    assert hits == [{"line": line, "column": 6, "actual_backend": "universal_lexer"}]
+    pattern = r"\bround\s*\("
+    assert match_regex(source, path, pattern) == [{"line": line, "column": 6, "actual_backend": "regex"}]
+    raw = match_regex(source, path, pattern, strip_trivia=False)
+    assert len(raw) == source.count("round")
+    assert all(hit["actual_backend"] == "regex" for hit in raw)
+
+
+@pytest.mark.parametrize(("path", "definition"), [
+    ("code.py", "async def round(x): return x"),
+    ("code.rb", "def self.round(x)\n  x\nend"),
+    ("code.js", "export function /* name */ round(x) {}"),
+    ("code.js", "function* round(x) {}"),
+    ("code.ts", "class A { round(x: number): number { return x } }"),
+    ("code.jsx", "const obj = { round(x) { return x; } };"),
+    ("code.go", "func round(x int) int { return x }"),
+    ("code.go", "func (m Math) round(x int) int { return x }"),
+    ("code.rs", "pub fn round(x: i32) -> i32 { x }"),
+    ("code.kt", "fun round(x: Int) = x"),
+    ("code.java", "public static double round(double x) { return x; }"),
+    ("code.cpp", "double round(double);"),
+    ("code.cs", "public decimal round(decimal x) => x;"),
+    ("code.php", "function &round($x) { return $x; }"),
+    ("code.sql", "CREATE FUNCTION round(value int) RETURNS int"),
+    ("code.xyz", "fn round(x)"),
+])
+def test_definitions_are_not_calls(path, definition):
+    source = definition + "\nround(x)"
+    hits = match_call_universal(source, path, "round")
+    assert [hit["line"] for hit in hits] == [source.count("\n") + 1]
+
+
+def test_qualified_symbols_boundaries_and_same_line_occurrences():
+    source = (
+        "surround(x); $round(x); roundUp(x); MathXround(x); OtherMath.round(x);\r"
+        "Math /* comment */ . round(x); Math?.round?.(y); Math::round(z);\n"
+        "if round(x) { return round(y); }"
+    )
+    hits = match_call_universal(source, "code.xyz", "Math.round")
+    assert [hit["line"] for hit in hits] == [2, 2, 2]
+    hits = match_call_universal(source, "code.xyz", "round")
+    assert [hit["line"] for hit in hits] == [1, 2, 2, 2, 3, 3]
+    assert all(hit["actual_backend"] == "universal_lexer" for hit in hits)
+
+
+def test_qualified_call_before_a_block_is_not_a_method_definition():
+    code = "if functions.round(x) { return true }"
+    assert match_call_universal(code, "code.go", "round") == [
+        {"line": 1, "column": 14, "actual_backend": "universal_lexer"}
+    ]
+
+
+def test_python_ast_enhances_calls_without_duplicate_lexical_hits():
+    source = (
+        "from builtins import round as r\n"
+        "nearest = round; nearest(x)\n"
+        "π = r(x); round(y)\n"
+        "def scoped(nearest): return nearest(x)\n"
+        "value = (builtins.round\n(x))\n"
+        "round\n(x)\n"
+    )
+    assert match_call_universal(source, "code.PY", "round") == [
+        {"line": 2, "column": 18, "actual_backend": "python_ast"},
+        {"line": 3, "column": 5, "actual_backend": "python_ast"},
+        {"line": 3, "column": 11, "actual_backend": "python_ast"},
+        {"line": 5, "column": 10, "actual_backend": "python_ast"},
+        {"line": 7, "column": 1, "actual_backend": "universal_lexer"},
+    ]
+
+
+def test_partial_python_and_non_python_do_not_claim_ast_results():
+    source = "nearest = round; nearest(x)\nround("
+    for path in ("code.py", "code.xyz"):
+        assert match_call_universal(source, path, "round") == [
+            {"line": 2, "column": 1, "actual_backend": "universal_lexer"}
+        ]
+    assert match_call_universal("nearest = round; nearest(x)", "code.xyz", "round") == []
+
+
+def test_python_aliases_inside_templates_stay_masked():
+    source = 'nearest = round\nlabel = f"{nearest(x)} {round(y)}"\nnearest(z)'
+    assert match_call_universal(source, "code.py", "round") == [
+        {"line": 3, "column": 1, "actual_backend": "python_ast"}
+    ]
+
+
+def test_regex_accepts_compiled_patterns_and_surfaces_invalid_rules():
+    pattern = re.compile(r"round\(", re.IGNORECASE)
+    assert match_regex("# ROUND()\nROUND()", "code.sh", pattern) == [
+        {"line": 2, "column": 1, "actual_backend": "regex"}
+    ]
+    with pytest.raises(lk.timed_regex.error):
+        match_regex("round()", "code.xyz", "[")
+    with pytest.raises(ValueError):
+        match_call_universal("round()", "code.xyz", "")
+
+
+def test_source_code_lines_share_the_sanitizer_and_preserve_line_lengths():
+    source = Source("code.xyz", b'"round()" /* round()\r\n*/round()\r\n')
+    assert source.code_lines == [" " * len(source.lines[0]), "  round()"]
+    assert source.lines == ['"round()" /* round()', "*/round()"]

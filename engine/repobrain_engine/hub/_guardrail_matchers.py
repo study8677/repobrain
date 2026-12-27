@@ -5,17 +5,15 @@ import ast
 import io
 import re
 import tokenize
+from bisect import bisect_right
 from functools import cached_property
 from pathlib import PurePosixPath
 
-PYTHON_SUFFIXES = {".py", ".pyi", ".pyw"}
-_SLASH_COMMENTS = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".go"}
+import regex as timed_regex
 
-# Consume quoted text before looking for comment delimiters inside it.
-_SLASH_TOKENS = re.compile(
-    r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|(?P<comment>//[^\n]*|/\*.*?(?:\*/|\Z))""",
-    re.DOTALL,
-)
+from ._universal_lexer import PYTHON_SUFFIXES, strip_comments_and_strings
+
+_NEWLINE = re.compile(r"\r\n?|\n")
 
 
 class _Calls(ast.NodeVisitor):
@@ -23,7 +21,7 @@ class _Calls(ast.NodeVisitor):
 
     def __init__(self) -> None:
         self.aliases: dict[str, str] = {}
-        self.calls: list[tuple[int, str]] = []
+        self.calls: list[tuple[ast.Call, str]] = []
 
     def _name(self, node: ast.expr) -> str:
         if isinstance(node, ast.Name):
@@ -35,7 +33,7 @@ class _Calls(ast.NodeVisitor):
 
     def visit_Call(self, node: ast.Call) -> None:
         if name := self._name(node.func):
-            self.calls.append((node.lineno, name))
+            self.calls.append((node, name))
         self.generic_visit(node)
 
     def visit_Import(self, node: ast.Import) -> None:
@@ -110,7 +108,7 @@ class Source:
     def calls(self) -> list[tuple[int, str]]:
         visitor = _Calls()
         visitor.visit(ast.parse(self.text, filename=self.path))
-        return visitor.calls
+        return [(node.lineno, name) for node, name in visitor.calls]
 
     def call_lines(self, forbidden: list[str]) -> set[int]:
         suffixes = tuple("." + name for name in forbidden)
@@ -118,18 +116,113 @@ class Source:
 
     @cached_property
     def code_lines(self) -> list[str]:
-        if self.suffix in PYTHON_SUFFIXES:
-            lines = self.lines.copy()
-            for token in tokenize.generate_tokens(io.StringIO(self.text).readline):
-                if token.type == tokenize.COMMENT:
-                    row, column = token.start
-                    lines[row - 1] = lines[row - 1][:column]
-            return lines
-        if self.suffix in _SLASH_COMMENTS:
-            def strip(match: re.Match[str]) -> str:
-                if match["comment"] is None:
-                    return match[0]
-                return " " + "\n" * match[0].count("\n")
+        code = strip_comments_and_strings(self.text, self.path)
+        return code.split("\n")[:len(self.lines)]
 
-            return _SLASH_TOKENS.sub(strip, self.text).split("\n")[:len(self.lines)]
-        return self.lines
+
+def _line_starts(source: str) -> list[int]:
+    return [0, *(m.end() for m in _NEWLINE.finditer(source))]
+
+
+def _hit(starts: list[int], offset: int, backend: str) -> dict:
+    line = bisect_right(starts, offset)
+    return {"line": line, "column": offset - starts[line - 1] + 1, "actual_backend": backend}
+
+
+def match_regex(
+    source: str,
+    path: str,
+    pattern: str | re.Pattern[str] | timed_regex.Pattern,
+    *,
+    strip_trivia: bool = True,
+) -> list[dict]:
+    """Return one-based match locations. Preserve the guardrail regex time limit."""
+    code = strip_comments_and_strings(source, path) if strip_trivia else source
+    if isinstance(pattern, re.Pattern):
+        pattern = timed_regex.compile(pattern.pattern, pattern.flags)
+    elif isinstance(pattern, str):
+        pattern = timed_regex.compile(pattern, timed_regex.VERSION0 | timed_regex.MULTILINE)
+    starts = _line_starts(source)
+    return [_hit(starts, match.start(), "regex") for match in pattern.finditer(code, timeout=0.05)]
+
+
+# Match a declaration immediately before the name, including Go receivers,
+# generator functions, and qualified Ruby methods. A bounded window keeps
+# checking many calls on one line inexpensive.
+_DECLARATION = re.compile(
+    r"\b(?:(?:def|fn|fun|sub|class|struct|interface|procedure|macro|defp|defmacro)\s+"
+    r"|function\b\s*(?:[*&]\s*)?|func\s+(?:\([^()]*\)\s*)?)"
+    r"(?:[\w$]+\s*(?:\.|::)\s*)*\Z",
+    re.IGNORECASE,
+)
+_TYPED_DECLARATION = re.compile(
+    r"\b(?:void|bool|boolean|byte|short|int|long|float|double|decimal|char|string|auto|"
+    r"unsigned|signed|static|public|private|protected|abstract|extern|virtual)[ \t]+[*&]*[ \t]*\Z"
+)
+# A method can have no keyword or return type, as in a JS class or object.
+_METHOD_BODY = re.compile(r"[^(){};]*\)\s*(?::[\w.$<>\[\]|\s]+)?\{")
+_CONTROL = re.compile(r"\b(?:if|while|for|switch|when|match|guard)\s+\Z")
+
+
+def _is_declaration(code: str, start: int, args: int) -> bool:
+    prefix = code[max(0, start - 256):start]
+    if _DECLARATION.search(prefix):
+        return True
+    if prefix.rstrip().endswith((".", "->", "::")):
+        return False
+    if _TYPED_DECLARATION.search(prefix):
+        return True
+    return bool(_METHOD_BODY.match(code, args) and not _CONTROL.search(prefix))
+
+
+def _python_calls(source: str, path: str, symbol: str, starts: list[int], code: str) -> dict[int, dict]:
+    """Index semantic hits by the end of the callee, shared with lexical hits."""
+    visitor = _Calls()
+    visitor.visit(ast.parse(source, filename=path))
+    hits = {}
+    # Python AST offsets count UTF-8 bytes, even when source is a str.
+    lines = None if source.isascii() else _NEWLINE.split(source)
+
+    def offset(line: int, column: int) -> int:
+        if lines is not None and not lines[line - 1].isascii():
+            column = len(lines[line - 1].encode()[:column].decode())
+        return starts[line - 1] + column
+
+    for node, name in visitor.calls:
+        if name != symbol and not name.endswith("." + symbol):
+            continue
+        func = node.func
+        assert func.end_lineno is not None and func.end_col_offset is not None
+        end = offset(func.end_lineno, func.end_col_offset)
+        # The AST sees expressions inside f-strings. Keep the same literal
+        # boundary as the universal scan, including for aliased calls.
+        if not code[end - 1].isspace():
+            hits[end] = _hit(starts, offset(func.lineno, func.col_offset), "python_ast")
+    return hits
+
+
+def match_call_universal(source: str, path: str, symbol: str) -> list[dict]:
+    """Find calls to a literal or dotted symbol, including simple Python aliases.
+
+    Results use one-based lines and character columns. The lexical scan also
+    covers partial files and split calls that Python parses as two statements.
+    Source.call_lines remains strict for rules explicitly requiring a Python AST.
+    """
+    parts = symbol.split(".")
+    if not all(parts):
+        raise ValueError("Expected a non-empty call symbol or dotted name")
+    name = r"\s*(?:\?\.|\.|::|->)\s*".join(map(re.escape, parts))
+    call = re.compile(rf"(?<![\w$])({name})\s*(?:\?\.\s*)?\(")
+    starts = _line_starts(source)
+    code = strip_comments_and_strings(source, path)
+    hits = {}
+    if PurePosixPath(path).suffix.lower() in PYTHON_SUFFIXES:
+        try:
+            hits = _python_calls(source, path, symbol, starts, code)
+        except SyntaxError:
+            # Incomplete editors' buffers still get the universal scan.
+            hits = {}
+    for match in call.finditer(code):
+        if match.end(1) not in hits and not _is_declaration(code, match.start(), match.end()):
+            hits[match.end(1)] = _hit(starts, match.start(), "universal_lexer")
+    return sorted(hits.values(), key=lambda hit: (hit["line"], hit["column"]))
