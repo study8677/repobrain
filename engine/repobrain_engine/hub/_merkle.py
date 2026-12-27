@@ -147,7 +147,7 @@ def build_workspace_tree(workspace: Path) -> MerkleTree:
         files = load_module_files(module_path, workspace)
         module_file_hashes[module_id] = {
             source_file.rel_path: compute_content_hash(source_file.content)
-            for source_file in files
+            for source_file in files if source_file.category != "test"
         }
     return build_tree(module_file_hashes)
 

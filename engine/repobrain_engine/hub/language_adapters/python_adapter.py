@@ -6,6 +6,7 @@ import re
 import tokenize
 from pathlib import Path
 
+from repobrain_engine.hub._source_paths import is_test_path
 from repobrain_engine.hub.language_adapters.base import FileSemantics, SymbolDef
 
 
@@ -41,7 +42,7 @@ class PythonLanguageAdapter:
             else module_name.rpartition(".")[0] or module_name
         )
         provided_modules = self._provided_modules(module_name, rel_path)
-        is_test_file = self._is_test_file(rel_path)
+        is_test_file = is_test_path(rel_path)
 
         try:
             tree = ast.parse(content, filename=rel_path)
@@ -147,17 +148,6 @@ class PythonLanguageAdapter:
         if module_name.startswith("src."):
             provided.append(module_name[4:])
         return self._dedupe(provided)
-
-    def _is_test_file(self, rel_path: str) -> bool:
-        """Detect Python test files."""
-        lower = rel_path.lower()
-        name = Path(rel_path).stem.lower()
-        return (
-            name.startswith("test_")
-            or name.endswith("_test")
-            or "/tests/" in f"/{lower}/"
-            or "/test/" in f"/{lower}/"
-        )
 
     def _has_main_guard(self, tree: ast.Module) -> bool:
         """Detect a ``if __name__ == '__main__'`` execution guard."""

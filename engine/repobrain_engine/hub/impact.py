@@ -19,6 +19,7 @@ from repobrain_engine.hub.contracts import (
     RefreshStatus,
 )
 
+from ._source_paths import is_test_path
 from ._utils import redact_secrets
 from .refresh_execution import _run_with_retry, module_agent_timeout, required_text
 
@@ -305,6 +306,22 @@ def _combined_reverse_dependencies(*snapshots: Mapping[str, object]) -> dict[str
     return reverse
 
 
+def _production_changes(changes: list[ChangeRecord]) -> list[ChangeRecord]:
+    """Keep test diffs local. Cross-boundary renames still affect production."""
+    result = []
+    for change in changes:
+        if is_test_path(change.path):
+            if change.old_path and not is_test_path(change.old_path):
+                result.append(ChangeRecord(
+                    path=change.old_path, change_type="deleted", old_symbols=change.old_symbols,
+                ))
+        elif change.old_path and is_test_path(change.old_path):
+            result.append(ChangeRecord(path=change.path, change_type="added", new_symbols=change.new_symbols))
+        else:
+            result.append(change)
+    return result
+
+
 async def build_impact_plan(
     *,
     run_id: str,
@@ -316,7 +333,9 @@ async def build_impact_plan(
     max_rounds: int = 3,
 ) -> ImpactPlan:
     """Run bounded Planner/Verifier rounds with layer-by-layer propagation."""
-    candidates, distances = build_initial_candidates(changes, baseline, target)
+    # Keep all paths on the plan for deterministic graph and structure updates.
+    production = _production_changes(changes)
+    candidates, distances = build_initial_candidates(production, baseline, target)
     snapshots = (target, baseline)
     reverse = _combined_reverse_dependencies(*snapshots)
     final: dict[str, ImpactDecision] = {}
@@ -327,15 +346,17 @@ async def build_impact_plan(
     global_unresolved = False
 
     for round_number in range(1, max_rounds + 1):
+        if changes and not production:
+            break
         completed_round = round_number
         round_candidates = [candidates[group_id] for group_id in sorted(pending) if group_id in candidates]
         planner = await run_impact_planner(
-            changes,
+            production,
             round_candidates,
             model,
             prior_conflicts=conflicts,
         )
-        verifier = await run_impact_verifier(changes, round_candidates, planner, model)
+        verifier = await run_impact_verifier(production, round_candidates, planner, model)
         last_verifier = verifier
         verifier_by_id = {decision.group_id: decision for decision in verifier.decisions}
         next_pending: set[str] = set()

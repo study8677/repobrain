@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from repobrain_engine.hub._source_paths import is_test_path
 from repobrain_engine.hub.language_adapters.base import FileSemantics, SymbolDef
 
 
@@ -28,7 +29,6 @@ _EXPORT_FROM_RE = re.compile(
 _IDENTIFIER_RE = r"[A-Za-z_$][A-Za-z0-9_$]*"
 # "\b" would end a name before a trailing "$".
 _IDENTIFIER_END_RE = r"(?![A-Za-z0-9_$])"
-_TEST_FILE_RE = re.compile(r"\.(?:test|spec)\.(?:ts|tsx|js|jsx)$")
 _MODULE_SUFFIXES = (".tsx", ".ts", ".jsx", ".js", ".mjs", ".cjs")
 _LANGUAGE_BY_SUFFIX = {
     ".ts": "TypeScript",
@@ -80,7 +80,7 @@ class TypeScriptLanguageAdapter:
         imports = self._dedupe([ref.normalized for ref in import_refs])
         symbols = self._extract_symbols(content)
         entrypoints = [symbol.name for symbol in symbols if symbol.is_entrypoint]
-        is_test_file = self._is_test_file(rel_path)
+        is_test_file = is_test_path(rel_path)
         test_targets = self._test_targets(rel_path, import_refs) if is_test_file else []
         signature_summary = self._build_signature_summary(
             rel_path=rel_path,
@@ -281,7 +281,7 @@ class TypeScriptLanguageAdapter:
             return None
 
         variable_match = re.match(
-            rf"(?P<decl>const|let|var)\s+(?P<body>.+)",
+            r"(?P<decl>const|let|var)\s+(?P<body>.+)",
             subject,
         )
         if not variable_match:
@@ -396,12 +396,6 @@ class TypeScriptLanguageAdapter:
             # The root has no directory name. Use the same key as an explicit index import.
             return "index"
         return self._strip_module_suffix(normalized)
-
-    def _is_test_file(self, rel_path: str) -> bool:
-        """Detect Jest/Vitest-style test files and __tests__ directories."""
-        normalized = rel_path.replace("\\", "/").lower()
-        parts = normalized.split("/")
-        return "__tests__" in parts or _TEST_FILE_RE.search(posixpath.basename(normalized)) is not None
 
     def _test_targets(self, rel_path: str, import_refs: list[_ImportRef]) -> list[str]:
         """Infer test target modules from colocated names and relative imports."""

@@ -28,6 +28,7 @@ from repobrain_engine.hub._constants import (
     SOURCE_CODE_EXTS,
     WORKSPACE_ROOT_MODULE_ID,
 )
+from repobrain_engine.hub._source_paths import TEST_DIRECTORIES, is_test_path
 from repobrain_engine.hub._utils import env_float, env_int, is_safe_path, run_git, scan_file_allowed
 
 # ---------------------------------------------------------------------------
@@ -528,7 +529,6 @@ def full_scan(root: Path) -> ScanReport:
     started = time.monotonic()
 
     skip_names = SKIP_DIRS | venv_dirs
-    test_dir_names = {"tests", "test", "spec", "specs", "__tests__"}
     pytest_file_names = {"conftest.py", "pytest.ini"}
     hit_limit = False
 
@@ -545,8 +545,7 @@ def full_scan(root: Path) -> ScanReport:
         filenames = [name for name in filenames if scan_file_allowed(dirpath / name)]
 
         # Detect test directories and pytest markers during the walk
-        dir_name = dirpath.name
-        if dir_name in test_dir_names:
+        if dirpath != root and dirpath.name.lower() in TEST_DIRECTORIES:
             report.has_tests = True
         for fname in filenames:
             if fname in pytest_file_names:
@@ -571,6 +570,8 @@ def full_scan(root: Path) -> ScanReport:
                 hit_limit = True
                 break
 
+            if not report.has_tests and item.suffix.lower() in SOURCE_CODE_EXTS and is_test_path(rel):
+                report.has_tests = True
             _update_scan_stats(report, rel, item, sample_limit)
 
         if hit_limit:
@@ -611,7 +612,7 @@ def list_root_module_files(root: Path) -> list[Path]:
                 continue
             if item.name.startswith("."):
                 continue
-            if item.suffix.lower() in SOURCE_CODE_EXTS:
+            if item.suffix.lower() in SOURCE_CODE_EXTS and not is_test_path(item.name):
                 files.append(item)
     except OSError:
         return []
@@ -619,15 +620,22 @@ def list_root_module_files(root: Path) -> list[Path]:
 
 
 def _dir_has_code(directory: Path, venv_dirs: set[str]) -> bool:
-    """Check whether *directory* contains at least one source-code file."""
+    """Only schedule modules with production code for document generation."""
+    if directory.name.lower() in TEST_DIRECTORIES:
+        return False
     skip = _MODULE_SKIP_DIRS | venv_dirs
     for dirpath_str, dirnames, filenames in os.walk(directory):
         dirnames[:] = [
             d for d in dirnames
-            if d not in skip and not d.startswith(".") and not d.endswith(".egg-info")
+            if d not in skip and d.lower() not in TEST_DIRECTORIES
+            and not d.startswith(".") and not d.endswith(".egg-info")
         ]
         for fname in filenames:
-            if Path(fname).suffix.lower() in _CODE_EXTS and scan_file_allowed(Path(dirpath_str) / fname):
+            if (
+                Path(fname).suffix.lower() in _CODE_EXTS
+                and not is_test_path(fname)
+                and scan_file_allowed(Path(dirpath_str) / fname)
+            ):
                 return True
     return False
 
@@ -645,8 +653,7 @@ def detect_modules(root: Path) -> list[str]:
     This is fully language-agnostic — no ``__init__.py`` or any other
     language-specific marker is required.
 
-    Only directories that contain actual source code (not just docs or
-    data) are treated as modules.
+    Only directories with production source files are treated as modules.
 
     Args:
         root: Project root directory.
@@ -705,9 +712,9 @@ _AUTO_SPLIT_THRESHOLD = int(os.environ.get("RB_AUTO_SPLIT_THRESHOLD", "6"))
 
 
 _NON_MODULE_DIR_NAMES: frozenset[str] = frozenset({
-    "tests", "test", "spec", "specs", "__tests__",
+    *TEST_DIRECTORIES,
     "docs", "doc", "examples", "example", "samples",
-    "scripts", "tools", "fixtures", "testdata",
+    "scripts", "tools", "fixtures",
 })
 """Directory names that are not considered primary code modules when
 resolving two-level module structure (e.g. ``engine/tests/`` is not

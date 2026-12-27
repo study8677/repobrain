@@ -14,7 +14,9 @@ def is_test_path(path: str | PurePath) -> bool:
     stem, _, extension = name.rpartition(".")
     stem = stem or name
     # Preserve the capital T boundary in e.g. PaymentTest.java vs Contest.java.
-    if extension.lower() in {"java", "kt", "cs", "swift", "scala", "php"} and stem.endswith(("Test", "Tests")):
+    if extension.lower() in {"java", "kt", "cs", "swift", "scala", "php"} and stem.endswith(
+        ("Test", "Tests")
+    ):
         return True
     lower = stem.lower()
     dotted = lower.split(".")
@@ -22,7 +24,7 @@ def is_test_path(path: str | PurePath) -> bool:
         name.lower() == "conftest.py"
         or lower == "tests"
         or lower.startswith(("test_", "test-"))
-        or lower.endswith(("_test", "-test", "_spec"))
+        or lower.endswith(("_test", "_tests", "-test", "_spec"))
         or "test" in dotted
         or "spec" in dotted[1:]
     )
