@@ -754,6 +754,10 @@ def _split_csv_options(values: list[str] | None) -> list[str]:
     return items
 
 
+def _mistake_matcher(draft: dict) -> str:
+    return f"{draft['candidate_matcher']}: {draft['candidate_forbidden_call'] or draft['candidate_forbidden_regex']}"
+
+
 @app.command("extract-pitfalls")
 def extract_pitfalls_cmd(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Git workspace root."),
@@ -779,7 +783,7 @@ def extract_pitfalls_cmd(
         typer.echo(f"Scanned {result['scanned']} commits, found {len(result['drafts'])} draft(s)")
         for draft in result["drafts"]:
             typer.echo(draft["prevention_rule"])
-            typer.echo("  Candidate regex: " + draft["candidate_forbidden_regex"])
+            typer.echo("  Candidate " + _mistake_matcher(draft))
         if result["dry_run"]:
             typer.echo("Preview only. Use --write-drafts to save for review.")
         else:
@@ -809,7 +813,7 @@ def log_mistake_cmd(
         typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         typer.echo(result["prevention_rule"])
-        typer.echo("Forbidden regex: " + result["draft"]["candidate_forbidden_regex"])
+        typer.echo("Forbidden " + _mistake_matcher(result["draft"]))
         typer.echo("Preview only." if dry_run else f"Recorded {result['id']} in {result['source']}")
 
 

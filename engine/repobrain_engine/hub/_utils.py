@@ -8,13 +8,13 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Iterable, Iterator, Literal, Sequence, overload
+from typing import Literal, overload
 
 from repobrain_engine.hub._constants import SKIP_DIRS
-
 
 # ---------------------------------------------------------------------------
 # Environment-variable helpers
@@ -194,6 +194,7 @@ _ENV_SECRET_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD")
 def redact_secrets(value: object) -> str:
     """Redact known secret environment values first, then common credential patterns."""
     from repobrain_engine.config import loaded_api_key
+
     from ._providers import current_provider_override
 
     text = str(value)

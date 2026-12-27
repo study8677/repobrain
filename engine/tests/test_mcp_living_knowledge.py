@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
 import json
 import os
-from pathlib import Path
 import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
 
+import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-import pytest
-
 from repobrain_engine.hub import mcp_server
 from repobrain_engine.hub.storage import atomic_write_json, atomic_write_text
 
@@ -35,10 +34,9 @@ async def _stdio_session(tmp_path: Path, *args: str):
             "CLAUDE_PLUGIN_DATA_DIR": str(tmp_path / "_mcp_logs"),
         },
     )
-    async with stdio_client(params) as streams:
-        async with ClientSession(*streams) as client:
-            await client.initialize()
-            yield client
+    async with stdio_client(params) as streams, ClientSession(*streams) as client:
+        await client.initialize()
+        yield client
 
 
 @pytest.mark.asyncio
@@ -277,8 +275,8 @@ async def test_stdio_diagnosis_annotations_and_write_previews(tmp_path, monkeypa
         for name in ("get_context", "diagnose_living_knowledge", "check_guardrails"):
             assert tools[name].annotations.readOnlyHint
         for name, args in (
-            ("record_pitfall", dict(title="Bug", symptom="Crash", prevention_rule="Validate")),
-            ("record_decision", dict(decision="Use SQLite", rationale="Local storage")),
+            ("record_pitfall", {"title": "Bug", "symptom": "Crash", "prevention_rule": "Validate"}),
+            ("record_decision", {"decision": "Use SQLite", "rationale": "Local storage"}),
         ):
             assert tools[name].inputSchema["properties"]["dry_run"]["default"] is False
             preview = await client.call_tool(name, dict(args, dry_run=True))

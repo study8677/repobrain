@@ -5,10 +5,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from typer.testing import CliRunner
-
 from rb_cli import cli
 from rb_cli.cli import app
+from typer.testing import CliRunner
 
 runner = CliRunner()
 

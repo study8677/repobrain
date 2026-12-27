@@ -25,7 +25,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -100,6 +100,15 @@ def _log_mcp_event(message: str) -> Path:
     with os.fdopen(fd, "a", encoding="utf-8") as handle:
         handle.write(f"{timestamp} {clean}\n")
     return log_path
+
+
+@contextmanager
+def _tool_errors(tool_name: str):
+    """Keep private diagnostics out of MCP responses, including unexpected errors."""
+    try:
+        yield
+    except Exception as exc:  # noqa: BLE001 - redact every exception at the MCP boundary
+        raise ValueError(_format_tool_error(tool_name, exc)) from None
 
 
 def _format_tool_error(tool_name: str, exc: Exception) -> str:
@@ -219,10 +228,8 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
     async def resolve(ctx: Context | None) -> Path:
         if project is not None or not discover_roots:
             return workspace
-        try:
+        with _tool_errors("roots/list"):
             return await _workspace_for_request(workspace, ctx)
-        except Exception as exc:
-            raise ValueError(_format_tool_error("roots/list", exc)) from None
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     async def get_context(
@@ -259,14 +266,12 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
         from repobrain_engine.hub.context_pipeline import query_context
 
         target = await resolve(ctx)
-        try:
+        with _tool_errors("get_context"):
             return await asyncio.to_thread(
                 query_context, target, task=task, anchors=anchors, files=files,
                 project=project, repos=repos, expand=expand, impact=impact,
                 budget=budget, discover=False, schema=schema, cursor=cursor,
             )
-        except Exception as exc:  # MCP errors must not expose private diagnostics.
-            raise ValueError(_format_tool_error("get_context", exc)) from None
 
     async def ask_project(question: str, ctx: Context) -> str:
         """Answer a question about the project using the knowledge hub.
@@ -389,10 +394,8 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
                     dry_run=dry_run,
                 )
 
-        try:
+        with _tool_errors("record_pitfall"):
             return await asyncio.to_thread(_run)
-        except Exception as exc:  # MCP errors must not expose private diagnostics.
-            raise ValueError(_format_tool_error("record_pitfall", exc)) from None
 
     async def record_decision(
         decision: str,
@@ -441,10 +444,8 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
                     dry_run=dry_run,
                 )
 
-        try:
+        with _tool_errors("record_decision"):
             return await asyncio.to_thread(_run)
-        except Exception as exc:  # MCP errors must not expose private diagnostics.
-            raise ValueError(_format_tool_error("record_decision", exc)) from None
 
     async def extract_pitfalls(
         since: str | None = None, limit: int = 50, ctx: Context = None,
@@ -460,10 +461,8 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
             with use_workspace_settings(target):
                 return extract(target, since=since, limit=limit)
 
-        try:
+        with _tool_errors("extract_pitfalls"):
             return await asyncio.to_thread(_run)
-        except Exception as exc:
-            raise ValueError(_format_tool_error("extract_pitfalls", exc)) from None
 
     async def log_mistake(
         from_diff: str | None = None,
@@ -486,10 +485,8 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
                 return record(target, from_diff=from_diff, from_commit=from_commit,
                               test_failure=test_failure, dry_run=dry_run)
 
-        try:
+        with _tool_errors("log_mistake"):
             return await asyncio.to_thread(_run)
-        except (ValueError, RuntimeError, OSError) as exc:
-            raise ValueError(_format_tool_error("log_mistake", exc)) from None
 
     async def rebaseline_anchors(
         record_id: str | None = None,
@@ -511,14 +508,14 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
                     target, record_id=record_id, all_stale=all_stale, kind=kind, dry_run=dry_run,
                 )
 
-        try:
+        with _tool_errors("rebaseline_anchors"):
             return await asyncio.to_thread(_run)
-        except Exception as exc:
-            raise ValueError(_format_tool_error("rebaseline_anchors", exc)) from None
 
     async def diagnose_living_knowledge(ctx: Context = None) -> dict[str, Any]:
         """Report local store integrity, schema, freshness, duplicate and guardrail warnings."""
-        from repobrain_engine.hub.living_knowledge import diagnose_living_knowledge as diagnose
+        from repobrain_engine.hub.living_knowledge import (
+            diagnose_living_knowledge as diagnose,
+        )
 
         target = await resolve(ctx)
 
@@ -526,10 +523,8 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
             with use_workspace_settings(target):
                 return diagnose(target)
 
-        try:
+        with _tool_errors("diagnose_living_knowledge"):
             return await asyncio.to_thread(_run)
-        except Exception as exc:  # Match the other MCP tools' private error handling.
-            raise ValueError(_format_tool_error("diagnose_living_knowledge", exc)) from None
 
     async def check_guardrails(
         target_paths: list[str] | None = None,
@@ -562,10 +557,8 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
                     )
                 )
 
-        try:
+        with _tool_errors("check_guardrails"):
             return await asyncio.to_thread(_run)
-        except Exception as exc:  # MCP errors must not expose private diagnostics.
-            raise ValueError(_format_tool_error("check_guardrails", exc)) from None
 
     if project is None:
         mcp.tool()(ask_project)

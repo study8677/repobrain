@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import tokenize
 from collections.abc import Iterator
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
@@ -11,6 +12,7 @@ from typing import Any
 
 from . import living_knowledge as lk
 from ._constants import SOURCE_CODE_EXTS
+from ._guardrail_matchers import PYTHON_SUFFIXES, Source
 from ._mistake_patterns import Mistake, analyze_replacement
 from ._source_paths import is_test_path
 from ._utils import redact_secrets, run_git, should_skip_dir
@@ -28,6 +30,18 @@ def _git(root: Path, *args: str) -> str:
     if result.returncode:
         raise RuntimeError(redact_secrets(result.stderr.strip() or f"git {args[0]} failed."))
     return result.stdout
+
+
+def _snapshot(root: Path, name: str, revision: str | None) -> Source:
+    if revision is None:
+        return Source(name, (root / name).read_bytes())
+    try:
+        blob = run_git(["cat-file", "blob", f"{revision}:{name}"], cwd=root, binary=True)
+    except TimeoutExpired:
+        raise RuntimeError("git cat-file timed out.") from None
+    if blob.returncode:
+        raise RuntimeError(redact_secrets(blob.stderr.decode("utf-8", errors="replace").strip()))
+    return Source(name, blob.stdout)
 
 
 def _production_path(name: str) -> bool:
@@ -121,24 +135,33 @@ def _draft(root: Path, raw: str, *, commit: str | None = None, message: str = ""
     # A test alongside a feature alone cannot justify banning a forwarded argument.
     minimum = 80 if signals == ["paired_test"] and not source else 70
     best: Mistake | None = None
+    forbidden_call = None
     for name, added, removed, patch in production:
-        current = None
+        snapshots = []
         for old, new in _edits(patch):
             candidate = analyze_replacement(old, new)
             if not candidate or candidate.specificity < minimum or (best and candidate.specificity <= best.specificity):
                 continue
             # Validate against the selected snapshot, even for partially staged fixes.
             pattern = lk._executable_pattern(candidate.regex, True)
-            if current is None:
-                if source in {"staged", "commit"}:
-                    current = _git(root, "cat-file", "blob", f"{commit or ''}:{name}").splitlines()
-                else:
-                    current = (root / name).read_text(encoding="utf-8", errors="replace").splitlines()
-            if any(pattern.search(line, timeout=lk.REGEX_TIMEOUT_SECONDS) for line in current):
-                continue
-            if any(pattern.search(line[1:]) for line in patch.split("\n") if line.startswith("+")):
-                continue
+            try:
+                if not snapshots:
+                    if commit:
+                        snapshots.append(_snapshot(root, name, commit))
+                    if source != "commit":
+                        # History drafts must also be clean in the current checkout.
+                        snapshots.append(_snapshot(root, name, "" if source == "staged" else None))
+                call = candidate.call if snapshots[0].suffix in PYTHON_SUFFIXES else None
+                if call:
+                    if any(snapshot.call_lines([call]) for snapshot in snapshots):
+                        continue
+                elif any(pattern.search(line, timeout=lk.REGEX_TIMEOUT_SECONDS)
+                         for snapshot in snapshots for line in snapshot.code_lines):
+                    continue
+            except (SyntaxError, tokenize.TokenError, RecursionError, UnicodeError) as exc:
+                raise lk.LivingKnowledgeError(redact_secrets(f"Cannot analyze {name}: {exc}")) from exc
             best = candidate
+            forbidden_call = call
             primary = name
             change = {"file": name, "added": added, "removed": removed}
     if not best:
@@ -156,7 +179,8 @@ def _draft(root: Path, raw: str, *, commit: str | None = None, message: str = ""
         "scope": [primary], "anchors": [{"file": primary, "sha256": lk.file_sha256(root / primary)}],
         "changes": [change], "signals": signals, "specificity": best.specificity,
         "confidence": min(100, confidence), "kind": best.kind,
-        "candidate_forbidden_call": best.call, "candidate_forbidden_regex": best.regex,
+        "candidate_matcher": "ast_call" if forbidden_call else "regex",
+        "candidate_forbidden_call": forbidden_call, "candidate_forbidden_regex": best.regex,
     }
 
 
@@ -253,6 +277,7 @@ def log_mistake(
         anchors=draft["anchors"], scope=draft["scope"], scope_glob=draft["scope"],
         # A basename glob also matches nested files. Keep root-file lessons at the root.
         exclude_glob=["*/**"] if "/" not in draft["scope"][0] else [],
+        forbidden_calls=[draft["candidate_forbidden_call"]] if draft["candidate_forbidden_call"] else [],
         forbidden_regex=draft["candidate_forbidden_regex"], dry_run=dry_run,
     )
     return {**result, "draft": draft}

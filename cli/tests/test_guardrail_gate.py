@@ -4,11 +4,10 @@ import json
 import sys
 
 import pytest
-from typer.testing import CliRunner
-
 from rb_cli.cli import app
 from repobrain_engine.hub._utils import run_git
 from repobrain_engine.hub.storage import atomic_write_json, atomic_write_text
+from typer.testing import CliRunner
 
 runner = CliRunner()
 

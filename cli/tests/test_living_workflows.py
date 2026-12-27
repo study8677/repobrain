@@ -1,11 +1,9 @@
 import json
 
 import pytest
-from typer.testing import CliRunner
-
 from rb_cli.cli import _get_templates_dir, app
 from rb_cli.host_adapters import COMMANDS, END, HOSTS, START, check_host_adapters
-
+from typer.testing import CliRunner
 
 runner = CliRunner()
 
@@ -187,6 +185,7 @@ def test_relative_init_modes_and_missing_clinerules(tmp_path, monkeypatch):
     import os
     import stat
     from pathlib import Path
+
     from rb_cli.host_adapters import plan_init
 
     monkeypatch.chdir(tmp_path)

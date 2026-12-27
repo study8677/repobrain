@@ -58,12 +58,18 @@ import subprocess
 import sys
 import tokenize
 import unicodedata
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from itertools import combinations, islice
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Sequence, TypeVar, TypedDict
+from typing import (
+    Any,
+    Literal,
+    TypedDict,
+    TypeVar,
+)
 
 import regex as timed_regex
 from pydantic import ValidationError
@@ -285,7 +291,7 @@ def normalize_expires_at(value: object) -> str | None:
     if isinstance(value, date):
         return value.isoformat()
     if not isinstance(value, str):
-        raise ValueError(f"expires_at must be a string, date or datetime, not {type(value).__name__}.")
+        raise ValueError(f"expires_at must be a string, date or datetime, not {type(value).__name__}.")  # noqa: TRY004 - invalid record data
     text = value.strip()
     if not text:
         return None
@@ -465,7 +471,7 @@ def _optional_text(value: object, field: str) -> str:
     if value is None:
         return ""
     if not isinstance(value, str):
-        raise ValueError(f"{field} must be a string.")
+        raise ValueError(f"{field} must be a string.")  # noqa: TRY004 - invalid record data
     return value.strip()
 
 
@@ -476,11 +482,11 @@ def _str_list(values: object, field: str) -> list[str]:
     if isinstance(values, str):
         values = [values]
     if not isinstance(values, Iterable) or isinstance(values, Mapping):
-        raise ValueError(f"{field} must be a string or a list of strings.")
+        raise ValueError(f"{field} must be a string or a list of strings.")  # noqa: TRY004 - invalid record data
     result: list[str] = []
     for item in values:
         if not isinstance(item, str):
-            raise ValueError(f"{field} entries must be strings, got {type(item).__name__}.")
+            raise ValueError(f"{field} entries must be strings, got {type(item).__name__}.")  # noqa: TRY004 - invalid record data
         text = item.strip()
         if text and text not in result:
             result.append(text)
@@ -497,7 +503,7 @@ def _validate_id(value: str, field: str) -> str:
 
 def _derive_id(prefix: str, title: str, body: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", title.casefold()).strip("-")[:48].strip("-")
-    digest = hashlib.sha256(f"{title}\n{body}".encode("utf-8")).hexdigest()[:8]
+    digest = hashlib.sha256(f"{title}\n{body}".encode()).hexdigest()[:8]
     return f"{slug}-{digest}" if slug else f"{prefix}-{digest}"
 
 
@@ -549,7 +555,7 @@ def _int_line(value: object, field: str) -> int | None:
     if value is None:
         return None
     if isinstance(value, bool):
-        raise ValueError(f"Anchor {field} must be an integer.")
+        raise ValueError(f"Anchor {field} must be an integer.")  # noqa: TRY004 - invalid record data
     try:
         number = int(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
@@ -606,7 +612,7 @@ def _build_anchor(root: Path, raw: object) -> Anchor | None:
             raise ValueError(f"Unknown anchor fields: {sorted(unknown)}")
         data = dict(raw)
     else:
-        raise ValueError(f"Anchor must be a string, mapping or EvidenceSpan, not {type(raw).__name__}.")
+        raise ValueError(f"Anchor must be a string, mapping or EvidenceSpan, not {type(raw).__name__}.")  # noqa: TRY004 - invalid record data
 
     resolved, relative = _resolve_inside(root, data.get("file") or data.get("path"), what="Anchor")
     if is_test_path(relative):
@@ -1084,29 +1090,53 @@ def _ci_snippet(guardrail_id: str, matcher: str | None, globs: list[str], exclud
     return "\n".join(lines)
 
 
+def _validate_calls(calls: object) -> list[str]:
+    if not isinstance(calls, list) or any(
+        not isinstance(name, str) or not all(part.isidentifier() for part in name.split(".")) for name in calls
+    ):
+        raise ValueError("forbidden_calls must be a list of dotted Python names.")
+    return calls
+
+
+def _call_prefix(regex: str) -> list[str]:
+    """Recognize a whole call-prefix pattern used by pre-AST pitfall reports."""
+    if regex.startswith(r"\b") and regex.endswith(r"\s*\("):
+        name = regex.removeprefix(r"\b").removesuffix(r"\s*\(")
+        if name.isidentifier():
+            return [name]
+    return []
+
+
 def _build_guardrail(
     root: Path,
     record: Mapping[str, Any],
     *,
     forbidden_regex: str | None,
+    forbidden_calls: list[str] | None = None,
     scope_glob: list[str] | None,
     exclude_glob: list[str] | None,
     case_sensitive: bool,
     message: str | None,
     source: str,
 ) -> Guardrail | None:
-    regex = forbidden_regex or derive_forbidden_regex(record["prevention_rule"], record["symptom"])
+    regex = forbidden_regex
+    calls = forbidden_calls or []
+    if not regex and not calls:
+        regex = derive_forbidden_regex(record["prevention_rule"], record["symptom"])
+        calls = _derived_calls(record)
+    elif regex and not calls and case_sensitive:
+        calls = _call_prefix(regex)
     globs = _validate_globs(
         scope_glob or _derive_scope_globs(root, record["scope"], record["anchors"]), "scope_glob"
     )
     excludes = _validate_globs(list(exclude_glob or []), "exclude_glob")
     for glob in globs + excludes:
         _reject_secret(glob, "guardrail glob")
-    if regex is None:
+    if regex is not None:
+        _reject_secret(regex, "forbidden_regex")
+        _compile_forbidden(regex, case_sensitive)
+    elif not calls:
         return None
-    _reject_secret(regex, "forbidden_regex")
-    _compile_forbidden(regex, case_sensitive)
-    calls = [] if forbidden_regex else _derived_calls(record)
     matcher = "ast_call" if calls else "regex"
     guardrail_id = f"guardrail-{record['id']}"
     return {
@@ -1188,11 +1218,10 @@ def _validate_stored_guardrail(raw: object, where: str) -> Guardrail:
         if regex is not None and not isinstance(regex, str):
             raise ValueError("forbidden_regex must be a string or null.")
         regex = regex or None
-        calls = config.get("forbidden_calls", raw.get("forbidden_calls", []))
-        if not isinstance(calls, list) or any(
-            not isinstance(name, str) or not all(part.isidentifier() for part in name.split(".")) for name in calls
-        ):
-            raise ValueError("forbidden_calls must be a list of dotted Python names.")
+        calls = _validate_calls(config.get("forbidden_calls", raw.get("forbidden_calls", [])))
+        if (matcher is None and not calls and regex and pitfall_id and raw.get("source") == "explicit"
+                and raw.get("case_sensitive", True) and not raw.get("match_comments")):
+            calls = _call_prefix(regex)
         command = config.get("command", raw.get("command"))
         if command is not None:
             args = [command] if isinstance(command, str) else command
@@ -1221,10 +1250,10 @@ def _validate_stored_guardrail(raw: object, where: str) -> Guardrail:
             raise ValueError("regex matcher requires forbidden_regex or pattern.")
         match_comments = config.get("match_comments", raw.get("match_comments", False))
         if not isinstance(match_comments, bool):
-            raise ValueError("match_comments must be a boolean.")
+            raise ValueError("match_comments must be a boolean.")  # noqa: TRY004 - invalid record data
         case_sensitive = config.get("case_sensitive", raw.get("case_sensitive", True))
         if not isinstance(case_sensitive, bool):
-            raise ValueError("case_sensitive must be a boolean.")
+            raise ValueError("case_sensitive must be a boolean.")  # noqa: TRY004 - invalid record data
         if regex is not None:
             _compile_forbidden(regex, case_sensitive)
         globs = _validate_globs(_str_list(raw.get("scope_glob"), "scope_glob") or ["**"], "scope_glob")
@@ -1853,7 +1882,7 @@ def load_legacy_decisions_md(workspace: Path | str) -> list[dict[str, Any]]:
         fields = {parts[i].casefold(): parts[i + 1].strip() for i in range(1, len(parts) - 1, 2)}
         decision = fields.get("decision") or body.strip() or heading
         rationale = fields.get("rationale", "")
-        digest = hashlib.sha256(f"{heading}\n{decision}\n{rationale}".encode("utf-8")).hexdigest()[:10]
+        digest = hashlib.sha256(f"{heading}\n{decision}\n{rationale}".encode()).hexdigest()[:10]
         first_line = decision.strip().splitlines()[0] if decision.strip() else heading
         entries.append(
             {
@@ -1934,9 +1963,9 @@ def diagnose_living_knowledge(
     moment = _utc_now(now)
     pitfalls, decisions, guardrails = stores
     clock_skew = []
-    freshness = dict(active=0, needs_review=0, expired=0, graduated=0)
+    freshness = {"active": 0, "needs_review": 0, "expired": 0, "graduated": 0}
     advisories = _advisory_warnings(pitfalls.records)
-    anchor_counts = dict(current=0, changed=0, missing=0, unreadable=0)
+    anchor_counts = {"current": 0, "changed": 0, "missing": 0, "unreadable": 0}
     anchor_issues = []
     low_confidence, decayed = [], []
     for store in (pitfalls, decisions):
@@ -2054,6 +2083,7 @@ def record_pitfall(
     expires_at: str | date | datetime | None = None,
     pitfall_id: str | None = None,
     forbidden_regex: str | None = None,
+    forbidden_calls: Sequence[str] | None = None,
     scope_glob: Sequence[str] | str | None = None,
     exclude_glob: Sequence[str] | str | None = None,
     case_sensitive: bool = True,
@@ -2101,7 +2131,10 @@ def record_pitfall(
     explicit_globs = _str_list(scope_glob, "scope_glob") or None
     explicit_excludes = _str_list(exclude_glob, "exclude_glob")
     explicit_regex = (forbidden_regex or "").strip() or None
-    explicit_guardrail = bool(explicit_regex or explicit_globs or explicit_excludes)
+    explicit_calls = _validate_calls(_str_list(forbidden_calls, "forbidden_calls"))
+    for name in explicit_calls:
+        _reject_secret(name, "forbidden_calls")
+    explicit_guardrail = bool(explicit_regex or explicit_calls or explicit_globs or explicit_excludes)
     if explicit_regex is not None:
         _reject_secret(explicit_regex, "forbidden_regex")
         _compile_forbidden(explicit_regex, case_sensitive)
@@ -2173,6 +2206,7 @@ def record_pitfall(
                 root,
                 record,
                 forbidden_regex=explicit_regex,
+                forbidden_calls=explicit_calls,
                 scope_glob=explicit_globs,
                 exclude_glob=explicit_excludes,
                 case_sensitive=case_sensitive,
@@ -2540,7 +2574,7 @@ def _run_guardrail_command(root: Path, guardrail: Guardrail) -> int:
     assert command
     try:
         result = subprocess.run(
-            command, shell=isinstance(command, str), cwd=root, timeout=60,
+            command, shell=isinstance(command, str), cwd=root, timeout=60, check=False,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:

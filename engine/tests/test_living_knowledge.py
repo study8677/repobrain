@@ -6,7 +6,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
-
 from repobrain_engine.hub.contracts import EvidenceSpan
 from repobrain_engine.hub.living_knowledge import (
     DECISIONS_FILENAME,

@@ -76,7 +76,7 @@ def _compact_living_item(field: str, item: Any) -> Any | None:
         )
     elif field == "guardrails":
         keep = (
-            "id", "pitfall_id", "title", "forbidden_regex", "scope_glob",
+            "id", "pitfall_id", "title", "matcher", "forbidden_calls", "forbidden_regex", "scope_glob",
             "pitfall_status", "is_fresh", "repo",
         )
     else:
@@ -97,7 +97,7 @@ def pack_living_knowledge(
     Order inside ``living_knowledge``:
       1. Explicit freshness warnings (``needs_review`` / ``expired``)
       2. Fresh graduated guardrails (pitfalls + guardrail specs) and standalone guardrails
-      3. Fresh active pitfalls
+      3. Fresh active pitfalls and advisory reminders
       4. Fresh active decisions (including legacy ``decisions/log.md``)
       5. Stale (``needs_review`` then ``expired``) pitfalls, decisions and drifted guardrails
       6. Project rules (``.repobrain/rules.md``), cleanly truncated if needed
@@ -174,6 +174,10 @@ def pack_living_knowledge(
         lk["guardrails"].append(compact_g)
         if _size(packed) <= budget:
             continue
+        # The embedded rule carries the same matcher and scope.
+        lk["guardrails"][-1] = {k: v for k, v in compact_g.items() if k == "id" or embedded.get(k) != v}
+        if _size(packed) <= budget:
+            continue
         lk["pitfalls"].pop()
         lk["guardrails"].pop()
         _try_append("pitfalls", pitfall)
@@ -186,9 +190,9 @@ def pack_living_knowledge(
         placed_guardrails.add(gkey)
         _try_append("guardrails", guardrail)
 
-    # 3. Fresh active pitfalls.
+    # 3. Fresh active pitfalls and advisory reminders.
     for pitfall in pitfalls:
-        if pitfall.get("status") == "active":
+        if pitfall.get("status") in ("active", "advisory_reminder"):
             _try_append("pitfalls", pitfall)
 
     # 4. Fresh active decisions (structured + legacy log.md).

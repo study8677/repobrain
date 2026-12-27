@@ -3,7 +3,6 @@
 import json
 
 import pytest
-
 from repobrain_engine.hub import living_knowledge as lk
 from repobrain_engine.hub.storage import atomic_write_json, atomic_write_text
 
@@ -48,8 +47,8 @@ nearest(x)
 
 
 def test_derived_calls_ignore_comments_literals_and_preferred_replacement(tmp_path):
-    report = dict(title="Time", symptom="Local timestamps",
-                  prevention_rule="Never call `datetime.now()` or `round()`. Use `utc_now()` instead.")
+    report = {"title": "Time", "symptom": "Local timestamps",
+                  "prevention_rule": "Never call `datetime.now()` or `round()`. Use `utc_now()` instead."}
     lk.record_pitfall(tmp_path, **report)
     result = lk.record_pitfall(tmp_path, **report)
     assert result["guardrail"]["matcher"] == "ast_call"
@@ -77,8 +76,8 @@ def test_code_only_and_opt_in_comment_regex(tmp_path, ext):
 
 
 def test_prose_stays_advisory_until_a_matcher_is_supplied(tmp_path):
-    report = dict(title="Half cent", symptom="Refund off by one", prevention_rule="Never round refunds.",
-                  scope_glob=["*.py"])
+    report = {"title": "Half cent", "symptom": "Refund off by one", "prevention_rule": "Never round refunds.",
+                  "scope_glob": ["*.py"]}
     assert lk.record_pitfall(tmp_path, **report)["status"] == "active"
     for count in (2, 3):
         item = lk.record_pitfall(tmp_path, **report)
@@ -97,7 +96,7 @@ def test_prose_stays_advisory_until_a_matcher_is_supplied(tmp_path):
 
 
 def test_legacy_null_graduation_is_never_enforced(tmp_path):
-    report = dict(title="Rounding", symptom="Wrong refund", prevention_rule="Avoid rounding errors")
+    report = {"title": "Rounding", "symptom": "Wrong refund", "prevention_rule": "Avoid rounding errors"}
     first = lk.record_pitfall(tmp_path, **report)
     path = tmp_path / ".repobrain/pitfalls.jsonl"
     record = json.loads(path.read_text(encoding="utf-8"))
@@ -141,7 +140,7 @@ def test_shell_command_runs_once_without_source_files(tmp_path):
 
 
 def test_previous_derived_literal_is_checked_as_a_python_call(tmp_path):
-    report = dict(title="Rounding", symptom="Wrong refund", prevention_rule="Never call `round()`.")
+    report = {"title": "Rounding", "symptom": "Wrong refund", "prevention_rule": "Never call `round()`."}
     lk.record_pitfall(tmp_path, **report)
     lk.record_pitfall(tmp_path, **report)
     path = tmp_path / ".repobrain/pitfalls.jsonl"
@@ -155,3 +154,19 @@ def test_previous_derived_literal_is_checked_as_a_python_call(tmp_path):
     result = lk.check_guardrails(tmp_path)
     assert [(v["line"], v["matcher"]) for v in result["violations"]] == [(4, "ast_call")]
     assert not result["warnings"]
+
+
+def test_legacy_pitfall_call_prefix_checks_aliases_but_manual_regex_stays_literal(tmp_path):
+    regex = r"\bround\s*\("
+    item = lk.record_pitfall(tmp_path, title="Rounding", symptom="Wrong refund",
+                             prevention_rule="Use cents.", forbidden_regex=regex)
+    assert item["guardrail"]["matcher"] == "ast_call"
+    path = tmp_path / ".repobrain/pitfalls.jsonl"
+    record = json.loads(path.read_text(encoding="utf-8"))
+    spec = record["guardrail"]
+    del spec["matcher"], spec["forbidden_calls"]
+    atomic_write_text(path, json.dumps(record))
+    rules(tmp_path, spec, {"id": "literal", "matcher": "regex", "forbidden_regex": regex})
+    atomic_write_text(tmp_path / "app.py", "# round()\nnearest = round; nearest(x)\n")
+    violation, = lk.check_guardrails(tmp_path)["violations"]
+    assert violation["matcher"] == "ast_call" and violation["line"] == 2

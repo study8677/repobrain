@@ -87,17 +87,30 @@ rb extract-pitfalls --write-drafts
 ```
 
 The limit counts recent non-merge commits inspected (default 50, maximum
-500). The extractor recognizes fix, bugfix, hotfix and revert subjects.
-It uses Git diff statistics for added or modified source files and SHA-256
-anchors from the current checkout. Test names and directories, deleted
-files, symlinks and binary diffs are excluded. The heuristics can miss
-unusual names. Review each proposal against its commit.
+500). The extractor looks for corrective replacements in production
+hunks with a fix or revert message, or an accompanying test change.
+Drafts describe the forbidden expression and its replacement. A candidate
+must accept both the corrected file and the current checkout. Test files,
+deleted files, symlinks and binary diffs are excluded.
 
 By default both the CLI and the single-workspace MCP tool `extract_pitfalls`
 only preview drafts. CLI `--write-drafts` adds new commit IDs to
 `.repobrain/pitfall_drafts.jsonl` and preserves previous reviews.
 `--dry-run` always prevents writes. Drafts never count as recurrences or
-appear in context. Use `rb log-pitfall` separately for verified lessons.
+appear in context. Review each proposal against its commit.
+
+Use `rb log-mistake` to record the strongest correction from a specific
+commit or diff. A fresh, executable rule can take effect immediately.
+
+```bash
+rb log-mistake --from-commit HEAD --dry-run --json
+rb log-mistake --from-diff staged --test-failure "Expected 51 cents, got 50"
+rb log-mistake --from-diff working --dry-run
+```
+
+Python call bans use `ast_call`, including simple aliases. Argument-specific
+changes and non-Python corrections use `regex`. If no matcher distinguishes
+the fix, use `rb log-pitfall` to record the lesson in prose.
 
 Anchor pitfalls and decisions to existing production files. Both log commands
 discard test paths from mixed selections and reject test-only selections before
@@ -173,6 +186,9 @@ becomes an `advisory_reminder` on the second occurrence. To enable a
 check, record the same ID with an explicit `--forbidden-regex` or quote
 the forbidden call in the prevention rule, as in “Never call `round()`
 on billing amounts.” RepoBrain derives an AST rule from quoted calls.
+Case-sensitive pitfall patterns of the exact form `\bNAME\s*\(` also use
+Python call matching, including those in older pitfall records. Set
+`"matcher": "regex"` in a manual rule for literal regex semantics.
 
 Manual rules in `.repobrain/guardrails.json` can use the following forms.
 

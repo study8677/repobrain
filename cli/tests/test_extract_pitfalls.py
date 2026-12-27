@@ -179,6 +179,8 @@ def test_log_mistake_working_and_staged_use_different_diffs(tmp_path, repo):
     assert recorded["guardrail"]["scope_glob"] == ["src/pay.py"]
     assert recorded["anchors"][0]["file"] == "src/pay.py"
     assert recorded["draft"]["candidate_forbidden_call"] == "round"
+    assert recorded["draft"]["candidate_matcher"] == recorded["guardrail"]["matcher"] == "ast_call"
+    assert recorded["guardrail"]["forbidden_calls"] == ["round"]
     assert recorded["guardrail"]["forbidden_regex"] == recorded["draft"]["candidate_forbidden_regex"]
     assert lk.check_guardrails(tmp_path)["passed"]
     atomic_write_text(tmp_path / "src/pay.py", "return round(value)")
@@ -193,6 +195,7 @@ def test_log_mistake_commit_can_record_without_a_fix_subject(tmp_path, repo):
     result = capture(tmp_path, "--from-commit", sha[:10], "--test-failure", "hung sk-live1234567890")
     assert sha[:12] in result["prevention_rule"] and "timeout=10" in result["prevention_rule"]
     assert result["draft"]["commit"] == sha
+    assert result["draft"]["candidate_matcher"] == result["guardrail"]["matcher"] == "regex"
     assert result["recording"]["escalated"]
     assert "sk-live" not in json.dumps(result)
     assert "sk-live" not in (tmp_path / ".repobrain/pitfalls.jsonl").read_text(encoding="utf-8")
@@ -247,3 +250,41 @@ def test_secret_in_production_change_does_not_enter_draft(tmp_path, repo):
     assert not invoke(tmp_path, "--write-drafts")["drafts"]
     assert "No concrete" in capture(tmp_path, "--from-commit", "HEAD", code=1)["error"]
     assert not (tmp_path / ".repobrain").exists()
+
+
+def test_logged_call_uses_index_ast_and_ignores_explanatory_text(tmp_path, repo):
+    repo("init", {"billing.py": "amount = round(x)\n"})
+    sha = repo("fix: preserve half cents", {"billing.py": "# Avoid round()\namount = ratio_cents(x)\n"})
+    draft, = invoke(tmp_path)["drafts"]
+    assert draft["candidate_matcher"] == "ast_call"
+    recorded = capture(tmp_path, "--from-commit", sha)
+    assert recorded["guardrail"]["forbidden_calls"] == ["round"]
+    assert lk.check_guardrails(tmp_path)["passed"]
+    source = tmp_path / "billing.py"
+    atomic_write_text(source, "nearest = round\namount = nearest(x)\n")
+    git(tmp_path, "add", "billing.py")
+    atomic_write_text(source, 'message = "Never call round()"\n')
+    assert lk.check_guardrails(tmp_path)["passed"]
+    violation, = lk.check_guardrails(tmp_path, staged=True)["violations"]
+    assert violation["matcher"] == "ast_call" and violation["line"] == 2
+
+
+def test_alias_remaining_in_fix_disqualifies_call_ban(tmp_path, repo):
+    repo("init", {"billing.py": "nearest = round\nnearest(y)\nround(x)\n"})
+    repo("fix: only one call", {"billing.py": "nearest = round\nnearest(y)\nratio_cents(x)\n"})
+    assert not invoke(tmp_path)["drafts"]
+    assert "No concrete" in capture(tmp_path, "--from-commit", "HEAD", code=1)["error"]
+    # A later cleanup cannot retroactively make the first fix safe.
+    atomic_write_text(tmp_path / "billing.py", "ratio_cents(x)\n")
+    assert not invoke(tmp_path)["drafts"]
+
+
+def test_non_python_call_uses_regex(tmp_path, repo):
+    repo("init", {"billing.js": "round(x);"})
+    repo("fix: rounding", {"billing.js": "ratio_cents(x);"})
+    result = capture(tmp_path, "--from-commit", "HEAD")
+    assert result["draft"]["candidate_matcher"] == result["guardrail"]["matcher"] == "regex"
+    assert not result["guardrail"]["forbidden_calls"]
+    atomic_write_text(tmp_path / "billing.js", "// round(x)\nround(x);")
+    violation, = lk.check_guardrails(tmp_path)["violations"]
+    assert violation["line"] == 2
