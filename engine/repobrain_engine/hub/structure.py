@@ -12,6 +12,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from repobrain_engine.hub._constants import LANG_MAP
+from repobrain_engine.hub._source_paths import is_test_path
 from repobrain_engine.hub._utils import scan_file_allowed
 
 
@@ -192,7 +193,7 @@ def generate_module_context(root: Path, module_name: str) -> str:
             rel = item.relative_to(root)
         except ValueError:
             continue
-        if _should_skip(rel, venv_dirs):
+        if _should_skip(rel, venv_dirs) or is_test_path(rel):
             continue
         ext = item.suffix.lower()
         if ext not in LANG_MAP:

@@ -24,7 +24,6 @@ def test_init_reports_only_copied_templates(tmp_path: Path, monkeypatch, force: 
     target.mkdir()
     (target / "custom.txt").write_text("my customization", encoding="utf-8")
     monkeypatch.setattr(cli, "_get_templates_dir", lambda: templates)
-    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
 
     args = ["init", str(target)]
     if force:
@@ -131,8 +130,8 @@ def test_init_next_step_cd_is_one_shell_argument(
 ) -> None:
     """The printed cd command must work for directory names with spaces."""
     # Wide enough that the panel does not wrap the path.
-    monkeypatch.setattr(cli, "console", Console(width=1000))
-    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setattr(cli, "console", Console(width=1000, color_system=None))
     target = tmp_path / name
 
     result = runner.invoke(app, ["init", str(target)])
@@ -145,10 +144,11 @@ def test_init_next_step_cd_is_one_shell_argument(
 
 def test_shell_quote_uses_double_quotes_on_windows(monkeypatch) -> None:
     """cmd.exe and PowerShell both accept double quotes, but not POSIX escapes."""
-    monkeypatch.setattr(cli.os, "name", "nt")
-    assert cli._shell_quote(r"C:\work\demo") == r"C:\work\demo"
-    assert cli._shell_quote(r"C:\work\My Project") == r'"C:\work\My Project"'
-    assert cli._shell_quote(r"C:\Users\R&D (1)\demo") == r'"C:\Users\R&D (1)\demo"'
+    with monkeypatch.context() as m:
+        m.setattr(cli.os, "name", "nt")
+        assert cli._shell_quote(r"C:\work\demo") == r"C:\work\demo"
+        assert cli._shell_quote(r"C:\work\My Project") == r'"C:\work\My Project"'
+        assert cli._shell_quote(r"C:\Users\R&D (1)\demo") == r'"C:\Users\R&D (1)\demo"'
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell quoting")

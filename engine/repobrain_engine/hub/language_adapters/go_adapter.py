@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path
 
+from repobrain_engine.hub._source_paths import is_test_path
 from repobrain_engine.hub.language_adapters.base import FileSemantics, SymbolDef
 
 
@@ -61,7 +62,7 @@ class GoLanguageAdapter:
         imports = self._extract_imports(content)
         symbols = self._extract_symbols(content, package_name)
         entrypoints = [symbol.name for symbol in symbols if symbol.is_entrypoint]
-        is_test_file = rel_path.endswith("_test.go")
+        is_test_file = is_test_path(rel_path)
         signature_summary = self._build_signature_summary(
             rel_path=rel_path,
             package_name=package_name,

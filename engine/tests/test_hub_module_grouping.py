@@ -5,6 +5,7 @@ import pytest
 
 from repobrain_engine.hub import module_grouping
 from repobrain_engine.hub._constants import WORKSPACE_ROOT_MODULE_ID
+from repobrain_engine.hub.fact_extraction import fact_prompt
 from repobrain_engine.hub.module_grouping import (
     MAX_FILES_PER_GROUP,
     _classify_file,
@@ -107,7 +108,7 @@ def test_load_module_files_ignores_test_names_above_checkout(
         tests_by_path["tests/service.py"],
     ):
         assert test_file.category == "test"
-        assert test_file.effective_tokens == int(test_file.raw_tokens * 0.3)
+        assert test_file.effective_tokens == 0
 
 
 def test_load_module_files_preserves_semantic_test_detection(
@@ -131,7 +132,8 @@ def test_load_module_files_preserves_semantic_test_detection(
     assert len(loaded) == 1
     assert loaded[0].category == "test"
     assert loaded[0].raw_tokens == expected_raw
-    assert loaded[0].effective_tokens == int(expected_raw * 0.3)
+    assert loaded[0].effective_tokens == 0
+    assert group_files(loaded, workspace) == []
 
 
 def test_load_module_files_limits_workspace_root_to_direct_files(tmp_path: Path) -> None:
@@ -209,10 +211,7 @@ def test_typescript_grouping_uses_local_import_edges(tmp_path: Path) -> None:
         }.issubset(set(paths))
         for paths in group_paths
     )
-    assert any(
-        paths == ["src/feature/__tests__/service.test.ts"]
-        for paths in group_paths
-    )
+    assert all("src/feature/__tests__/service.test.ts" not in paths for paths in group_paths)
 
 
 def _write_text(path: Path, content: str) -> None:
@@ -242,8 +241,8 @@ def test_tiny_group_merges_respect_limits(
     assert len({group.name for group in groups}) == len(groups)
 
 
-def test_group_files_chunks_all_test_modules(tmp_path: Path) -> None:
-    """All-test modules should not bypass group chunking."""
+def test_group_files_skips_large_all_test_modules(tmp_path: Path) -> None:
+    """No test group should be scheduled, regardless of file count."""
     tests_dir = tmp_path / "tests"
     tests_dir.mkdir()
     for idx in range(MAX_FILES_PER_GROUP + 5):
@@ -257,10 +256,31 @@ def test_group_files_chunks_all_test_modules(tmp_path: Path) -> None:
     loaded = load_module_files(tests_dir, tmp_path)
     groups = group_files(loaded, tmp_path, token_budget=100_000)
 
-    assert len(groups) == 2
-    assert all(group.name.startswith("tests") for group in groups)
-    assert all(0 < len(group.files) <= MAX_FILES_PER_GROUP for group in groups)
-    assert all(len(format_group_context(group)) < 1_048_576 for group in groups)
+    assert len(loaded) > MAX_FILES_PER_GROUP
+    assert groups == []
+    assert detect_modules(tmp_path) == []
+
+
+@pytest.mark.parametrize("budget", [5, 100_000])
+def test_group_files_excludes_tests_before_budgeting(tmp_path, budget):
+    production = ["attestation.py", "latest.py", "contest.ts", "protest.go", "testimony.py"]
+    tests = [
+        "test_api.py", "api_test.go", "conftest.py", "service_tests.py", "api.spec.ts", "api.test.js",
+        "tests/helpers.py", "__tests__/fixture.ts", "specs/service.rb", "api_spec.rb",
+    ]
+    for name in production:
+        _write_text(tmp_path / "src" / name, "value = 12345\n")
+    for name in tests:
+        _write_text(tmp_path / "src" / name, "TEST_ONLY_CONTENT = 12345\n")
+
+    files = load_module_files(tmp_path / "src", tmp_path)
+    groups = group_files(files, tmp_path, token_budget=budget)
+
+    assert sorted(f.rel_path for g in groups for f in g.files) == sorted("src/" + p for p in production)
+    assert all(not g.name.startswith("tests") for g in groups)
+    assert all("TEST_ONLY_CONTENT" not in format_group_context(g) for g in groups)
+    assert all("TEST_ONLY_CONTENT" not in fact_prompt(tmp_path, g, 0) for g in groups)
+    assert sum(g.total_tokens for g in groups) == len(production) * (len("value = 12345\n") // 4)
 
 
 def test_group_files_disambiguates_identical_directory_names(tmp_path: Path) -> None:

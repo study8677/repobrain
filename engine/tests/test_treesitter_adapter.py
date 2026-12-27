@@ -149,18 +149,19 @@ def test_swift_import_extraction_requires_whitespace_after_kind(statement, expec
 
 
 @pytest.mark.parametrize(
-    ("rel_path", "filename", "expected"),
+    ("rel_path", "expected"),
     [
-        ("src/UserTest.java", "UserTest.java", True),
-        ("src/UserTests.java", "UserTests.java", True),
-        ("src/OrderTest.cs", "OrderTest.cs", True),
-        ("src/OrderTests.cs", "OrderTests.cs", True),
-        ("src/ParserTests.swift", "ParserTests.swift", True),
-        ("src/MainTest.kt", "MainTest.kt", True),
-        ("src/UserService.java", "UserService.java", False),
-        ("src/protests.swift", "protests.swift", False),
-        ("src/latest.java", "latest.java", False),
+        ("src/UserTest.java", True),
+        ("src/UserTests.java", True),
+        ("src/OrderTest.cs", True),
+        ("src/OrderTests.cs", True),
+        ("src/ParserTests.swift", True),
+        ("src/MainTest.kt", True),
+        ("src/UserService.java", False),
+        ("src/protests.swift", False),
+        ("src/latest.java", False),
     ],
 )
-def test_is_test_file_recognizes_plural_tests_suffixes(rel_path, filename, expected):
-    assert TreeSitterLanguageAdapter._is_test_file(rel_path, filename) is expected
+def test_is_test_file_recognizes_plural_tests_suffixes(tmp_path, rel_path, expected):
+    result = analyze_source_file(tmp_path, tmp_path / rel_path, rel_path=rel_path, content="")
+    assert result.is_test_file is expected
