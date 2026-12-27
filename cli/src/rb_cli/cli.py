@@ -755,7 +755,7 @@ def extract_pitfalls_cmd(
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview only, even with --write-drafts."),
     json_output: bool = typer.Option(False, "--json", help="Emit structured drafts and diff statistics."),
 ) -> None:
-    """Suggest pitfall drafts from recent fixes and reverts offline. Read-only by default."""
+    """Find concrete mistakes in fixes, reverts and test-backed changes. Preview by default."""
     try:
         from repobrain_engine.hub.pitfall_extraction import extract_pitfalls
 
@@ -770,12 +770,39 @@ def extract_pitfalls_cmd(
     else:
         typer.echo(f"Scanned {result['scanned']} commits, found {len(result['drafts'])} draft(s)")
         for draft in result["drafts"]:
-            typer.echo(f"{draft['commit'][:12]}  {draft['title']}")
-            typer.echo("  " + ", ".join(draft["scope"]))
+            typer.echo(draft["prevention_rule"])
+            typer.echo("  Candidate regex: " + draft["candidate_forbidden_regex"])
         if result["dry_run"]:
             typer.echo("Preview only. Use --write-drafts to save for review.")
         else:
             typer.echo(f"Saved {result['written']} new draft(s) to {result['draft_file']}")
+
+
+@app.command("log-mistake")
+def log_mistake_cmd(
+    workspace: str = typer.Option(".", "--workspace", "-w", help="Git workspace root."),
+    from_diff: str | None = typer.Option(None, "--from-diff", help="Use staged or working (unstaged) changes."),
+    from_commit: str | None = typer.Option(None, "--from-commit", help="Use a commit SHA or HEAD."),
+    test_failure: str | None = typer.Option(None, "--test-failure", help="Observed regression or failure summary."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without recording or enforcing."),
+    json_output: bool = typer.Option(False, "--json", help="Emit the selected draft and pitfall as JSON."),
+) -> None:
+    """Record the strongest corrected mistake and its executable guardrail."""
+    try:
+        from repobrain_engine.hub.pitfall_extraction import log_mistake
+
+        result = log_mistake(workspace, from_diff=from_diff, from_commit=from_commit,
+                             test_failure=test_failure, dry_run=dry_run)
+    except ImportError as exc:
+        _emit_cli_error(f"{exc}. Install: {_INSTALL_ENGINE_HINT}", json_output=json_output, exit_code=1)
+    except (RuntimeError, ValueError, OSError) as exc:
+        _emit_cli_error(str(exc), json_output=json_output, exit_code=1)
+    if json_output:
+        typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        typer.echo(result["prevention_rule"])
+        typer.echo("Forbidden regex: " + result["draft"]["candidate_forbidden_regex"])
+        typer.echo("Preview only." if dry_run else f"Recorded {result['id']} in {result['source']}")
 
 
 @app.command("diagnose")
