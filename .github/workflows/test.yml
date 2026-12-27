@@ -32,7 +32,7 @@ jobs:
         run: pytest engine/tests/
 
       - name: Check offline evidence and scoring fixtures
-        run: pytest benchmarks/agent-context/test_benchmark.py benchmarks/context-scaling/test_scaling.py
+        run: pytest benchmarks/agent-context/test_benchmark.py benchmarks/context-scaling/test_scaling.py benchmarks/codegraph-comparison/tests/
 
       - name: Verify engine entrypoints
         run: |
