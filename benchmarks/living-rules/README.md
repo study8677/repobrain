@@ -49,16 +49,41 @@ Simulates recurring engineering mistakes and CI guardrail gating:
 - **2nd hit auto-graduation (5 cases)**: exact-ID recurrence, English semantic similarity (`os.environ[` / `os.putenv(`), Chinese semantic similarity (`float(amount` / `round(float(`), bilingual storage overwrite similarity (`target.write_text(` / `open(target, "w")`), and 2nd-hit backtick pattern adoption (`pickle.loads(`) all escalate to `graduated_to_guardrail` and sync `.repobrain/guardrails.json`.
 - **Violation interception & clean-code specificity**: applies 5 violating edit scenarios (9 exact `(guardrail_id, file, line)` violations, including nested subdirectories) and 3 clean/out-of-scope scenarios, requiring **100.0% exact file+line interception** and **0.0% clean-code false positives**.
 
+### Suite E — Polyglot Git drafts and scoped reminders
+
+A 17-commit history mixes fixes in Python, TypeScript, Go, Java and Rust
+with test-only fixes and unrelated changes. The benchmark matches draft
+subjects and production anchors exactly, checks that scopes exclude tests
+and verifies that previewing creates no store.
+
+A separate retrieval check adds 50 similarly worded distractions and five
+twice-observed lessons to the same checkout. Seven file queries check the
+6,000-character response budget and the source of each reminder. For #427,
+the new workspace command receives one home-expansion reminder. The
+covered command and an unrelated edit receive none. This measures
+retrieval from explicitly scoped reports. It does not infer test coverage.
+
+### Suite F — Drift, age and two-hit graduation
+
+The fixture crosses current, changed and missing files with ages of 0, 89,
+90 and 180 days. It checks the exact record IDs and reasons for drift,
+the 90-day decay boundary and the confidence of all 12 records.
+Repeat observations then exercise graduation with stale and expired
+controls. Three additional reports share identical wording across different
+files and symbols. Only the repeated symbol should graduate. Precision and
+recall compare the expected pitfall IDs with the persisted guardrail sources.
+
 ## Measured Results
 
-Real output from running `python3 benchmarks/living-rules/run_benchmark.py`:
+Measured with `python3 benchmarks/living-rules/run_benchmark.py` on the
+v1.1.0 synthetic fixtures. Runtime varies by machine.
 
 ```markdown
 # RepoBrain Living Knowledge & Anti-Recurrence Guardrails Benchmark
 
-- **Verdict**: **PASS** (4/4 suites, 18/18 metrics)
+- **Verdict**: **PASS** (6/6 suites, 29/29 metrics)
 - **Mode**: 100% Offline, Deterministic, Zero-LLM-API (`tempfile.TemporaryDirectory()`)
-- **Environment**: Linux 6.12.115+ (x86_64) | Python 3.13.5 | Total runtime: 454.62 ms
+- **Environment**: Linux 6.12.115+ (x86_64) | Python 3.13.5 | Total runtime: 1559.69 ms
 
 ## Measured Metrics Summary
 
@@ -82,13 +107,26 @@ Real output from running `python3 benchmarks/living-rules/run_benchmark.py`:
 | Suite D | 2nd-Hit Auto-Graduation Accuracy (ID + EN/ZH Similarity) | 100.0% (5/5) | == 100.0% | PASS |
 | Suite D | Violation Interception Rate (Exact File & Line) | 100.0% (9/9) | == 100.0% | PASS |
 | Suite D | Clean-Code False Positive Rate | 0.0% (0/3) | == 0.0% | PASS |
+| Suite E | Git Draft Anchor Precision | 100.0% (5/5) | == 100.0% | PASS |
+| Suite E | Git Draft Anchor Recall | 100.0% (5/5) | == 100.0% | PASS |
+| Suite E | Noisy File Reminder Precision | 100.0% (5/5) | == 100.0% | PASS |
+| Suite E | Noisy File Reminder Recall | 100.0% (5/5) | == 100.0% | PASS |
+| Suite F | Stale Anchor Precision | 100.0% (8/8) | == 100.0% | PASS |
+| Suite F | Stale Anchor Recall | 100.0% (8/8) | == 100.0% | PASS |
+| Suite F | Age Decay Precision | 100.0% (6/6) | == 100.0% | PASS |
+| Suite F | Age Decay Recall | 100.0% (6/6) | == 100.0% | PASS |
+| Suite F | Drift-Adjusted Confidence Accuracy | 100.0% (12/12) | == 100.0% | PASS |
+| Suite F | Two-Hit Graduation Precision | 100.0% (5/5) | == 100.0% | PASS |
+| Suite F | Two-Hit Graduation Recall | 100.0% (5/5) | == 100.0% | PASS |
 
 ## Suite Runtime Breakdown
 
 | Suite | Title | Runtime (ms) | Status |
 | --- | --- | ---: | :---: |
-| `suite_a` | Suite A — Rule & Pitfall Recall Precision / Recall | 272.77 | PASS |
-| `suite_b` | Suite B — Post-Edit Drift Detection Accuracy | 43.82 | PASS |
-| `suite_c` | Suite C — Expiry Detection Accuracy | 31.95 | PASS |
-| `suite_d` | Suite D — 2-Hit Guardrail Escalation & 100% Violation Interception | 94.14 | PASS |
+| `suite_a` | Suite A — Rule & Pitfall Recall Precision / Recall | 447.85 | PASS |
+| `suite_b` | Suite B — Post-Edit Drift Detection Accuracy | 74.90 | PASS |
+| `suite_c` | Suite C — Expiry Detection Accuracy | 74.93 | PASS |
+| `suite_d` | Suite D — 2-Hit Guardrail Escalation & 100% Violation Interception | 152.97 | PASS |
+| `suite_e` | Suite E — Polyglot Git Drafts and Scoped Reminders | 569.48 | PASS |
+| `suite_f` | Suite F — Anchor Drift, Age Decay and Two-Hit Graduation | 220.08 | PASS |
 ```
