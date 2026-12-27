@@ -6,6 +6,8 @@ from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path
 
+import regex
+
 from repobrain_engine.hub._source_paths import is_test_path
 from repobrain_engine.hub.language_adapters.base import FileSemantics, SymbolDef
 
@@ -24,8 +26,9 @@ _GO_ASCII_ESCAPE_RE = re.compile(
     r"\\(?:(?:x|u00|U000000)(?P<hex>[0-7][0-9A-Fa-f])|(?P<octal>[01][0-7]{2}))"
 )
 _IMPORT_SINGLE_RE = re.compile(r"^\s*import\s+")
-_IMPORT_SPEC_RE = re.compile(
-    r'^\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*|\.)\s+)?(?:"([^"]+)"|`([^`]+)`)'
+# Go identifiers start with a Unicode letter or underscore and may then include decimal digits.
+_IMPORT_SPEC_RE = regex.compile(
+    r'^\s*(?:(?:[\p{L}_][\p{L}\p{Nd}_]*|\.)\s+)?(?:"([^"]+)"|`([^`]+)`)'
 )
 _IMPORT_BLOCK_START_RE = re.compile(r"^\s*import\s*\(\s*(?://.*)?$")
 _IMPORT_BLOCK_END_RE = re.compile(r"^\s*\)\s*(?://.*)?$")
