@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from repobrain_engine.hub.contracts import ImpactDecision, ImpactVerification
+from repobrain_engine.hub.contracts import ChangeRecord, ImpactDecision, ImpactVerification
 from repobrain_engine.hub.incremental import (
     _remove_orphan_agent_docs,
     DirtyWorktreeError,
@@ -17,13 +17,12 @@ from repobrain_engine.hub.incremental import (
     incremental_refresh,
     save_snapshot,
 )
-from repobrain_engine.hub.impact import build_impact_plan, build_initial_candidates
+from repobrain_engine.hub.impact import _production_changes, build_impact_plan, build_initial_candidates
 from repobrain_engine.hub.storage import (
     create_generation,
     knowledge_root,
     promote_generation,
     read_current_pointer,
-    use_knowledge_root,
 )
 
 
@@ -110,12 +109,43 @@ def test_change_set_uses_commits_and_detects_signature_change(tmp_path: Path) ->
     assert "def value(flag: bool)" in changes[0].patch
 
 
-def test_multi_group_artifacts_never_create_single_file_shadow(tmp_path: Path) -> None:
+@pytest.mark.asyncio
+async def test_test_only_commit_updates_structure_without_model_calls(tmp_path, monkeypatch):
+    head = _init_repo(tmp_path)
+    baseline = _install_baseline(tmp_path, head)
+    (tmp_path / "src/test_service.py").write_text("from service import value\nassert value()\n", encoding="utf-8")
+    _git(tmp_path, "add", "src/test_service.py")
+    _git(tmp_path, "commit", "-qm", "add tests")
+    monkeypatch.setattr("repobrain_engine.hub.impact._run_json_agent", lambda **kw: pytest.fail(kw["name"]))
+
+    status = await incremental_refresh(tmp_path, model="unused")
+
+    assert status.overall_status == "success"
+    assert status.token_usage.attempts == 0
+    root = knowledge_root(tmp_path)
+    snapshot = json.loads((root / "snapshot.json").read_text(encoding="utf-8"))
+    assert snapshot["groups"] == baseline["groups"]
+    assert "src/test_service.py" not in snapshot["file_to_group"]
+    assert "test_service.py" in (root / "structure.md").read_text(encoding="utf-8")
+
+
+def test_impact_keeps_only_production_side_of_test_renames():
+    changes = [
+        ChangeRecord(change_type="renamed", old_path="src/latest.py", path="tests/latest.py",
+                     old_symbols=["load"], patch="test body"),
+        ChangeRecord(change_type="renamed", old_path="src/test_a.py", path="src/contest.py",
+                     new_symbols=["run"], patch="test body"),
+        ChangeRecord(change_type="renamed", old_path="tests/a.py", path="tests/b.py"),
+    ]
+    assert _production_changes(changes) == [
+        ChangeRecord(change_type="deleted", path="src/latest.py", old_symbols=["load"]),
+        ChangeRecord(change_type="added", path="src/contest.py", new_symbols=["run"]),
+    ]
+
+
+def test_multi_group_artifacts_never_create_single_file_shadow(tmp_path: Path, monkeypatch) -> None:
     _init_repo(tmp_path)
-    test_file = tmp_path / "src" / "test_service.py"
-    test_file.write_text("def test_value():\n    assert True\n", encoding="utf-8")
-    _git(tmp_path, "add", ".")
-    _git(tmp_path, "commit", "-qm", "add tests group")
+    monkeypatch.setattr("repobrain_engine.hub.module_grouping.MAX_FILES_PER_GROUP", 1)
     snapshot = build_workspace_snapshot(tmp_path, _git(tmp_path, "rev-parse", "HEAD"))
     artifacts = {entry["artifact_path"] for entry in snapshot["groups"].values()}
     assert "agents/src.md" not in artifacts
@@ -150,7 +180,6 @@ def test_non_source_config_token_selects_consuming_group() -> None:
         "reverse_dependencies": {},
         "edge_reasons": {},
     }
-    from repobrain_engine.hub.contracts import ChangeRecord
 
     candidates, _ = build_initial_candidates([ChangeRecord.model_validate(change)], snapshot, snapshot)
 
@@ -173,11 +202,11 @@ async def test_public_impact_expands_reverse_dependencies_layer_by_layer(
         "reverse_dependencies": {"a": ["b"], "b": ["c"]},
         "edge_reasons": {"b->a": ["b imports a"], "c->b": ["c imports b"]},
     }
-    from repobrain_engine.hub.contracts import ChangeRecord
 
     change = ChangeRecord(path="a.py", change_type="modified", patch="public API changed")
 
     async def planner(changes, candidates, model, **kwargs):
+        assert changes == [change]
         return [
             ImpactDecision(
                 group_id=candidate.group_id,
@@ -191,6 +220,7 @@ async def test_public_impact_expands_reverse_dependencies_layer_by_layer(
         ]
 
     async def verifier(changes, candidates, decisions, model):
+        assert changes == [change]
         return ImpactVerification(decisions=decisions, approved=True)
 
     monkeypatch.setattr("repobrain_engine.hub.impact.run_impact_planner", planner)
@@ -201,7 +231,7 @@ async def test_public_impact_expands_reverse_dependencies_layer_by_layer(
         baseline_generation="base",
         baseline={**snapshot, "head_sha": "base"},
         target=snapshot,
-        changes=[change],
+        changes=[change, ChangeRecord(path="tests/a.py", change_type="modified", patch="test body")],
         model=object(),
         max_rounds=3,
     )

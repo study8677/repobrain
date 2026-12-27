@@ -11,6 +11,18 @@ that core.
 3. Keep docs aligned when you change install flows, environment variables,
    supported Python versions, or plugin commands.
 
+## Scope Policy
+
+RepoBrain is a **project-level living rules, architectural decisions, and
+anti-recurrence pitfall knowledge layer** (项目级活规则、架构决策与防复发踩坑知识层).
+It is NOT a full-language static analysis compiler or LSP.
+
+- Long-tail hand-written regex patches for single-framework or niche syntax
+  variants (in `context_extraction.py` and hand-written regex adapters) are
+  frozen. Do not submit new ones.
+- Parsing work should converge onto
+  `engine/repobrain_engine/hub/language_adapters/treesitter_adapter.py`.
+
 ## Local Setup
 
 ```bash

@@ -11,7 +11,7 @@ import pytest
 from repobrain_engine import _cli_entry
 from repobrain_engine.hub import context_index
 from repobrain_engine.hub._utils import run_git
-from repobrain_engine.hub.context_pipeline import _normalized_file_path, _pack, _size, query_context
+from repobrain_engine.hub.context_pipeline import _literal_hits, _normalized_file_path, _pack, _size, query_context
 from repobrain_engine.hub.project_scope import resolve_scope
 from repobrain_engine.hub.project_pipeline import (
     project_status,
@@ -299,6 +299,25 @@ def test_budget_counts_whole_rows_and_preserves_endpoint_indices(shop):
         assert row["text"] == "\n".join(src[start - 1 : end])
 
 
+def test_budget_remaps_links_and_impact_after_oversized_first_row():
+    items = [dict(text="x" * 1000), dict(text="A"), dict(text="B")]
+    links = [dict(source=0, target=1), dict(source=1, target=2)]
+    impact = [dict(via=2, index=0), dict(via=2, index=1)]
+    doc = _pack(dict(matches=3), items, links, impact, 300)
+
+    assert doc["evidence"] == items[1:]
+    assert doc["links"] == [dict(source=0, target=1)]
+    assert doc["impact"] == [dict(via=1, index=0)]
+    assert (doc["omitted"], doc["omitted_links"], doc["omitted_impact"]) == (1, 1, 1)
+    for field, keys, expected in (
+        ("links", ("source", "target"), ["A", "B"]),
+        ("impact", ("via", "index"), ["B", "A"]),
+    ):
+        row, = doc[field]
+        assert [doc["evidence"][row[key]]["text"] for key in keys] == expected
+    assert len(json.dumps(doc, ensure_ascii=False, separators=(",", ":"))) == 166 <= 300
+
+
 def test_budget_keeps_first_evidence_row_that_fits_exactly():
     row = dict(text="x" * 402)
     doc = _pack(dict(matches=1), [row], [], [], 512)
@@ -575,6 +594,31 @@ def test_definition_ranks_above_calls_beside_another_declaration(
     doc = query_context(repo, anchors=["computeTotal"])
 
     assert [row["path"] for row in doc["evidence"]] == [path, *calls]
+
+
+def test_literal_hits_only_penalize_test_paths_and_markdown(tmp_path):
+    production = [
+        "src/normal.py", "src/latest.py", "src/contest.py", "src/protest.py",
+        "src/attestation.py", "src/contest.ts", "src/protest.go", "latest/Contest.java",
+        "contest/protests/service.py", "src/testimony.py",
+    ]
+    penalized = [
+        "test/helper.py", "src/Tests/helper.py", "src/__tests__/helper.ts",
+        "src/spec/helper.rb", "src/test_load.py", "src/load_test.go",
+        "src/load.spec.ts", "src/load.test.jsx", "src/LoadTest.java",
+        r"src\tests\helper.py", "docs/guide.md",
+    ]
+    matches = {path: ["load()"] for path in production + penalized}
+    matches["comment.py"] = ["# load()"]
+    repo = context_index.Checkout("app", tmp_path, "", set(matches), False, {}, False, matches=matches)
+
+    hits = _literal_hits({"app": repo}, ["load"], set())
+
+    assert hits == [
+        *((25, ("app", path, 1)) for path in sorted(production)),
+        (17, ("app", "comment.py", 1)),
+        *((15, ("app", path, 1)) for path in sorted(penalized)),
+    ]
 
 
 def test_partial_identifier_does_not_mask_an_exact_call(tmp_path, commit_workspace):

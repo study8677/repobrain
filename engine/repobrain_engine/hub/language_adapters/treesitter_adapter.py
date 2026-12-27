@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from repobrain_engine.hub._source_paths import is_test_path
 from repobrain_engine.hub.language_adapters.base import FileSemantics, SymbolDef
 
 _SUFFIX_TO_SPEC: dict[str, tuple[str, str]] = {
@@ -181,7 +182,7 @@ class TreeSitterLanguageAdapter:
         )
         package_name = package_box[0]
 
-        is_test = self._is_test_file(rel_path, abs_path.name)
+        is_test = is_test_path(rel_path)
         package_identity, provided_modules = self._derive_module_identities(
             ts_lang=ts_lang,
             rel_path=rel_path,
@@ -505,24 +506,6 @@ class TreeSitterLanguageAdapter:
                 if parent != Path("."):
                     normalized.append((parent / imp).as_posix())
         return normalized
-
-    @staticmethod
-    def _is_test_file(rel_path: str, filename: str) -> bool:
-        lower = filename.lower()
-        rel_lower = rel_path.lower().replace("\\", "/")
-        if "/tests/" in f"/{rel_lower}" or "/test/" in f"/{rel_lower}" or "/__tests__/" in f"/{rel_lower}":
-            return True
-        stem = Path(lower).stem
-        return (
-            stem.startswith("test_")
-            or stem.endswith("_test")
-            or stem.endswith(("test", "tests"))
-            and filename != lower
-            and filename.endswith(("Test.java", "Tests.java", "Test.kt", "Tests.cs", "Test.cs", "Tests.swift"))
-            or stem.endswith("_spec")
-            or ".test." in lower
-            or ".spec." in lower
-        )
 
     @staticmethod
     def _build_signature_summary(

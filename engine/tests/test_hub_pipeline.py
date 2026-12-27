@@ -23,6 +23,8 @@ def test_format_scan_report_basic() -> None:
         has_ci=True,
         has_docker=False,
         readme_snippet="# My Project",
+        entry_points={"src/contest.ts": "load()", "src/test_api.py": "test_only()"},
+        scanned_file_samples=["src/latest.py", "tests/suite.py"],
     )
     result = _format_scan_report(report)
     assert "Python: 10" in result
@@ -30,6 +32,8 @@ def test_format_scan_report_basic() -> None:
     assert "pyproject.toml" in result
     assert "src, tests" in result
     assert "My Project" in result
+    assert "load()" in result and "src/latest.py" in result
+    assert "test_only()" not in result and "tests/suite.py" not in result
 
 
 def test_format_scan_report_empty() -> None:
@@ -169,8 +173,10 @@ async def test_refresh_scan_only_can_be_enabled_from_env_file(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("has_production", [True, False])
 async def test_generic_host_runner_full_refresh_promotes_generation(
     tmp_path: Path,
+    has_production,
     monkeypatch,
     commit_workspace,
 ) -> None:
@@ -181,7 +187,7 @@ async def test_generic_host_runner_full_refresh_promotes_generation(
     runner = tmp_path.parent / f"{tmp_path.name}-generic-runner.py"
     runner.write_text(
         "import sys\n"
-        "sys.stdin.read()\n"
+        "assert 'TEST_ONLY_BODY' not in sys.stdin.read()\n"
         "print('# Generated\\n\\nHost runner output.')\n",
         encoding="utf-8",
     )
@@ -195,7 +201,11 @@ async def test_generic_host_runner_full_refresh_promotes_generation(
     monkeypatch.setenv("RB_HOST_COMMAND", f"{shlex.quote(sys.executable)} {shlex.quote(str(runner))}")
     monkeypatch.setenv("RB_HOST_OUTPUT_MODE", "stdout")
 
-    (tmp_path / "main.py").write_text("value = 1\n", encoding="utf-8")
+    if has_production:
+        (tmp_path / "latest.py").write_text("value = 1\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/helpers.py").write_text("TEST_ONLY_BODY = 1\n", encoding="utf-8")
+    (tmp_path / "test_main.py").write_text("TEST_ONLY_BODY = 2\n", encoding="utf-8")
     commit_workspace(tmp_path)
 
     from repobrain_engine.config import reset_settings
@@ -211,10 +221,15 @@ async def test_generic_host_runner_full_refresh_promotes_generation(
     assert status.overall_status == "success"
     assert status.exit_code == 0
     assert not status.warnings
-    assert status.token_usage.attempts == status.token_usage.unmetered_attempts == 2
+    # One conventions call, plus a module call only for production code.
+    assert status.token_usage.attempts == status.token_usage.unmetered_attempts == (2 if has_production else 1)
+    assert status.stages["module_docs"] == ("success" if has_production else "skipped")
     assert "module_registry" in status.stage_durations_seconds
     assert generation_root is not None
-    assert "Generated" in (generation_root / "map.md").read_text(encoding="utf-8")
+    module_map = (generation_root / "map.md").read_text(encoding="utf-8")
+    assert ("Generated" in module_map) == has_production
+    assert ("latest.py" in module_map) == has_production
+    assert "test_main.py" not in module_map and "helpers.py" not in module_map
     assert (generation_root / "map_entries.json").is_file()
     assert (generation_root / "modules" / "_git_insights.md").exists()
 

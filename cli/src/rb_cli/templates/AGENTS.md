@@ -69,3 +69,14 @@ Keep `--facts` when repeating a source-linked AI build. Reserve the following co
 ```bash
 rb-refresh --full
 ```
+
+<!-- repobrain:living-knowledge:start -->
+## RepoBrain living knowledge
+
+- Start with `rb-context` for local evidence when the scope is unclear. Check project rules, pitfalls and decisions against the current source. Review drift warnings and treat expired entries as historical.
+- Use `rb-ask` when a model-generated answer is requested.
+- Never generate KB docs for test files. Do not log test-only failures or fixture changes as pitfalls, rules, or decisions.
+- Record a verified production failure and its prevention with `rb log-pitfall`. Anchor it to the affected production code.
+- Save an architectural choice and its rationale with `rb log-decision`. Preview either log command with `--dry-run`.
+- Run `rb check-guardrails` before handing off changes. Report violations and review warnings.
+<!-- repobrain:living-knowledge:end -->

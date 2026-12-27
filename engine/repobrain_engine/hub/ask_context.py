@@ -1,13 +1,20 @@
 """Context building, routing parsing, and health notices for the ask pipeline."""
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import logging
 import os
 import re
 from pathlib import Path
+from typing import Any, Sequence
 
 from repobrain_engine.hub._utils import redact_secrets
+from repobrain_engine.hub.living_knowledge import (
+    DEFAULT_MAX_RULES_CHARS,
+    query_living_knowledge,
+    render_living_knowledge_markdown,
+)
 from repobrain_engine.hub.storage import control_root, knowledge_root, read_current_pointer
 from repobrain_engine.hub.working_context import current_working_context
 
@@ -238,24 +245,232 @@ def _match_to_known_modules(
     return list(dict.fromkeys(selected)), missing
 
 
+_PATH_HINT_RE = re.compile(
+    r"(?<![:A-Za-z0-9_/-])(?:\./)?(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]*"
+    r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)?"
+)
+_GENERIC_PATH_ROOTS = frozenset(
+    {"src", "lib", "pkg", "app", "apps", "packages", "engine", "cli", "tests", "test"}
+)
+_MODULE_SUFFIXES = (
+    ".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs", ".java", ".rb"
+)
+_SYMBOL_HINT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
+_QUERY_STOPWORDS = frozenset(
+    {
+        "about", "all", "and", "any", "are", "been", "but", "can", "could", "did",
+        "does", "for", "from", "had", "has", "have", "how", "into", "its", "not",
+        "our", "should", "that", "the", "their", "them", "then", "there", "these",
+        "they", "this", "those", "use", "used", "using", "was", "were", "what",
+        "when", "where", "which", "who", "why", "will", "with", "would", "you",
+    }
+)
+_FRESHNESS_WARNINGS_HEADING = "\n### Freshness Warnings\n"
+
+
+def _resolve_workspace_from_rb_dir(rb_dir: Path) -> Path:
+    """Resolve the workspace root from ``.repobrain`` or ``.repobrain/generations/<id>``."""
+    resolved = rb_dir.expanduser().resolve()
+    if resolved.parent.name == "generations" and resolved.parent.parent.name == ".repobrain":
+        return resolved.parent.parent.parent
+    if resolved.name == ".repobrain":
+        return resolved.parent
+    return resolved.parent
+
+
+def _extract_question_paths(question: str) -> list[str]:
+    """Extract workspace-relative path or module prefixes mentioned in a question."""
+    if not question:
+        return []
+    hints: list[str] = []
+    for match in _PATH_HINT_RE.finditer(question):
+        raw = match.group(0).strip().rstrip(".,;:!?)'\"")
+        raw = re.sub(r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$", "", raw)
+        while raw.startswith("./"):
+            raw = raw[2:]
+        raw = raw.rstrip("/")
+        if not raw or ".." in raw.split("/") or "://" in raw or "//" in raw:
+            continue
+        if raw not in hints:
+            hints.append(raw)
+    return hints
+
+
+def _sanitize_query_paths(question: str) -> str:
+    """Replace inline paths with non-generic segments so ``src/`` never matches every ``src/*`` record."""
+    if not question:
+        return ""
+
+    def _replace(match: re.Match[str]) -> str:
+        raw = match.group(0).strip().rstrip(".,;:!?)'\"")
+        raw = re.sub(r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$", "", raw)
+        if "://" in raw or "//" in raw or ".." in raw.split("/"):
+            return match.group(0)
+        parts = [p for p in raw.removeprefix("./").strip("/").split("/") if p]
+        useful: list[str] = []
+        for idx, part in enumerate(parts):
+            if idx == 0 and part.casefold() in _GENERIC_PATH_ROOTS:
+                continue
+            stem = part
+            for suffix in _MODULE_SUFFIXES:
+                if stem.endswith(suffix):
+                    stem = stem[: -len(suffix)]
+                    break
+            if stem and stem not in ("__init__", "index", "main"):
+                useful.append(stem)
+        return " ".join(useful)
+
+    return _PATH_HINT_RE.sub(_replace, question)
+
+
+def _extract_question_symbols(question: str) -> list[str]:
+    """Extract identifier-like symbol hints from a question."""
+    if not question:
+        return []
+    without_paths = _PATH_HINT_RE.sub(" ", question)
+    symbols: list[str] = []
+    for token in _SYMBOL_HINT_RE.findall(without_paths):
+        if token.casefold() in _QUERY_STOPWORDS:
+            continue
+        if token not in symbols:
+            symbols.append(token)
+    return symbols
+
+
+def _fit_living_knowledge(text: str, budget: int | None) -> str:
+    """Bound rendered living knowledge to ``budget`` without dropping freshness warnings."""
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    if budget is None:
+        return cleaned
+    if budget <= 0:
+        return ""
+    if len(cleaned) <= budget:
+        return cleaned
+
+    marker = "\n_(living knowledge truncated)_"
+    if _FRESHNESS_WARNINGS_HEADING in cleaned:
+        head, warnings_tail = cleaned.split(_FRESHNESS_WARNINGS_HEADING, 1)
+        warnings_block = _FRESHNESS_WARNINGS_HEADING + warnings_tail
+        if len(warnings_block) >= budget:
+            return warnings_block.lstrip("\n")[:budget].rstrip()
+        head_budget = budget - len(warnings_block) - len(marker)
+        if head_budget <= 0:
+            return warnings_block.lstrip("\n")
+        return head[:head_budget].rstrip() + marker + warnings_block
+
+    if budget <= len(marker):
+        return cleaned[:budget].rstrip()
+    return cleaned[: budget - len(marker)].rstrip() + marker
+
+
+def _project_context_max_chars(max_chars: int | None = None) -> int:
+    if max_chars is not None:
+        return max_chars
+    try:
+        return int(os.environ.get("RB_ASK_PROJECT_CTX_MAX_CHARS", "15000"))
+    except ValueError:
+        return 15000
+
+
+def _query_living_knowledge_for_ask(
+    workspace: Path,
+    question: str = "",
+    *,
+    paths: Sequence[str] | None = None,
+    symbols: Sequence[str] | None = None,
+    max_chars: int | None = None,
+    now: datetime | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Query and render highest-priority living knowledge for ``rb-ask``.
+
+    Returns ``(result, rendered_markdown)``.  Malformed stores raise
+    :class:`LivingKnowledgeError` instead of being skipped silently.
+    """
+    merged_paths: list[str] = []
+    for raw in (*(paths or ()), *_extract_question_paths(question)):
+        cleaned = str(raw).strip().removeprefix("./").rstrip("/")
+        if cleaned and cleaned not in merged_paths:
+            merged_paths.append(cleaned)
+
+    merged_symbols: list[str] = []
+    for raw in (*(symbols or ()), *_extract_question_symbols(question)):
+        cleaned = str(raw).strip()
+        if cleaned and cleaned not in merged_symbols:
+            merged_symbols.append(cleaned)
+
+    if max_chars is not None and max_chars > 0:
+        max_rules_chars = min(DEFAULT_MAX_RULES_CHARS, max(500, max_chars // 2))
+    else:
+        max_rules_chars = DEFAULT_MAX_RULES_CHARS
+
+    sanitized_query = _sanitize_query_paths(question)
+    result = query_living_knowledge(
+        workspace,
+        query=sanitized_query,
+        paths=merged_paths or None,
+        symbols=merged_symbols or None,
+        include_rules=True,
+        max_rules_chars=max_rules_chars,
+        now=now,
+    )
+    rendered = _fit_living_knowledge(render_living_knowledge_markdown(result), max_chars)
+    return result, rendered
+
+
+def _build_living_knowledge_section(
+    workspace: Path,
+    question: str = "",
+    *,
+    paths: Sequence[str] | None = None,
+    symbols: Sequence[str] | None = None,
+    max_chars: int | None = None,
+    now: datetime | None = None,
+) -> str:
+    """Render top-priority living knowledge Markdown for ``rb-ask`` context blocks."""
+    _, rendered = _query_living_knowledge_for_ask(
+        workspace,
+        question,
+        paths=paths,
+        symbols=symbols,
+        max_chars=max_chars,
+        now=now,
+    )
+    return rendered
+
+
 def _load_project_context(
     rb_dir: Path,
     map_content: str = "",
     max_chars: int | None = None,
+    *,
+    workspace: Path | None = None,
+    question: str = "",
+    paths: Sequence[str] | None = None,
+    symbols: Sequence[str] | None = None,
+    include_living: bool = True,
 ) -> str:
-    """Load project-level docs (conventions, registry, map, etc.) into a single
+    """Load living knowledge (highest priority) and project-level docs into a
     labelled section to be injected alongside per-module knowledge.
     """
-    if max_chars is None:
-        try:
-            max_chars = int(os.environ.get("RB_ASK_PROJECT_CTX_MAX_CHARS", "15000"))
-        except ValueError:
-            max_chars = 15000
+    max_chars = _project_context_max_chars(max_chars)
     if max_chars <= 0:
         return ""
 
+    living = ""
+    if include_living:
+        ws = workspace if workspace is not None else _resolve_workspace_from_rb_dir(rb_dir)
+        living = _build_living_knowledge_section(
+            ws,
+            question,
+            paths=paths,
+            symbols=symbols,
+            max_chars=max_chars,
+        )
+
+    budget = max(0, max_chars - len(living))
     per_source_cap = max(1000, max_chars // 3)
-    budget = max_chars
     parts: list[str] = []
 
     def _push(label: str, content: str) -> None:
@@ -297,9 +512,12 @@ def _load_project_context(
         except OSError:
             continue
 
-    if not parts:
-        return ""
-    return "## Project Context (project-wide reference docs)\n\n" + "\n\n".join(parts)
+    sections: list[str] = []
+    if living:
+        sections.append(living)
+    if parts:
+        sections.append("## Project Context (project-wide reference docs)\n\n" + "\n\n".join(parts))
+    return "\n\n".join(sections)
 
 
 def _prepend_reader_failure_banner(answer: str, failed_modules: list[str]) -> str:
@@ -330,18 +548,35 @@ def _read_context_file(path: Path, label: str) -> str | None:
     return f"--- {label} ---\n{content}"
 
 
-def _build_ask_context(workspace: Path, question: str = "") -> str:
-    """Collect project context for Q&A with structure-first priority."""
-    live_context = current_working_context().prompt
-    context_parts: list[str] = [live_context] if live_context else []
+def _build_ask_context(
+    workspace: Path,
+    question: str = "",
+    *,
+    paths: Sequence[str] | None = None,
+    symbols: Sequence[str] | None = None,
+) -> str:
+    """Collect project context for Q&A with living-knowledge-first priority."""
     max_chars = int(os.environ.get("RB_ASK_CONTEXT_MAX_CHARS", "30000"))
+    context_parts: list[str] = []
+
+    living = _build_living_knowledge_section(
+        workspace,
+        question,
+        paths=paths,
+        symbols=symbols,
+        max_chars=max_chars if max_chars > 0 else None,
+    )
+    if living:
+        context_parts.append(living)
+
+    live_context = current_working_context().prompt
+    if live_context:
+        context_parts.append(live_context)
 
     prioritized_sources = [
         (knowledge_root(workspace) / "structure.md", ".repobrain/structure.md"),
         (knowledge_root(workspace) / "conventions.md", ".repobrain/conventions.md"),
         (knowledge_root(workspace) / "knowledge_graph.md", ".repobrain/knowledge_graph.md"),
-        (knowledge_root(workspace) / "rules.md", ".repobrain/rules.md"),
-        (control_root(workspace) / "decisions" / "log.md", ".repobrain/decisions/log.md"),
         (workspace / "CONTEXT.md", "CONTEXT.md"),
         (workspace / "AGENTS.md", "AGENTS.md"),
         (knowledge_root(workspace) / "document_index.md", ".repobrain/document_index.md"),
