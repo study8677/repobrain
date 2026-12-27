@@ -6,12 +6,19 @@
       "cli/covered.py": "from pathlib import Path\ndef covered(workspace): return Path(workspace).expanduser().resolve()\n",
       "src/unrelated.ts": "export const theme = 'dark';\n"
     },
+    "before": {
+      "cli/new.py": "from pathlib import Path\nfrom os.path import expanduser\ndef new_command(workspace):\n    return Path(workspace)\n",
+      "web/cart.ts": "export function price(p?: number) {\n    return defaultIfFalsy(p, 1);\n}\n",
+      "queue/retry.go": "package queue\nfunc retry(attempts, limit int) bool {\n    return attempts <= limit\n}\n",
+      "src/Cache.java": "class Cache {\n    int key(String name) {\n        return sharedKey(name);\n    }\n}\n",
+      "lib/pay.rs": "pub fn cents(n: i64) -> i64 {\n    return n.wrapping_mul(100);\n}\n"
+    },
     "fixes": [
-      ["cli/new.py", "tests/test_workspace.py", "fix(cli): preserve workspace input", "from pathlib import Path\ndef new_command(workspace): return Path(workspace).resolve()\n"],
-      ["web/cart.ts", "web/cart.test.ts", "bugfix: preserve zero price", "export const price = (p?: number) => p ?? 1;\n"],
-      ["queue/retry.go", "queue/retry_test.go", "Revert unbounded retry", "package queue\nconst maxRetries = 3\n"],
-      ["src/Cache.java", "src/CacheTest.java", "fix: isolate cache", "class Cache { private int key; }\n"],
-      ["lib/pay.rs", "lib/tests.rs", "fix(pay): 避免金额溢出", "pub fn cents(n: i64) -> Option<i64> { n.checked_mul(100) }\n"]
+      ["cli/new.py", "tests/test_workspace.py", "fix(cli): expand the home directory", "from pathlib import Path\nfrom os.path import expanduser\ndef new_command(workspace):\n    return Path(expanduser(workspace))\n"],
+      ["web/cart.ts", "web/cart.test.ts", "bugfix: preserve zero price", "export function price(p?: number) {\n    return defaultIfNullish(p, 1);\n}\n"],
+      ["queue/retry.go", "queue/retry_test.go", "Revert extra retry", "package queue\nfunc retry(attempts, limit int) bool {\n    return attempts < limit\n}\n"],
+      ["src/Cache.java", "src/CacheTest.java", "fix: isolate cache", "class Cache {\n    int key(String name) {\n        return tenantKey(name);\n    }\n}\n"],
+      ["lib/pay.rs", "lib/tests.rs", "fix(pay): 避免金额溢出", "pub fn cents(n: i64) -> i64 {\n    return n.saturating_mul(100);\n}\n"]
     ]
   },
   "suite_f_decay_days": [0, 89, 90, 180],

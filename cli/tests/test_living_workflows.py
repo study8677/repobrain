@@ -1,11 +1,9 @@
 import json
 
 import pytest
-from typer.testing import CliRunner
-
 from rb_cli.cli import _get_templates_dir, app
 from rb_cli.host_adapters import COMMANDS, END, HOSTS, START, check_host_adapters
-
+from typer.testing import CliRunner
 
 runner = CliRunner()
 
@@ -80,7 +78,7 @@ def test_doctor_reports_outdated_commands_and_init_repairs(tmp_path):
 def test_preview_validates_and_predicts_writes(tmp_path, kind):
     pytest.importorskip("repobrain_engine")
     (tmp_path / "app.py").write_bytes(b"call()\n")
-    args = (["log-pitfall", "-t", "Bad calls", "-s", "Freezes", "-r", "Avoid calls"]
+    args = (["log-pitfall", "-t", "Bad calls", "-s", "Freezes", "-r", "Avoid `call()`"]
             if kind == "pitfall" else ["log-decision", "Use queue", "Ordering"])
     args.extend(["-w", str(tmp_path)])
     (tmp_path / "test_app.py").write_bytes(b"call()\n")
@@ -187,6 +185,7 @@ def test_relative_init_modes_and_missing_clinerules(tmp_path, monkeypatch):
     import os
     import stat
     from pathlib import Path
+
     from rb_cli.host_adapters import plan_init
 
     monkeypatch.chdir(tmp_path)
