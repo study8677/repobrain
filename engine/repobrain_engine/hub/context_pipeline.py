@@ -221,12 +221,14 @@ def _literal_hits(
     # an exact identifier look like a partial match and lower its score.
     longest_first = sorted(terms, key=len, reverse=True)
     needle = re.compile("|".join(map(re.escape, longest_first)), re.I) if terms else None
+    paths_by_repo: dict[str, list[str]] = {}
+    for alias, path in files:
+        paths_by_repo.setdefault(alias, []).append(path)
     for name, repo in checkouts.items():
-        for alias, path in files:
-            if alias == name:
-                lines = repo.lines(path)
-                if lines and not terms:
-                    hits.append((100, (name, path, 1)))
+        for path in paths_by_repo.get(name, []):
+            lines = repo.lines(path)
+            if lines and not terms:
+                hits.append((100, (name, path, 1)))
         if needle is None:
             continue
         for path, lines in repo.matches.items():
