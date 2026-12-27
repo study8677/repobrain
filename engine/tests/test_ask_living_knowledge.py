@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,7 +17,6 @@ from repobrain_engine.hub import (
     task_context,
 )
 from repobrain_engine.hub.ask_readers import answer_from_documents
-from repobrain_engine.hub.ask_result import AnswerResult
 from repobrain_engine.hub.host_runner import HostRunnerAnswer
 from repobrain_engine.hub.living_knowledge import (
     LivingKnowledgeError,
@@ -316,7 +314,6 @@ async def test_answer_from_documents_injects_living_knowledge_at_top_and_preserv
     # Modify billing anchor so drift warning must surface in prompt AND limitations.
     files["billing"].write_text("def process_refund(order_id):\n    return None\n", encoding="utf-8")
 
-    rb_dir = tmp_path / ".repobrain"
     _write(tmp_path, ".repobrain/conventions.md", "# Conventions\nCONVENTIONS-SENTINEL\n")
     _write(tmp_path, ".repobrain/map.md", "billing: refund flows\naudit: audit logs\n")
     _write(tmp_path, ".repobrain/agents/billing.md", "BILLING-AGENT-DOC\n")
@@ -619,4 +616,3 @@ def test_generic_src_path_prefix_in_question_does_not_pollute_sibling_src_module
     ctx = ask_context._build_ask_context(tmp_path, "How should I edit src/billing/refund.py:1-2?")
     assert "pitfall-src-billing" in ctx
     assert "pitfall-src-auth" not in ctx
-

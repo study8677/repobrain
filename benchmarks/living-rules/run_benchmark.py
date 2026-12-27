@@ -1564,7 +1564,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         f"- **Verdict**: **{verdict}** "
         f"({summary['suites_passed']}/{summary['suites_total']} suites, "
         f"{summary['metrics_passed']}/{summary['metrics_total']} metrics)",
-        f"- **Mode**: 100% Offline, Deterministic, Zero-LLM-API (`tempfile.TemporaryDirectory()`)",
+        "- **Mode**: 100% Offline, Deterministic, Zero-LLM-API (`tempfile.TemporaryDirectory()`)",
         f"- **Environment**: {env['os']} | Python {env['python']} | Total runtime: {report['total_elapsed_ms']:.2f} ms",
         "",
         "## Measured Metrics Summary",

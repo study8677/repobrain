@@ -1041,4 +1041,3 @@ def test_query_matches_guardrail_scope_glob_and_standalone_manual_guardrails(tmp
     # Match-all call (empty query, paths=None) surfaces standalone manual guardrail too
     all_items = query_living_knowledge(tmp_path, "")
     assert "manual-no-yaml-load" in {g["id"] for g in all_items["guardrails"]}
-

@@ -144,7 +144,9 @@ def test_maintenance_filters_legacy_test_anchors_before_drift_checks(tmp_path, t
     before = snapshot(tmp_path)
     report = invoke(tmp_path, "diagnose")
     assert report["anchor_issues"] == []
-    assert report["anchor_counts"] == dict(current=int(not test_only), changed=0, missing=0, unreadable=0)
+    assert report["anchor_counts"] == {
+        "current": 0 if test_only else 1, "changed": 0, "missing": 0, "unreadable": 0,
+    }
     if test_only:
         assert report["status"] == "error"
         for args in (["--id", "shell", "--dry-run"], ["--all-stale"]):

@@ -1,5 +1,36 @@
 # RepoBrain 演进落地总结：活规则与防复发踩坑知识层 (`feat/living-rules-pitfalls-v1`)
 
+## v1.1 集成结果
+
+**测试文件零 token 开销**。生成模块文档、事实和变更影响提示前，`rb-refresh` 在本地排除测试文件。测试代码仍可通过 `rb context` 检索。扫描、排序、踩坑提取和锚点维护共用 [`_source_paths.py`](engine/repobrain_engine/hub/_source_paths.py) 的路径边界判断，避免误判 `latest.py` 和 `Contest.java`。
+
+**活知识维护**。三个[命令](cli/README.md#living-rules-and-pitfalls)在单仓模式下也提供 MCP 工具。
+
+| CLI | MCP | 用途 |
+| --- | --- | --- |
+| `rb extract-pitfalls` | `extract_pitfalls` | 从本地 Git 修复记录生成仅含生产代码锚点的草稿。默认预览，草稿不计入复发次数。 |
+| `rb diagnose` | `diagnose_living_knowledge` | 只读检查锚点漂移、过期、置信度和护栏同步状态。CLI 的 `--strict` 可用于 CI。 |
+| `rb rebaseline` | `rebaseline_anchors` | 按 ID 或批量更新已复核的漂移锚点。写入前校验文件、行号、引文和符号。 |
+
+旧记录混用测试与生产锚点时，诊断和重新校准只检查生产锚点。仅含测试锚点的记录会报错，防止丢失全部依据后仍被标为有效。
+
+**修复 10 个公开问题**。上下文索引从 v11 升至 **v14**，旧索引中的匹配结果和空结果都会重新提取。
+
+| 问题 | 修复内容 |
+| --- | --- |
+| #467、#432 | 识别带 UTF-8 BOM 的 Python 测试文件和通过明确导入别名发起的调用。 |
+| #460、#456 | 解析带类型注解的 Python gRPC 客户端绑定，并在整个 Protobuf 文件内应用包声明。 |
+| #450、#444 | 识别 Flask 的 `rule=` 路径以及 Go 和 Axios 的默认 GET 请求。 |
+| #448 | 按目录和文件名边界判断测试路径，保留生产代码的正常排序。 |
+| #443 | 双向匹配事件时分别核对消息代理、命名空间和集群，排除同名跨环境误匹配。 |
+| #348、#298 | 补充 `rb context` 的证据选择参数说明，并验证预算裁剪后关联和影响索引仍指向正确证据。 |
+
+**[离线基准](benchmarks/living-rules/README.md)通过率 100%**。运行 `python benchmarks/living-rules/run_benchmark.py`，共 **6/6 套、29/29 项**达标，未调用模型。新增两套评测覆盖多语言 Git 草稿、干扰项下的文件级提醒、锚点漂移、90 天置信度衰减与二次复发升级。原有评测中，召回精度与召回率均为 22/22，违规拦截为 9/9，合规样本误报为 0/3。
+
+**集成验证**。引擎与 CLI 合计 1,683 项测试通过，另有 5 项子测试通过。唯一的预期失败是 Axios `baseURL` 路由解析问题（#195）。仓库契约检查通过。
+
+---
+
 ## 一、背景与演进目标
 
 基于 `/workspace/multi-triage/repobrain_audit/report.md` 对 `study8677/repobrain`（基线 `origin/main` = `ba30af83`）的全量源码与 PR 演进审计：
@@ -50,7 +81,7 @@
 
 ---
 
-## 三、全量验证结果（实测）
+## 三、初版全量验证结果（历史记录）
 
 ### 1. 全量单元测试（Engine + CLI）
 > 注：本仓库引擎包直接位于 `engine/repobrain_engine`（无 `engine/src` 层级），运行测试时通过 `PYTHONPATH=cli/src:engine` 确保加载当前工作区源码而非虚拟环境 `site-packages` 中的旧安装副本。
@@ -95,7 +126,7 @@ python3 scripts/check_repo_contract.py
 
 ---
 
-## 四、本地提交记录（`origin/main..HEAD`）
+## 四、初版本地提交记录
 
 所有变更均以原子提交保存在本地分支 `feat/living-rules-pitfalls-v1`（**未执行 `git push`**）：
 
