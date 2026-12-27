@@ -721,8 +721,39 @@ def test_go_module_path_is_read_from_every_module_line_form(
     assert handler.imports == [store.package_identity]
 
 
+def test_go_import_literals_preserve_order_and_ignore_non_imports(tmp_path: Path) -> None:
+    source = tmp_path / "main.go"
+    _write_text(
+        source,
+        'package main\n'
+        'import client `example.com/app/client`\n'
+        '// import `example.com/ignored`\n'
+        'import (\n'
+        '    "fmt"\n'
+        '    /* `example.com/comment` */\n'
+        '    _ `example.com/app/driver` // "not/a/path"\n'
+        '    . `strings`\n'
+        '    "example.com/app/client"\n'
+        ')\n'
+        'var example = `\nimport "example.com/inside-string"\n`\n'
+        '/*\nimport `example.com/inside-comment`\n*/\n',
+    )
+    assert analyze_source_file(tmp_path, source).imports == [
+        "example.com/app/client", "fmt", "example.com/app/driver", "strings",
+    ]
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        'import "example.com/app/repo"',
+        "import `example.com/app/repo`",
+        'import (\n    repo "example.com/app/repo"\n)',
+        "import (\n    repo `example.com/app/repo`\n)",
+    ],
+)
 def test_go_import_edge_targets_workspace_package_when_module_line_has_comment(
-    tmp_path: Path,
+    tmp_path: Path, declaration: str,
 ) -> None:
     """The import edge must reach the package in the workspace, not an orphan module."""
     _write_text(
@@ -732,7 +763,7 @@ def test_go_import_edge_targets_workspace_package_when_module_line_has_comment(
     _write_text(tmp_path / "repo" / "store.go", "package repo\n\ntype Store struct{}\n")
     _write_text(
         tmp_path / "service" / "handler.go",
-        'package service\n\nimport "example.com/app/repo"\n\nvar _ repo.Store\n',
+        f'package service\n\n{declaration}\n\nvar _ repo.Store\n',
     )
 
     graph = build_knowledge_graph(tmp_path, full_scan(tmp_path))
