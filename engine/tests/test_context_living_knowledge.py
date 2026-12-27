@@ -552,7 +552,7 @@ def test_authorized_guardrails_do_not_count_towards_the_pitfall_limit(shop_proje
             )
             record_recurring(
                 shop_project / name,
-                pitfall_id=f"{name}-derived-{index}",
+                pitfall_id=f"{name}-reminder-{index}",
                 title=f"Recurring mistake {index}",
                 symptom=f"wrong total in report {index}",
                 prevention_rule=f"Recompute report {index}",
@@ -561,12 +561,37 @@ def test_authorized_guardrails_do_not_count_towards_the_pitfall_limit(shop_proje
 
     doc = query_context(shop_project, task="refund in main.py", schema="context.v2", budget=20000)
     lk = doc["living_knowledge"]
-    ids = [p["id"] for p in lk["pitfalls"]]
-    explicit = {f"{n}-explicit-{i}" for n in ("api", "worker") for i in range(3)}
-    assert explicit <= set(ids)
-    derived = [p for p in lk["pitfalls"] if p["id"] not in explicit]
-    assert len(derived) == 3
-    # A pitfall left out by the limit does not leave its derived guardrail behind.
+    explicit = {(n, f"{n}-explicit-{i}") for n in ("api", "worker") for i in range(3)}
+    authorized = [p for p in lk["pitfalls"] if (p["repo"], p["id"]) in explicit]
+    reminders = [p for p in lk["pitfalls"] if (p["repo"], p["id"]) not in explicit]
+
+    # Every authorized guardrail is kept, with its pitfall, and only those are enforced.
+    assert len(authorized) == len(explicit)
+    assert {p["guardrail"]["source"] for p in authorized} == {"explicit"}
+    assert {(g["repo"], g["id"]) for g in lk["guardrails"]} == {
+        (p["repo"], p["guardrail"]["id"]) for p in authorized
+    }
+    # Plain-prose reminders fill the limit and carry no guardrail.
+    assert len(reminders) == 3
+    assert all(p["recurrence_count"] == 2 and "guardrail" not in p for p in reminders)
+
+
+def test_derived_guardrails_follow_their_pitfall_out_of_the_limit(shop_project):
+    for name in ("api", "worker"):
+        for index in range(3):
+            record = record_recurring(
+                shop_project / name,
+                pitfall_id=f"{name}-derived-{index}",
+                title=f"Recurring mistake {index}",
+                symptom=f"wrong total in report {index}",
+                prevention_rule=f"Never use `legacy_total_{index}()`",
+                scope=["main.py"],
+            )
+            assert record["guardrail"]["source"] == "derived"
+
+    doc = query_context(shop_project, task="refund in main.py", schema="context.v2", budget=20000)
+    lk = doc["living_knowledge"]
+    assert len(lk["pitfalls"]) == 3
     assert {(g["repo"], g["id"]) for g in lk["guardrails"]} == {
         (p["repo"], p["guardrail"]["id"]) for p in lk["pitfalls"]
     }
