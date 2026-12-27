@@ -78,6 +78,7 @@ class CoverageSummary:
     has_coverage_gaps: bool
     blocking_reason: str | None
     evaluation_error_rules: int = 0
+    executed_commands: int = 0
 
 
 def summarize_coverage(records: Sequence[RuleCoverageRecord]) -> CoverageSummary:
@@ -95,6 +96,10 @@ def summarize_coverage(records: Sequence[RuleCoverageRecord]) -> CoverageSummary
         has_coverage_gaps=bool(gaps),
         blocking_reason="Guardrail coverage gap: " + ", ".join(gaps) if gaps else None,
         evaluation_error_rules=counts["evaluation_error"],
+        executed_commands=sum(
+            r.configured_matcher == "command" and r.actual_backends_used == ["command"]
+            and r.status == "uncovered_zero_files" for r in records
+        ),
     )
 
 
@@ -111,7 +116,7 @@ def compute_guardrail_gate_outcome(
     require_rules: bool,
     strict_coverage: bool = True,
 ) -> GateOutcome:
-    """Only an entirely unmatched scope can be advisory under relaxed coverage."""
+    """Strict checks require per-file evidence, including for workspace commands."""
     summary = coverage_summary
     status: GateStatus
     warnings: list[str] = []
@@ -120,13 +125,20 @@ def compute_guardrail_gate_outcome(
         code = 2 if require_rules else 0
         warnings.append("No executable guardrails are active.")
     elif (
+        not require_rules and not strict_coverage and summary.executed_commands
+        and summary.executed_commands + summary.covered_rules == summary.total_active_rules
+    ):
+        # A trusted workspace command has a process result, but no per-file receipt.
+        status, code = "passed", 0
+        warnings.append("Workspace commands ran without per-file coverage evidence.")
+    elif (
         not summary.total_applicable_files
         and not summary.unsupported_rules
         and not summary.evaluation_error_rules
         and not summary.partial_rules
     ):
         status = "uncovered_zero_files"
-        code = 2 if strict_coverage else 0
+        code = 2 if require_rules or strict_coverage else 0
         warnings.append(
             "Zero coverage: no files matched any active guardrail in the scanned targets."
         )
@@ -185,7 +197,9 @@ def format_coverage_report(
             f"actual backend(s): {backends}, evaluated: {record.evaluated_files_count}/"
             f"{record.applicable_files_count}, skipped: {record.skipped_files_count}"
         )
-        if not record.applicable_files_count:
+        if record.configured_matcher == "command" and record.actual_backends_used:
+            lines.append("  Workspace command ran without per-file coverage evidence.")
+        elif not record.applicable_files_count and not record.skip_reasons:
             lines.append("  No matching files in the scanned targets.")
         for reason in record.skip_reasons:
             lines.append(f"  {reason}")

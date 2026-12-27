@@ -93,31 +93,67 @@ class _Calls(ast.NodeVisitor):
 
 
 class Source:
-    def __init__(self, path: str, data: bytes):
+    def __init__(self, path: str, data: bytes | str):
         self.path = path
         self.suffix = PurePosixPath(path).suffix.lower()
-        encoding = "utf-8"
-        if self.suffix in PYTHON_SUFFIXES:
-            encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
-        self.text = data.decode(encoding, errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        if isinstance(data, bytes):
+            encoding = "utf-8"
+            if self.suffix in PYTHON_SUFFIXES:
+                encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
+            data = data.decode(encoding).replace("\r\n", "\n").replace("\r", "\n")
+        self.text = data
         self.lines = self.text.split("\n")
         if self.lines[-1] == "":
             self.lines.pop()
 
     @cached_property
-    def calls(self) -> list[tuple[int, str]]:
+    def parsed_calls(self) -> list[tuple[ast.Call, str]]:
         visitor = _Calls()
         visitor.visit(ast.parse(self.text, filename=self.path))
-        return [(node.lineno, name) for node, name in visitor.calls]
+        return visitor.calls
+
+    @cached_property
+    def calls(self) -> list[tuple[int, str]]:
+        return [(node.lineno, name) for node, name in self.parsed_calls]
 
     def call_lines(self, forbidden: list[str]) -> set[int]:
         suffixes = tuple("." + name for name in forbidden)
         return {line for line, name in self.calls if name in forbidden or name.endswith(suffixes)}
 
     @cached_property
+    def code(self) -> str:
+        return strip_comments_and_strings(self.text, self.path)
+
+    @cached_property
     def code_lines(self) -> list[str]:
-        code = strip_comments_and_strings(self.text, self.path)
-        return code.split("\n")[:len(self.lines)]
+        return self.code.split("\n")[:len(self.lines)]
+
+    @cached_property
+    def starts(self) -> list[int]:
+        return _line_starts(self.text)
+
+    def match_call_universal(self, symbol: str, *, allow_partial: bool = False) -> list[dict]:
+        """Reuse masked text and the Python parse across all rules on this file."""
+        parts = symbol.split(".")
+        if not all(parts):
+            raise ValueError("Expected a non-empty call symbol or dotted name")
+        name = r"\s*(?:\?\.|\.|::|->)\s*".join(map(re.escape, parts))
+        call = re.compile(rf"(?<![\w$])({name})\s*(?:\?\.\s*)?\(")
+        starts = self.starts
+        code = self.code
+        hits = {}
+        if self.suffix in PYTHON_SUFFIXES:
+            try:
+                hits = _python_calls(self, symbol)
+            except SyntaxError:
+                if not allow_partial:
+                    raise
+                # Incomplete editors' buffers still get the universal scan.
+                hits = {}
+        for match in call.finditer(code):
+            if match.end(1) not in hits and not _is_declaration(code, match.start(), match.end()):
+                hits[match.end(1)] = _hit(starts, match.start(), "universal_lexer")
+        return sorted(hits.values(), key=lambda hit: (hit["line"], hit["column"]))
 
 
 def _line_starts(source: str) -> list[int]:
@@ -135,6 +171,7 @@ def match_regex(
     pattern: str | re.Pattern[str] | timed_regex.Pattern,
     *,
     strip_trivia: bool = True,
+    timeout: float = 0.05,
 ) -> list[dict]:
     """Return one-based match locations. Preserve the guardrail regex time limit."""
     code = strip_comments_and_strings(source, path) if strip_trivia else source
@@ -143,7 +180,7 @@ def match_regex(
     elif isinstance(pattern, str):
         pattern = timed_regex.compile(pattern, timed_regex.VERSION0 | timed_regex.MULTILINE)
     starts = _line_starts(source)
-    return [_hit(starts, match.start(), "regex") for match in pattern.finditer(code, timeout=0.05)]
+    return [_hit(starts, match.start(), "regex") for match in pattern.finditer(code, timeout=timeout)]
 
 
 # Match a declaration immediately before the name, including Go receivers,
@@ -175,20 +212,18 @@ def _is_declaration(code: str, start: int, args: int) -> bool:
     return bool(_METHOD_BODY.match(code, args) and not _CONTROL.search(prefix))
 
 
-def _python_calls(source: str, path: str, symbol: str, starts: list[int], code: str) -> dict[int, dict]:
+def _python_calls(source: Source, symbol: str) -> dict[int, dict]:
     """Index semantic hits by the end of the callee, shared with lexical hits."""
-    visitor = _Calls()
-    visitor.visit(ast.parse(source, filename=path))
     hits = {}
     # Python AST offsets count UTF-8 bytes, even when source is a str.
-    lines = None if source.isascii() else _NEWLINE.split(source)
+    lines = None if source.text.isascii() else _NEWLINE.split(source.text)
 
     def offset(line: int, column: int) -> int:
         if lines is not None and not lines[line - 1].isascii():
             column = len(lines[line - 1].encode()[:column].decode())
-        return starts[line - 1] + column
+        return source.starts[line - 1] + column
 
-    for node, name in visitor.calls:
+    for node, name in source.parsed_calls:
         if name != symbol and not name.endswith("." + symbol):
             continue
         func = node.func
@@ -196,8 +231,8 @@ def _python_calls(source: str, path: str, symbol: str, starts: list[int], code: 
         end = offset(func.end_lineno, func.end_col_offset)
         # The AST sees expressions inside f-strings. Keep the same literal
         # boundary as the universal scan, including for aliased calls.
-        if not code[end - 1].isspace():
-            hits[end] = _hit(starts, offset(func.lineno, func.col_offset), "python_ast")
+        if not source.code[end - 1].isspace():
+            hits[end] = _hit(source.starts, offset(func.lineno, func.col_offset), "python_ast")
     return hits
 
 
@@ -208,21 +243,4 @@ def match_call_universal(source: str, path: str, symbol: str) -> list[dict]:
     covers partial files and split calls that Python parses as two statements.
     Source.call_lines remains strict for rules explicitly requiring a Python AST.
     """
-    parts = symbol.split(".")
-    if not all(parts):
-        raise ValueError("Expected a non-empty call symbol or dotted name")
-    name = r"\s*(?:\?\.|\.|::|->)\s*".join(map(re.escape, parts))
-    call = re.compile(rf"(?<![\w$])({name})\s*(?:\?\.\s*)?\(")
-    starts = _line_starts(source)
-    code = strip_comments_and_strings(source, path)
-    hits = {}
-    if PurePosixPath(path).suffix.lower() in PYTHON_SUFFIXES:
-        try:
-            hits = _python_calls(source, path, symbol, starts, code)
-        except SyntaxError:
-            # Incomplete editors' buffers still get the universal scan.
-            hits = {}
-    for match in call.finditer(code):
-        if match.end(1) not in hits and not _is_declaration(code, match.start(), match.end()):
-            hits[match.end(1)] = _hit(starts, match.start(), "universal_lexer")
-    return sorted(hits.values(), key=lambda hit: (hit["line"], hit["column"]))
+    return Source(path, source).match_call_universal(symbol, allow_partial=True)

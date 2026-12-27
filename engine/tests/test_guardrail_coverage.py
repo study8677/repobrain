@@ -99,14 +99,16 @@ def test_empty_rule_set_never_reports_passed(require_rules, code):
     assert "No executable guardrails" in format_coverage_report(summary, [])
 
 
-@pytest.mark.parametrize("strict,code", [(True, 2), (False, 0)])
-def test_entirely_unmatched_scope_is_explicit(strict, code):
+@pytest.mark.parametrize("require_rules,strict,code", [
+    (True, True, 2), (True, False, 2), (False, True, 2), (False, False, 0),
+])
+def test_entirely_unmatched_scope_is_explicit(require_rules, strict, code):
     records = [
         RuleCoverageRecord("one", "ast_call"),
         RuleCoverageRecord("two", "regex"),
     ]
     summary = summarize_coverage(records)
-    result = compute_guardrail_gate_outcome([], summary, True, strict)
+    result = compute_guardrail_gate_outcome([], summary, require_rules, strict)
     assert result["status"] == "uncovered_zero_files" and result["exit_code"] == code
     assert not result["passed"] and "no files matched" in result["warnings"][0]
     assert format_coverage_report(summary, records).count("No matching files") == 2

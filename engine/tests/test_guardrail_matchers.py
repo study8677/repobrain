@@ -46,8 +46,11 @@ nearest(x)
 ''')
     atomic_write_text(tmp_path / "notes.txt", "round(x)")
     report = lk.check_guardrails(tmp_path)
-    assert report["checked_files"] == report["checked_guardrails"] == 1
-    assert [v["line"] for v in report["violations"]] == [4, 5, 7, 9, 11, 12, 14, 17]
+    assert report["checked_files"] == 2 and report["checked_guardrails"] == 1
+    python_hits, text_hit = report["violations"][:-1], report["violations"][-1]
+    assert [v["line"] for v in python_hits] == [4, 5, 7, 9, 11, 12, 14, 17]
+    assert all(v["actual_backend"] == "python_ast" for v in python_hits)
+    assert text_hit["file"] == "notes.txt" and text_hit["actual_backend"] == "universal_lexer"
     assert all(v["matcher"] == "ast_call" for v in report["violations"])
     assert lk.diagnose_living_knowledge(tmp_path)["status"] == "ok"
 
@@ -112,7 +115,7 @@ def test_legacy_null_graduation_is_never_enforced(tmp_path):
     rules(tmp_path, spec)
     assert lk.load_pitfalls(tmp_path)[0]["status"] == "advisory_reminder"
     result = lk.check_guardrails(tmp_path, require_rules=True)
-    assert result["status"] == "no_executable_guardrails" and result["exit_code"] == 1
+    assert result["status"] == "no_executable_guardrails" and result["exit_code"] == 2
     assert "no automated enforcement" in str(result["warnings"])
     assert lk.diagnose_living_knowledge(tmp_path)["status"] == "warning"
     assert not lk.query_living_knowledge(tmp_path)["guardrails"]
@@ -143,6 +146,10 @@ def test_shell_command_runs_once_without_source_files(tmp_path):
     result = lk.check_guardrails(tmp_path, run_commands=True)
     assert result["status"] == "PASS" and result["checked_guardrails"] == 1
     assert result["checked_files"] == 0
+    assert result["coverage_summary"]["total_evaluated_files"] == 0
+    strict = lk.check_guardrails(tmp_path, run_commands=True, require_rules=True)
+    assert strict["status"] == "uncovered_zero_files" and strict["exit_code"] == 2
+    assert strict["rule_coverage"][0]["actual_backends_used"] == ["command"]
 
 
 def test_previous_derived_literal_is_checked_as_a_python_call(tmp_path):
@@ -199,7 +206,7 @@ def test_legacy_pitfall_call_prefix_checks_aliases_but_manual_regex_stays_litera
     ("code.vue", '<script setup lang="ts">/* round() */</script><style>/* round() */</style>'),
     ("code.xyz", '# round()\n// round()\n/* round() */ "round()"'),
 ])
-def test_both_helpers_ignore_trivia_and_find_multiline_calls(path, trivia):
+def test_helpers_and_gate_ignore_trivia_and_find_multiline_calls(tmp_path, path, trivia):
     line = trivia.count("\n") + 2
     source = trivia + "\r\nMath.round\r\n(x)"
     hits = match_call_universal(source, path, "round")
@@ -209,6 +216,15 @@ def test_both_helpers_ignore_trivia_and_find_multiline_calls(path, trivia):
     raw = match_regex(source, path, pattern, strip_trivia=False)
     assert len(raw) == source.count("round")
     assert all(hit["actual_backend"] == "regex" for hit in raw)
+
+    rules(tmp_path, {"id": "calls", "matcher": "ast_call", "forbidden_calls": ["round"]},
+          {"id": "regex", "forbidden_regex": pattern})
+    atomic_write_text(tmp_path / path, source, newline="")
+    report = lk.check_guardrails(tmp_path, require_rules=True)
+    assert report["coverage_summary"]["total_evaluated_files"] == 2
+    assert [(v["line"], v["actual_backend"]) for v in report["violations"]] == [
+        (line, "universal_lexer"), (line, "regex"),
+    ]
 
 
 @pytest.mark.parametrize(("path", "definition"), [

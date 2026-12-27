@@ -117,7 +117,8 @@ def _run_check(command: list[str]) -> int:
     for violation in report["violations"]:
         print(redact_secrets(
             f"{violation['file']}:{violation['line']} [{violation['guardrail_id']}] "
-            f"{violation['title']} {violation.get('prevention_rule') or violation.get('message', '')}"
+            f"{violation['title']} ({violation['actual_backend']}) "
+            f"{violation.get('prevention_rule') or violation.get('message', '')}"
         ), file=sys.stderr)
         if violation.get("snippet"):
             print(redact_secrets(f"  Snippet: {violation['snippet']}"), file=sys.stderr)
@@ -149,10 +150,6 @@ def _run_check(command: list[str]) -> int:
             return 0
         for warning in outcome["warnings"]:
             print(redact_secrets(warning), file=sys.stderr)
-    # The old PASS schema only supplies a union of files. It cannot establish
-    # per-rule coverage for multiple rules, even with --require-rules.
-    elif rules == 1 and not report["warnings"]:
-        return 0
     print("Cannot verify complete per-rule coverage. Check skipped rules and matcher backends.", file=sys.stderr)
     return 2
 

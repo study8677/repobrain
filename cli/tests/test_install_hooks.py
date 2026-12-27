@@ -41,10 +41,12 @@ def project(tmp_path, monkeypatch):
     assert run_git(["init", "-q"], cwd=root).returncode == 0
     # Model the entry point in a venv with spaces and shell metacharacters.
     rb = tmp_path / "Sam's $tools" / "rb"
+    record = RuleCoverageRecord("working", "regex", {"regex"}, 1, 1)
+    clean = {**_CLEAN, "coverage_summary": asdict(summarize_coverage([record]))}
     atomic_write_text(
         rb,
         '#!/bin/sh\necho "$@" >> calls\n'
-        f"echo '{json.dumps(_CLEAN)}'\n"
+        f"echo '{json.dumps(clean)}'\n"
         'exit "${RESULT:-0}"\n',
         mode=0o700, newline="",
     )
@@ -383,15 +385,28 @@ def test_six_non_python_files_block_all_hosts_even_without_rb_on_path(project, m
         ))
     for result in results:
         assert result.returncode != 0
-        assert "Zero guardrail coverage" in result.stderr and "backend" in result.stderr
+        for suffix in ("js", "tsx", "go", "rs", "java", "rb"):
+            assert f"app.{suffix}:1 [no-round]" in result.stderr
+        assert result.stderr.count("(universal_lexer)") == 6
         assert "PASS" not in result.stdout + result.stderr
 
-    # A second rule checks all six files. The aggregate count alone now looks healthy.
+    # A clean second rule cannot hide the six violations.
     rules.append({"id": "working", "forbidden_regex": "disallowed"})
     atomic_write_json(path, {"schema_version": 2, "guardrails": rules})
     result = run_git(["hook", "run", "pre-commit"], cwd=root)
-    assert result.returncode != 0 and "per-rule coverage" in result.stderr
+    assert result.returncode != 0 and result.stderr.count("[no-round]") == 6
     assert "PASS" not in result.stderr
+
+    # Both rules actually run on the staged clean files.
+    for suffix in ("js", "tsx", "go", "rs", "java", "rb"):
+        atomic_write_text(root / f"app.{suffix}", 'safe("round(value)")\n')
+    assert run_git(["add", "--", "app.*"], cwd=root).returncode == 0
+    result = run_git(["hook", "run", "pre-commit"], cwd=root)
+    assert result.returncode == 0, result.stderr
+    rules[0]["scope_glob"] = ["*.py"]
+    atomic_write_json(path, {"schema_version": 2, "guardrails": rules})
+    result = run_git(["hook", "run", "pre-commit"], cwd=root)
+    assert result.returncode != 0 and "no-round (uncovered_zero_files)" in result.stderr
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shebang execution")
@@ -416,6 +431,7 @@ def test_real_git_hook_requires_rules_and_does_not_run_commands(project):
 
 
 @pytest.mark.parametrize("changes,diagnostic", [
+    ({}, "Cannot verify complete per-rule coverage"),
     ({"checked_files": 0}, "Zero guardrail coverage"),
     ({"status": "coverage_gap", "passed": False, "exit_code": 2,
       "warnings": ["no-round: unsupported_matcher, backend missing"]}, "backend missing"),

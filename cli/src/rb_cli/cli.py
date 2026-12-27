@@ -783,7 +783,7 @@ def extract_pitfalls_cmd(
         typer.echo(f"Scanned {result['scanned']} commits, found {len(result['drafts'])} draft(s)")
         for draft in result["drafts"]:
             typer.echo(draft["prevention_rule"])
-            typer.echo("  Candidate " + _mistake_matcher(draft))
+            typer.echo(f"  {draft['id']}  " + _mistake_matcher(draft))
         if result["dry_run"]:
             typer.echo("Preview only. Use --write-drafts to save for review.")
         else:
@@ -797,9 +797,9 @@ def log_mistake_cmd(
     from_commit: str | None = typer.Option(None, "--from-commit", help="Use a commit SHA or HEAD."),
     test_failure: str | None = typer.Option(None, "--test-failure", help="Observed regression or failure summary."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview without recording or enforcing."),
-    json_output: bool = typer.Option(False, "--json", help="Emit the selected draft and pitfall as JSON."),
+    json_output: bool = typer.Option(False, "--json", help="Emit the candidate and capture metadata as JSON."),
 ) -> None:
-    """Record the strongest corrected mistake and its executable guardrail."""
+    """Save a corrective diff as an advisory draft for replay and approval."""
     try:
         from repobrain_engine.hub.pitfall_extraction import log_mistake
 
@@ -813,8 +813,108 @@ def log_mistake_cmd(
         typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         typer.echo(result["prevention_rule"])
-        typer.echo("Forbidden " + _mistake_matcher(result["draft"]))
-        typer.echo("Preview only." if dry_run else f"Recorded {result['id']} in {result['source']}")
+        typer.echo("Candidate " + _mistake_matcher(result["draft"]))
+        typer.echo(f"{result['recording']['action']} {result['id']} ({result['enforcement']})")
+        if not dry_run and result["status"] == "candidate_draft":
+            typer.echo(f"Review with rb replay-candidate --id {result['id']}")
+
+
+def _read_signal_file(path: Path) -> bytes:
+    from repobrain_engine.hub.living_knowledge import MAX_SCAN_BYTES
+
+    if not path.is_file():
+        raise ValueError(f"Expected a regular file: {path}")
+    with path.open("rb") as stream:
+        data = stream.read(MAX_SCAN_BYTES + 1)
+    if not data or len(data) > MAX_SCAN_BYTES:
+        raise ValueError(f"Expected a non-empty file within MAX_SCAN_BYTES: {path}")
+    return data
+
+
+@app.command("capture-failures")
+def capture_failures_cmd(
+    workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
+    test_output: Path | None = typer.Option(None, "--test-output", help="Local test output or JUnit XML file."),
+    review_comments: Path | None = typer.Option(None, "--review-comments", help="Local review comments JSON file."),
+    source_id: str = typer.Option("", "--source-id", help="Stable test run identifier."),
+    from_diff: str | None = typer.Option(None, "--from-diff", help="Link a staged or working correction."),
+    from_commit: str | None = typer.Option(None, "--from-commit", help="Link a corrective SHA or HEAD."),
+    write_drafts: bool = typer.Option(False, "--write-drafts", help="Save advisory drafts for review."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview even with --write-drafts."),
+    json_output: bool = typer.Option(False, "--json", help="Emit incidents as JSON."),
+) -> None:
+    """Preview local failure reports and optionally link a corrective diff."""
+    preview = dry_run or not write_drafts
+    try:
+        from repobrain_engine.hub.failure_signals import ingest_failure_signals
+
+        if not test_output and not review_comments:
+            raise ValueError("Supply --test-output or --review-comments.")
+        drafts = ingest_failure_signals(
+            workspace, test_output=_read_signal_file(test_output).decode("utf-8-sig") if test_output else "",
+            review_comments=_read_signal_file(review_comments).decode("utf-8-sig") if review_comments else None,
+            source_id=source_id, from_diff=from_diff, from_commit=from_commit, dry_run=preview,
+        )
+    except ImportError as exc:
+        _emit_cli_error(f"{exc}. Install: {_INSTALL_ENGINE_HINT}", json_output=json_output, exit_code=1)
+    except (RuntimeError, ValueError, TypeError, OSError) as exc:
+        _emit_cli_error(str(exc), json_output=json_output, exit_code=1)
+    if json_output:
+        typer.echo(json.dumps({"dry_run": preview, "drafts": drafts}, ensure_ascii=False, indent=2))
+    else:
+        typer.echo(f"{'Preview' if preview else 'Captured'} {len(drafts)} incident(s)")
+        for draft in drafts:
+            typer.echo(f"{draft['id']}  {draft['source_kind']}  {draft['enforcement']}")
+
+
+@app.command("replay-candidate")
+def replay_candidate_cmd(
+    incident_id: str = typer.Option(..., "--id", help="Captured corrective diff ID."),
+    workspace: str = typer.Option(".", "--workspace", "-w", help="Git workspace root."),
+    clean_control: list[Path] | None = typer.Option(None, "--clean-control", help="Additional clean file (repeatable)."),
+    json_output: bool = typer.Option(False, "--json", help="Emit replay evidence as JSON."),
+) -> None:
+    """Check original and corrected snapshots and save the replay result without approving."""
+    try:
+        from repobrain_engine.hub.failure_signals import verify_candidate_replay
+
+        result = verify_candidate_replay(
+            workspace, incident_id, clean_controls=[_read_signal_file(path) for path in clean_control or []],
+        )
+    except ImportError as exc:
+        _emit_cli_error(f"{exc}. Install: {_INSTALL_ENGINE_HINT}", json_output=json_output, exit_code=1)
+    except (RuntimeError, ValueError, OSError) as exc:
+        _emit_cli_error(str(exc), json_output=json_output, exit_code=1)
+    if json_output:
+        typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        typer.echo(f"Original hits {result['bad_hits']}, corrected hits {result['good_hits']}, "
+                   f"control hits {result['control_hits']}")
+        typer.echo("Verified, awaiting approval." if result["verified"] else "Replay failed.")
+    if not result["verified"]:
+        raise typer.Exit(code=1)
+
+
+@app.command("approve-candidate")
+def approve_candidate_cmd(
+    incident_id: str = typer.Option(..., "--id", help="Verified corrective diff ID."),
+    approver: str = typer.Option(..., "--approver", help="Reviewer approving this guardrail."),
+    workspace: str = typer.Option(".", "--workspace", "-w", help="Git workspace root."),
+    json_output: bool = typer.Option(False, "--json", help="Emit the approved incident as JSON."),
+) -> None:
+    """Recheck replay evidence and activate a reviewed blocking guardrail."""
+    try:
+        from repobrain_engine.hub.failure_signals import approve_candidate_rule
+
+        result = approve_candidate_rule(workspace, incident_id, approver=approver)
+    except ImportError as exc:
+        _emit_cli_error(f"{exc}. Install: {_INSTALL_ENGINE_HINT}", json_output=json_output, exit_code=1)
+    except (RuntimeError, ValueError, OSError) as exc:
+        _emit_cli_error(str(exc), json_output=json_output, exit_code=1)
+    if json_output:
+        typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        typer.echo(f"Blocking guardrail for {result['id']} approved by {result['approver']}")
 
 
 @app.command("install-hooks")
@@ -1215,7 +1315,7 @@ def check_guardrails_cmd(
     ),
     staged: bool = typer.Option(False, "--staged", help="Scan only changed files from the Git index."),
     require_rules: bool = typer.Option(
-        False, "--require-rules", "--strict", help="Exit 1 if no executable guardrails are enabled."
+        False, "--require-rules", "--strict", help="Require executable rules and complete coverage of each rule."
     ),
     run_commands: bool = typer.Option(
         False, "--run-commands", help="Run configured commands in a trusted working tree."
@@ -1231,7 +1331,7 @@ def check_guardrails_cmd(
         help="Emit the guardrail check report as JSON.",
     ),
 ) -> None:
-    """Check executable guardrails. Violations exit 1. Use --strict to require rules."""
+    """Check executable guardrails. Violations exit 1. Strict coverage gaps exit 2."""
     workspace_path = Path(workspace).expanduser().resolve()
     try:
         lk = _import_living_knowledge()
@@ -1258,6 +1358,12 @@ def check_guardrails_cmd(
         typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
         raise typer.Exit(code=int(result["exit_code"]))
 
+    from repobrain_engine.hub.guardrail_coverage import (
+        CoverageSummary,
+        RuleCoverageRecord,
+        format_coverage_report,
+    )
+
     violations = result["violations"]
     style = "bold green" if result["passed"] else "bold red" if result["exit_code"] else "yellow"
     console.print(
@@ -1271,11 +1377,16 @@ def check_guardrails_cmd(
         ),
         soft_wrap=True,
     )
+    coverage = format_coverage_report(
+        CoverageSummary(**result["coverage_summary"]),
+        [RuleCoverageRecord(**record) for record in result["rule_coverage"]],
+    )
+    console.print(Text(coverage), soft_wrap=True)
     for violation in violations:
         console.print(
             Text.assemble(
                 (f"{violation['file']}:{violation['line']} ", "bold red"),
-                (f"[{violation['guardrail_id']}] {violation['title']}", ""),
+                (f"[{violation['guardrail_id']}] {violation['title']} ({violation['actual_backend']})", ""),
             ),
             soft_wrap=True,
         )

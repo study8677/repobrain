@@ -18,10 +18,19 @@ from ._utils import redact_secrets, run_git, should_skip_dir
 from .failure_signals import (
     DRAFTS_FILENAME,
     _capture,
+    approve_candidate_rule,
     candidate_draft,
+    incident_fingerprint,
+    ingest_failure_signals,
     parse_test_failures,
     read_blob,
+    verify_candidate_replay,
 )
+
+__all__ = [
+    "DRAFTS_FILENAME", "approve_candidate_rule", "diff_candidate", "extract_pitfalls",
+    "incident_fingerprint", "ingest_failure_signals", "log_mistake", "verify_candidate_replay",
+]
 
 _EXTENSIONS = SOURCE_CODE_EXTS | {".sql", ".bash", ".zsh", ".cc", ".cxx", ".mjs", ".cjs", ".mts", ".cts"}
 _FIX = re.compile(r"^(?:fix(?:es|ed)?|bug[ -]?fix|hot[ -]?fix)\b", re.IGNORECASE)
@@ -165,12 +174,11 @@ def _draft(root: Path, raw: str, *, commit: str | None = None, message: str = ""
                         snapshots.append(Source(name, (root / name).read_bytes()))
                 call = candidate.call if snapshots[0].suffix in PYTHON_SUFFIXES else None
                 if call:
-                    if any(snapshot.call_lines([call]) for snapshot in snapshots):
+                    if any(snapshot.match_call_universal(call) for snapshot in snapshots):
                         continue
-                elif any(pattern.search(line, timeout=lk.REGEX_TIMEOUT_SECONDS)
-                         for snapshot in snapshots for line in snapshot.code_lines):
+                elif any(pattern.search(snapshot.code, timeout=lk.REGEX_TIMEOUT_SECONDS) for snapshot in snapshots):
                     continue
-            except (SyntaxError, tokenize.TokenError, RecursionError, UnicodeError) as exc:
+            except (SyntaxError, tokenize.TokenError, RecursionError, UnicodeError, TimeoutError) as exc:
                 raise lk.LivingKnowledgeError(redact_secrets(f"Cannot analyze {name}: {exc}")) from exc
             if best and candidate.specificity == best.specificity:
                 if (name, candidate.regex) != (primary, best.regex):

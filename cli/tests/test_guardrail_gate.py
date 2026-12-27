@@ -65,7 +65,10 @@ def test_staged_rename_deletion_and_empty_index(tmp_path):
         "schema_version": 2, "guardrails": [{"id": "money", "forbidden_regex": r"round\("}],
     })
     empty = check(tmp_path, "--staged", "--require-rules", "--json")
-    assert empty.exit_code == 0 and json.loads(empty.output)["checked_files"] == 0
+    assert empty.exit_code == 2
+    assert json.loads(empty.output)["status"] == "uncovered_zero_files"
+    relaxed = check(tmp_path, "--staged", "--json")
+    assert relaxed.exit_code == 0 and not json.loads(relaxed.output)["passed"]
     git(tmp_path, "mv", "old.py", "new.py")
     git(tmp_path, "rm", "-q", "deleted.py")
     result = check(tmp_path, "--staged", "--json")
@@ -82,7 +85,7 @@ def test_zero_coverage_and_two_hit_prose(tmp_path, flag):
         assert result.exit_code == 0 and "no_executable_guardrails" in result.output
         assert "PASS" not in result.output
         result = check(tmp_path, flag, "--json")
-        assert result.exit_code == 1
+        assert result.exit_code == 2
         report = json.loads(result.output)
         assert report["status"] == "no_executable_guardrails" and not report["passed"]
         assert report["checked_guardrails"] == report["checked_files"] == 0
@@ -109,7 +112,8 @@ def test_command_requires_explicit_opt_in(tmp_path):
         "schema_version": 2, "guardrails": [{"id": "tests", "matcher": "command", "command": command}],
     })
     skipped = check(tmp_path, "--strict", "--json")
-    assert skipped.exit_code == 1 and not marker.exists()
+    assert skipped.exit_code == 2 and not marker.exists()
+    assert json.loads(skipped.output)["status"] == "coverage_gap"
     assert json.loads(skipped.output)["checked_guardrails"] == 0 and "--run-commands" in skipped.output
     git(tmp_path, "init", "-q")
     assert check(tmp_path, "--staged", "--run-commands").exit_code != 0
@@ -152,3 +156,50 @@ def test_staged_git_error_never_scans_working_tree(tmp_path, monkeypatch):
     result = check(tmp_path, "--staged", "--json")
     assert result.exit_code != 0
     assert "git diff failed" in json.loads(result.output)["error"]
+
+
+def test_six_files_show_actual_call_backend_and_full_coverage(tmp_path):
+    files = {
+        "app.js": "Math.round(x)", "view.ts": "Math.round\n(x)", "lib.go": "cost := round(x)",
+        "calc.rs": "let cost = round(x);", "string.ts": 'const s = "round(x)";', "comment.rs": "// round(x)",
+    }
+    for path, content in files.items():
+        atomic_write_text(tmp_path / path, content)
+    atomic_write_json(tmp_path / ".repobrain/guardrails.json", {
+        "schema_version": 2, "guardrails": [{"id": "money", "matcher": "ast_call", "forbidden_calls": ["round"]}],
+    })
+    result = check(tmp_path, "--require-rules", "--json")
+    report = json.loads(result.output)
+    assert result.exit_code == 1 and report["checked_files"] == 6
+    assert [(v["file"], v["line"], v["actual_backend"]) for v in report["violations"]] == [
+        (path, 1, "universal_lexer") for path in ("app.js", "calc.rs", "lib.go", "view.ts")
+    ]
+    record, = report["rule_coverage"]
+    assert record["configured_matcher"] == "ast_call" and record["actual_backends_used"] == ["universal_lexer"]
+    assert record["evaluated_files_count"] == record["applicable_files_count"] == 6
+    assert not report["coverage_summary"]["has_coverage_gaps"]
+    text = check(tmp_path, "--strict").output
+    assert "actual backend(s): universal_lexer" in text and "6/6" in text
+
+
+@pytest.mark.parametrize("matcher,status", [
+    ({"matcher": "missing"}, "unsupported_matcher"),
+    ({"matcher": "ast_call", "forbidden_calls": ["round"], "scope_glob": ["*.rs"]}, "uncovered_zero_files"),
+    ({"matcher": "ast_call", "forbidden_calls": ["round"], "scope_glob": ["*.py"]}, "evaluation_error"),
+    ({"forbidden_regex": "missing"}, "partial_coverage"),
+])
+def test_clean_rule_cannot_mask_unverifiable_sibling(tmp_path, matcher, status):
+    atomic_write_text(tmp_path / "ok.js", "safe(x)")
+    atomic_write_text(tmp_path / "bad.py", "invalid(")
+    (tmp_path / "blob").write_bytes(b"\x00")
+    atomic_write_json(tmp_path / ".repobrain/guardrails.json", {
+        "schema_version": 2, "guardrails": [
+            {"id": "clean", "forbidden_regex": "missing", "scope_glob": ["*.js"]}, {"id": "other", **matcher},
+        ],
+    })
+    result = check(tmp_path, "--strict", "--json")
+    report = json.loads(result.output)
+    assert result.exit_code == 2 and report["status"] == "coverage_gap" and not report["passed"]
+    assert report["coverage_summary"]["covered_rules"] == 1
+    assert [record["status"] for record in report["rule_coverage"]] == ["covered", status]
+    assert "other" in report["coverage_summary"]["blocking_reason"]

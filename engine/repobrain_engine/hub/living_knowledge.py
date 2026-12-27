@@ -60,7 +60,7 @@ import tokenize
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from itertools import combinations, islice
 from pathlib import Path, PurePosixPath
@@ -80,10 +80,16 @@ else:
     import sre_parse as regex_parser
 
 from ._guardrail_index import StagedFiles
-from ._guardrail_matchers import PYTHON_SUFFIXES, Source
+from ._guardrail_matchers import PYTHON_SUFFIXES, Source, match_regex
 from ._source_paths import is_test_path
 from ._utils import is_safe_path, redact_secrets, should_skip_dir
 from .contracts import EvidenceSpan
+from .guardrail_coverage import (
+    CoverageStatus,
+    RuleCoverageRecord,
+    compute_guardrail_gate_outcome,
+    summarize_coverage,
+)
 from .storage import (
     _release_lease_lock,
     _win_lock_file,
@@ -210,13 +216,16 @@ class GuardrailViolation(TypedDict):
     line: int
     snippet: str
     matcher: str
+    actual_backend: str
     forbidden_regex: str | None
     prevention_rule: str
     message: str
 
 
 class GuardrailCheckResult(TypedDict):
-    status: Literal["PASS", "FAIL", "no_executable_guardrails"]
+    status: Literal["PASS", "FAIL", "no_executable_guardrails", "coverage_gap", "uncovered_zero_files"]
+    rule_coverage: list[dict[str, Any]]
+    coverage_summary: dict[str, Any]
     passed: bool
     exit_code: int
     checked_guardrails: int
@@ -515,7 +524,7 @@ def _redact_output(value: Any) -> Any:
     """Sanitize nested public results after matching with the original IDs and patterns."""
     if isinstance(value, dict):
         return {key: _redact_output(item) for key, item in value.items()}
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return [_redact_output(item) for item in value]
     return _redact(value) if isinstance(value, str) else value
 
@@ -1062,7 +1071,7 @@ def _executable_pattern(pattern: str, case_sensitive: bool) -> timed_regex.Patte
         raise ValueError(f"Unsafe forbidden_regex: {issue}.")
     try:
         flags = timed_regex.VERSION0 if case_sensitive else timed_regex.VERSION0 | timed_regex.IGNORECASE
-        return timed_regex.compile(pattern, flags)
+        return timed_regex.compile(pattern, flags | timed_regex.MULTILINE)
     except (timed_regex.error, OverflowError, RecursionError) as exc:
         raise ValueError(_redact(f"Invalid forbidden_regex: {exc}")) from None
 
@@ -1196,7 +1205,7 @@ def _validate_stored_anchor(root: Path | None, raw: object, where: str) -> Ancho
     }
 
 
-def _validate_stored_guardrail(raw: object, where: str) -> Guardrail:
+def _validate_stored_guardrail(raw: object, where: str, *, report_unsupported: bool = False) -> Guardrail:
     if not isinstance(raw, dict):
         raise LivingKnowledgeError(f"{where}: guardrail must be an object.")
     if "schema_version" in raw:
@@ -1240,11 +1249,12 @@ def _validate_stored_guardrail(raw: object, where: str) -> Guardrail:
                 matcher = "command"
             elif regex:
                 matcher = "regex"
-        if matcher not in (None, "ast_call", "command", "regex"):
+        supported = matcher in (None, "ast_call", "command", "regex")
+        if not supported and not (report_unsupported and isinstance(matcher, str)):
             raise ValueError("matcher must be ast_call, command or regex.")
-        if (matcher == "ast_call") != bool(calls):
+        if supported and (matcher == "ast_call") != bool(calls):
             raise ValueError("ast_call requires non-empty forbidden_calls.")
-        if (matcher == "command") != bool(command) or (command and regex):
+        if supported and ((matcher == "command") != bool(command) or (command and regex)):
             raise ValueError("command matcher requires a command and no other matcher.")
         if matcher == "regex" and not regex:
             raise ValueError("regex matcher requires forbidden_regex or pattern.")
@@ -1443,7 +1453,9 @@ def _invalid_constant(value: str) -> None:
     raise ValueError(f"Invalid JSON constant {value}.")
 
 
-def _read_store(root: Path, filename: str, *, diagnose: bool = False, staged: bool = False) -> _Store:
+def _read_store(
+    root: Path, filename: str, *, diagnose: bool = False, staged: bool = False, report_unsupported: bool = False,
+) -> _Store:
     """Use the same validation for strict reads, migration and per-line diagnostics."""
     store = _Store(control_root(root) / filename)
     seen: set[str] = set()
@@ -1497,7 +1509,7 @@ def _read_store(root: Path, filename: str, *, diagnose: bool = False, staged: bo
                 break
             where = f"{store.path}#guardrails[{index}]"
             try:
-                add(_validate_stored_guardrail(item, where), where)
+                add(_validate_stored_guardrail(item, where, report_unsupported=report_unsupported), where)
             except (ValueError, OverflowError, RecursionError) as exc:
                 issue(exc)
         return store
@@ -2584,21 +2596,58 @@ def _run_guardrail_command(root: Path, guardrail: Guardrail) -> int:
 
 def _matching_lines(
     source: Source, rule: Guardrail, pattern: timed_regex.Pattern | None,
-) -> Iterable[int]:
-    if rule["matcher"] == "ast_call" and source.suffix in PYTHON_SUFFIXES:
-        return source.call_lines(rule["forbidden_calls"])
+) -> dict[int, str]:
+    """One finding per rule/line, with the backend that located it, also used by replay."""
+    if rule["matcher"] == "ast_call":
+        lines = {}
+        for symbol in rule["forbidden_calls"]:
+            for hit in source.match_call_universal(symbol):
+                lines.setdefault(hit["line"], hit["actual_backend"])
+        return lines
     assert pattern is not None
-    lines = source.lines if rule["match_comments"] else source.code_lines
-    hits = []
-    for lineno, line in enumerate(lines, 1):
-        try:
-            if pattern.search(line, timeout=REGEX_TIMEOUT_SECONDS):
-                hits.append(lineno)
-        except TimeoutError as exc:
-            raise LivingKnowledgeError(_redact(
-                f"guardrail {rule['id']}: forbidden_regex timed out at {source.path}:{lineno}"
-            )) from exc
-    return hits
+    text = source.text if rule["match_comments"] else source.code
+    try:
+        hits = match_regex(text, source.path, pattern, strip_trivia=False, timeout=REGEX_TIMEOUT_SECONDS)
+    except TimeoutError as exc:
+        raise LivingKnowledgeError(_redact(
+            f"guardrail {rule['id']}: forbidden_regex timed out at {source.path}"
+        )) from exc
+    return {hit["line"]: hit["actual_backend"] for hit in hits if hit["line"] <= len(source.lines)}
+
+
+@dataclass
+class _RuleScan:
+    rule: Guardrail
+    configured: str
+    pattern: timed_regex.Pattern | None = None
+    backends: set[str] = field(default_factory=set)
+    evaluated: int = 0
+    skips: list[str] = field(default_factory=list)
+    status: CoverageStatus = "covered"
+
+    def applies(self, relative: str) -> bool:
+        return any(glob_match(relative, g) for g in self.rule["scope_glob"]) and not any(
+            glob_match(relative, g) for g in self.rule["exclude_glob"]
+        )
+
+    def evaluate(self, source: Source) -> dict[int, str]:
+        matches = _matching_lines(source, self.rule, self.pattern)
+        self.evaluated += 1
+        if self.rule["matcher"] == "ast_call":
+            self.backends.add("universal_lexer")
+            if source.suffix in PYTHON_SUFFIXES:
+                self.backends.add("python_ast")
+        else:
+            self.backends.add("regex")
+        return matches
+
+    def coverage(self) -> RuleCoverageRecord:
+        return RuleCoverageRecord(
+            rule_id=self.rule["id"], configured_matcher=self.configured,
+            actual_backends_used=self.backends, applicable_files_count=self.evaluated + len(self.skips),
+            evaluated_files_count=self.evaluated, skipped_files_count=len(self.skips),
+            skip_reasons=self.skips, status=self.status,
+        )
 
 
 def check_guardrails(
@@ -2618,8 +2667,8 @@ def check_guardrails(
     is expired are not enforced. Drifted ones are enforced only when
     ``include_drifted`` is true. Staged checks read Git index blobs exclusively.
     Commands require an explicit opt-in and a working-tree check.
-    Zero executable rules yields ``no_executable_guardrails`` and fails
-    if ``require_rules`` is set.  Skips ``SKIP_DIRS`` (``.git``,
+    With ``require_rules``, every active file rule must evaluate its full
+    scope and at least one file. Coverage gaps never report PASS.  Skips ``SKIP_DIRS`` (``.git``,
     ``.repobrain``, ``node_modules``, ``__pycache__``, ...), symlinks, binary
     files (NUL byte) and files above ``MAX_SCAN_BYTES`` (with a warning).
 
@@ -2630,13 +2679,18 @@ def check_guardrails(
     """
     root = _workspace_root(workspace)
     records, guardrails = _read_snapshot(
-        root, lambda: (_read_store(root, PITFALLS_FILENAME, staged=staged).records, load_guardrails(root))
+        root, lambda: (
+            _read_store(root, PITFALLS_FILENAME, staged=staged).records,
+            _read_store(root, GUARDRAILS_FILENAME, report_unsupported=require_rules).records,
+        )
     )
     raw = {p["id"]: p for p in records}
     specs, warnings = _guardrail_specs(raw, guardrails)
     warnings.extend(_advisory_warnings(records))
     index = StagedFiles(root, target_paths) if staged and specs else None
-    active: list[tuple[Guardrail, timed_regex.Pattern | None]] = []
+    active: list[_RuleScan] = []
+    unsupported: list[_RuleScan] = []
+    coverage: list[RuleCoverageRecord] = []
     commands: list[Guardrail] = []
     for guardrail_id in sorted(specs):
         guardrail = specs[guardrail_id]
@@ -2660,16 +2714,24 @@ def check_guardrails(
                 f"guardrail {guardrail_id}: source pitfall {source['id']} needs review ({reasons}); "
                 "still enforced."
             )
-        if not guardrail["matcher"]:
-            warnings.append(f"guardrail {guardrail_id}: no forbidden_regex or other executable matcher.")
-            continue
-        if guardrail["matcher"] == "command":
+        configured = guardrail["matcher"] or "none"
+        if configured == "command":
             if not run_commands:
-                warnings.append(f"guardrail {guardrail_id}: command skipped. Use --run-commands in a trusted workspace.")
+                reason = "command skipped. Use --run-commands in a trusted workspace."
+                warnings.append(f"guardrail {guardrail_id}: {reason}")
+                coverage.append(RuleCoverageRecord(
+                    guardrail_id, configured, status="unsupported_matcher", skip_reasons=[reason],
+                ))
                 continue
             if staged:
                 raise ValueError("--run-commands cannot run workspace commands against a staged snapshot.")
             commands.append(guardrail)
+            continue
+        if configured not in ("ast_call", "regex"):
+            reason = (f"unsupported matcher {configured}." if guardrail["matcher"]
+                      else "no forbidden_regex or other executable matcher.")
+            warnings.append(f"guardrail {guardrail_id}: {reason}")
+            unsupported.append(_RuleScan(guardrail, configured, status="unsupported_matcher"))
             continue
         regex = guardrail["forbidden_regex"]
         # A pre-AST derived rule still contains its source text. Upgrade only
@@ -2682,17 +2744,18 @@ def check_guardrails(
             pattern = _executable_pattern(regex, guardrail["case_sensitive"]) if regex else None
         except ValueError as exc:
             raise LivingKnowledgeError(_redact(f"guardrail {guardrail_id}: {exc}")) from None
-        active.append((guardrail, pattern))
+        active.append(_RuleScan(guardrail, configured, pattern))
 
     violations: list[GuardrailViolation] = []
 
-    def report(rule: Guardrail, file: str, line: int, snippet: str) -> None:
+    def report(rule: Guardrail, file: str, line: int, snippet: str, backend: str) -> None:
         pitfall = raw.get(rule["pitfall_id"] or "")
         violations.append({
             "guardrail_id": rule["id"],
             "pitfall_id": rule["pitfall_id"],
             "title": rule["title"],
             "matcher": rule["matcher"],
+            "actual_backend": backend,
             "file": file,
             "line": line,
             "snippet": redact_secrets(snippet.strip())[:240],
@@ -2702,50 +2765,89 @@ def check_guardrails(
         })
 
     checked_files = 0
-    if active:
+    if active or unsupported:
         paths = sorted(index.paths) if index else [name for name, _ in _iter_scan_files(root, target_paths)]
         for relative in paths:
-            python = PurePosixPath(relative).suffix.lower() in PYTHON_SUFFIXES
-            applicable = [
-                (rule, pattern) for rule, pattern in active
-                if (python or pattern is not None)
-                and any(glob_match(relative, g) for g in rule["scope_glob"])
-                and not any(glob_match(relative, g) for g in rule["exclude_glob"])
-            ]
+            for scan in unsupported:
+                if scan.applies(relative):
+                    scan.skips.append(f"{relative}: unsupported matcher {scan.configured}")
+            applicable = [scan for scan in active if scan.applies(relative)]
             if not applicable:
                 continue
-            size = index.size(relative) if index else (root / relative).stat().st_size
-            if size > MAX_SCAN_BYTES:
-                warnings.append(f"skipped {relative}: {size} bytes exceeds MAX_SCAN_BYTES={MAX_SCAN_BYTES}.")
-                continue
-            data = index.read(relative) if index else (root / relative).read_bytes()
-            if b"\x00" in data[:8192]:
-                continue
-            checked_files += 1
             try:
+                size = index.size(relative) if index else (root / relative).stat().st_size
+                if size > MAX_SCAN_BYTES:
+                    reason = f"skipped {relative}: {size} bytes exceeds MAX_SCAN_BYTES={MAX_SCAN_BYTES}."
+                    warnings.append(reason)
+                    for scan in applicable:
+                        scan.skips.append(reason)
+                    continue
+                data = index.read(relative) if index else (root / relative).read_bytes()
+                if b"\x00" in data:
+                    reason = f"skipped {relative}: binary file."
+                    warnings.append(reason)
+                    # Relaxed workspace scans historically target text files only.
+                    if require_rules:
+                        for scan in applicable:
+                            scan.skips.append(reason)
+                    continue
                 source_file = Source(relative, data)
-                for rule, pattern in applicable:
-                    for lineno in _matching_lines(source_file, rule, pattern):
-                        report(rule, relative, lineno, source_file.lines[lineno - 1])
-            except (SyntaxError, tokenize.TokenError, RecursionError, UnicodeError) as exc:
-                raise LivingKnowledgeError(_redact(f"Cannot analyze {relative}: {exc}")) from exc
+            except (SyntaxError, OSError, ValueError) as exc:
+                reason = _redact(f"Cannot analyze {relative}: {exc}")
+                if not require_rules:
+                    raise LivingKnowledgeError(reason) from exc
+                warnings.append(reason)
+                for scan in applicable:
+                    scan.status = "evaluation_error"
+                    scan.skips.append(reason)
+                continue
+            evaluated = False
+            for scan in applicable:
+                try:
+                    matches = scan.evaluate(source_file)
+                except (SyntaxError, tokenize.TokenError, RecursionError, UnicodeError, LivingKnowledgeError) as exc:
+                    reason = _redact(f"Cannot analyze {relative}: {exc}")
+                    if not require_rules:
+                        raise LivingKnowledgeError(reason) from exc
+                    warnings.append(reason)
+                    scan.status = "evaluation_error"
+                    scan.skips.append(reason)
+                    continue
+                evaluated = True
+                for lineno, backend in matches.items():
+                    report(scan.rule, relative, lineno, source_file.lines[lineno - 1], backend)
+            checked_files += int(evaluated)
 
+    coverage.extend(scan.coverage() for scan in [*active, *unsupported])
     for rule in commands:
-        code = _run_guardrail_command(root, rule)
+        try:
+            code = _run_guardrail_command(root, rule)
+        except LivingKnowledgeError as exc:
+            if not require_rules:
+                raise
+            coverage.append(RuleCoverageRecord(
+                rule["id"], "command", status="evaluation_error", skip_reasons=[str(exc)],
+            ))
+            warnings.append(str(exc))
+            continue
         if code:
-            report(rule, ".repobrain/guardrails.json", 0, f"Command exited with status {code}")
+            report(rule, ".repobrain/guardrails.json", 0, f"Command exited with status {code}", "command")
+        coverage.append(RuleCoverageRecord(rule["id"], "command", ["command"]))
 
     violations.sort(key=lambda v: (v["file"], v["line"], v["guardrail_id"]))
-    checked = len(active) + len(commands)
-    status = "no_executable_guardrails" if not checked else "FAIL" if violations else "PASS"
+    coverage.sort(key=lambda record: record.rule_id)
+    summary = summarize_coverage(coverage)
+    outcome = compute_guardrail_gate_outcome(violations, summary, require_rules, strict_coverage=require_rules)
+    status = {"passed": "PASS", "failed": "FAIL"}.get(outcome["status"], outcome["status"])
     return _redact_output({
+        **outcome,
         "status": status,
-        "passed": status == "PASS",
-        "exit_code": int(bool(violations) or (require_rules and not checked)),
-        "checked_guardrails": checked,
+        "checked_guardrails": len(active) + len(commands),
         "checked_files": checked_files,
+        "rule_coverage": [asdict(record) for record in coverage],
+        "coverage_summary": asdict(summary),
         "violations": violations,
-        "warnings": warnings,
+        "warnings": warnings + outcome["warnings"],
     })
 
 

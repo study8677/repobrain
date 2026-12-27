@@ -368,3 +368,52 @@ def test_abstains_on_equally_strong_unrelated_corrections(tmp_path, repo):
     repo("init", {"a.py": "round(x)", "b.py": "yaml.load(data)"})
     repo("fix: misc", {"a.py": "exact(x)", "b.py": "yaml.safe_load(data)"})
     assert not invoke(tmp_path)["drafts"]
+
+
+def test_failure_reports_and_staged_correction_require_replay_and_approval(tmp_path, repo):
+    def command(name, *args, code=0):
+        result = CliRunner().invoke(app, [name, "-w", str(tmp_path), "--json", *args])
+        assert result.exit_code == code, (result.output, result.exception)
+        return json.loads(result.output)
+
+    repo("base", {"app.py": "round(value)\n"})
+    fixed = "exact(value)\n"
+    atomic_write_text(tmp_path / "app.py", fixed)
+    git(tmp_path, "add", "app.py")
+    atomic_write_text(tmp_path / "app.py", "other(value)\n")
+    test = tmp_path / "pytest.log"
+    xml = tmp_path / "junit.xml"
+    review = tmp_path / "review.json"
+    atomic_write_text(test, "app.py:1: AssertionError\nFAILED test_app.py::test_cost - AssertionError")
+    atomic_write_text(xml, '<testsuite><testcase name="cost"><failure>app.py:1: Error</failure></testcase></testsuite>')
+    atomic_write_text(review, json.dumps({"id": 17, "path": "app.py", "line": 1, "body": "Replace round."}))
+    args = ["--test-output", str(test), "--review-comments", str(review), "--from-diff", "staged"]
+    assert command("capture-failures", *args)["dry_run"]
+    assert not (tmp_path / ".repobrain").exists()
+    first = command("capture-failures", *args, "--write-drafts")
+    failure, comment, correction = first["drafts"]
+    assert failure["runner"] == "pytest" and comment["comment_id"] == "17"
+    assert set(correction["related_incidents"]) == {failure["id"], comment["id"]}
+    assert correction["anchors"][0]["sha256"] == sha256(fixed.encode()).hexdigest()
+    junit = command("capture-failures", "--test-output", str(xml), "--write-drafts")
+    assert junit["drafts"][0]["runner"] == "junit"
+    drafts = tmp_path / ".repobrain" / DRAFTS_FILENAME
+    saved = drafts.read_bytes()
+    assert command("capture-failures", *args, "--write-drafts") == first
+    assert capture(tmp_path, "--from-diff", "staged")["recording"]["action"] == "duplicate"
+    assert drafts.read_bytes() == saved and len(saved.splitlines()) == 4
+    assert "corrective diff" in command("replay-candidate", "--id", failure["id"], code=1)["error"]
+    approve_args = ["--id", correction["id"], "--approver", "reviewer"]
+    assert "replay" in command("approve-candidate", *approve_args, code=1)["error"]
+    replay = command("replay-candidate", "--id", correction["id"])
+    assert replay["verified"] and replay["bad_hits"] == [1] and replay["good_hits"] == []
+    assert command("replay-candidate", "--id", correction["id"]) == replay
+    assert "differs" in command("approve-candidate", *approve_args, code=1)["error"]
+    assert not lk.load_guardrails(tmp_path) and not lk.load_pitfalls(tmp_path)
+    atomic_write_text(tmp_path / "app.py", fixed)
+    approved = command("approve-candidate", *approve_args)
+    assert approved["enforcement"] == "blocking" and command("approve-candidate", *approve_args) == approved
+    assert len(lk.load_guardrails(tmp_path)) == len(lk.load_pitfalls(tmp_path)) == 1
+    assert command("check-guardrails", "--strict")["passed"]
+    atomic_write_text(tmp_path / "app.py", "round(value)\n")
+    assert command("check-guardrails", "--strict", code=1)["violations"][0]["actual_backend"] == "python_ast"

@@ -100,13 +100,32 @@ only preview drafts. CLI `--write-drafts` adds new commit IDs to
 appear in context. Review each proposal against its commit.
 
 Use `rb log-mistake` to record the strongest correction from a specific
-commit or diff. A fresh, executable rule can take effect immediately.
+commit or diff. Both the CLI and MCP save advisory drafts. A saved draft
+requires replay and explicit approval before it can block a change.
 
 ```bash
 rb log-mistake --from-commit HEAD --dry-run --json
 rb log-mistake --from-diff staged --test-failure "Expected 51 cents, got 50"
 rb log-mistake --from-diff working --dry-run
 ```
+
+Use local test output (including JUnit XML) or PR review comments to
+capture incidents. Preview is the default. Include the corrective diff
+in the same import to link observations by file and line. Repeating the
+import preserves the original snapshots and occurrence count.
+
+```bash
+rb capture-failures --test-output pytest.log --source-id run-42
+rb capture-failures --test-output junit.xml --review-comments comments.json \
+  --from-diff staged --write-drafts --json
+rb replay-candidate --id "$INCIDENT_ID" --clean-control clean.py
+rb approve-candidate --id "$INCIDENT_ID" --approver "$REVIEWER"
+```
+
+Use the corrective diff's incident ID. Test and review observations alone
+cannot become guardrails. Replay must match the original change, accept
+the corrected snapshot and accept every optional clean control. Approval
+rechecks the evidence and requires the current file to match the correction.
 
 Python call bans use `ast_call`, including simple aliases. Argument-specific
 changes and non-Python corrections use `regex`. If no matcher distinguishes
@@ -158,7 +177,7 @@ MCP tool `diagnose_living_knowledge` returns structured diagnostics.
 Both MCP recording tools accept `dry_run=true` for a read-only preview.
 Guardrail patterns are limited to 1,000 characters and globs to 4,096.
 `rb check-guardrails` stops with an error for unsafe repetitions,
-backreferences or searches exceeding 50 ms per line. Use `rb doctor` to
+backreferences or searches exceeding 50 ms per file. Use `rb doctor` to
 identify patterns that need revision. A living knowledge file must be
 a regular file of at most 10,000,000 bytes. Doctor reports truncated
 results after 100 errors per file or 10,000 duplicate comparisons.
@@ -178,8 +197,14 @@ participate in anchor drift checks. Omit `--staged` to scan the working tree.
 A violation exits 1. When no executable rules are enabled, including when
 the store is absent, the report says `no_executable_guardrails` and
 `passed` is false. The default exit code for this status is 0.
-`--require-rules` (alias `--strict`) changes it to 1. An empty staged
-diff with enabled rules can pass with zero files checked.
+`--require-rules` (alias `--strict`) changes it to 2. Strict checks also
+exit 2 for `uncovered_zero_files` (including an empty staged diff) or
+`coverage_gap` when any rule lacks full coverage. A relaxed check with no
+matching files exits 0 with `passed` false and a warning.
+
+Use `--json` for `rule_coverage` and `coverage_summary`. File totals in the
+summary count rule/file pairs. `checked_files` counts distinct evaluated
+files. Each violation identifies its `matcher` and `actual_backend`.
 
 A recurring pitfall needs an executable matcher to graduate. Prose alone
 becomes an `advisory_reminder` on the second occurrence. To enable a
@@ -187,7 +212,7 @@ check, record the same ID with an explicit `--forbidden-regex` or quote
 the forbidden call in the prevention rule, as in “Never call `round()`
 on billing amounts.” RepoBrain derives an AST rule from quoted calls.
 Case-sensitive pitfall patterns of the exact form `\bNAME\s*\(` also use
-Python call matching, including those in older pitfall records. Set
+call matching, including those in older pitfall records. Set
 `"matcher": "regex"` in a manual rule for literal regex semantics.
 
 Manual rules in `.repobrain/guardrails.json` can use the following forms.
@@ -217,16 +242,19 @@ Manual rules in `.repobrain/guardrails.json` can use the following forms.
 }
 ```
 
-- Python AST checks compare dotted names by suffix, so `datetime.now`
+- `ast_call` checks every in-scope text file, including unknown extensions.
+  The `universal_lexer` backend recognizes multiline calls. Python also
+  uses `python_ast` to resolve aliases. AST checks compare dotted names by suffix, so `datetime.now`
   matches `dt.datetime.now()` after `import datetime as dt`. They track
   simple assignments and import aliases, ignore comments and literal
   text, and report the call line. Dynamic dispatch is outside this analysis.
 - Existing `forbidden_regex` rules work without a `matcher` field. Regex
-  checks skip Python, JS, TS and Go comments unless `match_comments` is
-  true. They still inspect string contents.
+  checks use the same comment and string masking and support multiline
+  matches. Set `match_comments` to true to search raw text, including strings.
 - Commands run once per enabled rule in the workspace root with a
   60-second timeout. An argument list invokes the program directly. A
   string runs through the system shell. Only use `--run-commands` after
-  reviewing the repository's commands. Skipped commands produce warnings
-  and do not count toward `--require-rules`. Run them separately from
-  `--staged` because they can read the working tree.
+  reviewing the repository's commands. Skipped commands cause a coverage gap.
+  A command can succeed in a relaxed check. Its process exit code alone
+  cannot establish per-file coverage for strict checks. Run commands
+  separately from `--staged` because they can read the working tree.
