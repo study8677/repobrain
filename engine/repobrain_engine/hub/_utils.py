@@ -11,7 +11,7 @@ import subprocess
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Iterable, Iterator, Sequence
+from typing import Iterable, Iterator, Literal, Sequence, overload
 
 from repobrain_engine.hub._constants import SKIP_DIRS
 
@@ -106,21 +106,34 @@ def scan_file_allowed(path: Path) -> bool:
 # UTF-8 subprocess helper for Git
 # ---------------------------------------------------------------------------
 
+@overload
+def run_git(
+    args: Sequence[str], *, cwd: Path | str, timeout: float | None = 15.0, binary: Literal[False] = False,
+) -> subprocess.CompletedProcess[str]: ...
+
+
+@overload
+def run_git(
+    args: Sequence[str], *, cwd: Path | str, timeout: float | None = 15.0, binary: Literal[True],
+) -> subprocess.CompletedProcess[bytes]: ...
+
+
 def run_git(
     args: Sequence[str],
     *,
     cwd: Path | str,
     timeout: float | None = 15.0,
-) -> subprocess.CompletedProcess[str]:
-    """Run a Git command with explicit UTF-8 decoding (safe on Windows)."""
+    binary: bool = False,
+) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
+    """Decode Git output as UTF-8 by default. Preserve exact blobs and NUL-delimited paths in binary mode."""
     return subprocess.run(
         ["git", *args],
         cwd=str(cwd),
         stdin=subprocess.DEVNULL,
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+        text=not binary,
+        encoding=None if binary else "utf-8",
+        errors=None if binary else "replace",
         check=False,
         timeout=timeout,
     )

@@ -145,7 +145,7 @@ async def test_mcp_record_pitfall_two_hit_escalation_and_check_guardrails(tmp_pa
         atomic_write_text(ws / "src" / "bad.py", "# changed\ndef run():\n    return os.system('ls')\n")
         skipped = await client.call_tool("check_guardrails", {"include_drifted": False})
         assert not skipped.isError, skipped.content
-        assert skipped.structuredContent["status"] == "PASS"
+        assert skipped.structuredContent["status"] == "no_executable_guardrails"
         assert any("include_drifted=False" in w for w in skipped.structuredContent["warnings"])
 
 

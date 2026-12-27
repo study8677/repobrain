@@ -623,6 +623,8 @@ def _print_living_diagnosis(report: dict) -> None:
             _doctor_print("⚠ Near duplicate comparisons truncated")
         for pair in report["near_duplicates"]:
             _doctor_print(f"⚠ Near duplicates: {', '.join(pair['ids'])} ({pair['match_score']})")
+        for warning in report.get("advisory_warnings", []):
+            _doctor_print(f"⚠ {warning}")
         for check in report["guardrail_regex_checks"]:
             if check["warning"]:
                 _doctor_print(f"⚠ Guardrail {check['id']}: {check['warning']}")
@@ -1035,7 +1037,7 @@ def log_pitfall_cmd(
         help="Emit the recorded pitfall and recording metadata as JSON.",
     ),
 ) -> None:
-    """Record a recurring pitfall in .repobrain/pitfalls.jsonl (fresh, confident recurrences graduate to guardrails.json)."""
+    """Record a recurring pitfall in .repobrain/pitfalls.jsonl (executable recurrences can graduate to guardrails.json)."""
     for label, value in (
         ("Title", title),
         ("Symptom", symptom),
@@ -1100,16 +1102,16 @@ def log_pitfall_cmd(
         ),
         soft_wrap=True,
     )
+    for warning in result.get("warnings", []):
+        console.print(Text.assemble(("Warning: ", "yellow"), warning), soft_wrap=True)
     guardrail = result.get("guardrail")
     if recording.get("escalated") and guardrail:
         regex = guardrail.get("forbidden_regex")
         scope_summary = ", ".join(guardrail.get("scope_glob") or ["**"])
-        if regex:
-            detail = f"pattern: {regex}; scope: {scope_summary}"
+        if guardrail.get("forbidden_calls"):
+            detail = f"ast_call {', '.join(guardrail['forbidden_calls'])}, scope {scope_summary}"
         else:
-            detail = (
-                "no forbidden_regex derived; pass --forbidden-regex to enforce in CI"
-            )
+            detail = f"pattern {regex}, scope {scope_summary}"
         console.print(
             Text.assemble(
                 (
@@ -1130,6 +1132,13 @@ def check_guardrails_cmd(
         "--path",
         help="Optional target file or directory inside the workspace to scan (repeatable).",
     ),
+    staged: bool = typer.Option(False, "--staged", help="Scan only changed files from the Git index."),
+    require_rules: bool = typer.Option(
+        False, "--require-rules", "--strict", help="Exit 1 if no executable guardrails are enabled."
+    ),
+    run_commands: bool = typer.Option(
+        False, "--run-commands", help="Run configured commands in a trusted working tree."
+    ),
     include_drifted: bool = typer.Option(
         True,
         "--include-drifted/--no-drifted",
@@ -1141,7 +1150,7 @@ def check_guardrails_cmd(
         help="Emit the guardrail check report as JSON.",
     ),
 ) -> None:
-    """Check workspace files against .repobrain/guardrails.json (exits 0 on PASS, 1 on FAIL)."""
+    """Check executable guardrails. Violations exit 1. Use --strict to require rules."""
     workspace_path = Path(workspace).expanduser().resolve()
     try:
         lk = _import_living_knowledge()
@@ -1153,6 +1162,9 @@ def check_guardrails_cmd(
             workspace_path,
             target_paths=list(path) if path is not None else None,
             include_drifted=include_drifted,
+            staged=staged,
+            require_rules=require_rules,
+            run_commands=run_commands,
         )
     except lk.LivingKnowledgeError as exc:
         _emit_cli_error(str(exc), json_output=json_output, exit_code=1)
@@ -1166,7 +1178,7 @@ def check_guardrails_cmd(
         raise typer.Exit(code=int(result["exit_code"]))
 
     violations = result["violations"]
-    style = "bold green" if result["passed"] else "bold red"
+    style = "bold green" if result["passed"] else "bold red" if result["exit_code"] else "yellow"
     console.print(
         Text.assemble(
             (

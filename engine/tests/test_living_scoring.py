@@ -50,7 +50,8 @@ def test_cjk_and_english_stemming(tmp_path):
                                 root_cause="重试时未检查 idempotency key", prevention_rule="先检查幂等键",
                                 anchors=anchors)
     assert merged["recording"]["match"] == "similarity"
-    assert merged["promotion_eligible"] and merged["recording"]["escalated"]
+    assert merged["status"] == "advisory_reminder"
+    assert not merged["promotion_eligible"] and not merged["recording"]["escalated"]
 
 
 def test_half_life_and_recurrence_for_decisions_and_pitfalls(tmp_path):
@@ -86,7 +87,9 @@ def test_drift_requires_review_even_when_same_anchor_resubmitted(tmp_path):
     assert blocked["guardrail"] is None and not blocked["promotion_eligible"]
     assert not lk.load_guardrails(tmp_path)
     lk.rebaseline_anchors(tmp_path, first["id"], kind="pitfall", now=NOW)
-    assert lk.record_pitfall(tmp_path, **REPORT, anchors=["pay.py"], now=NOW)["was_graduated"]
+    restored = lk.record_pitfall(tmp_path, **REPORT, anchors=["pay.py"], now=NOW)
+    assert restored["is_fresh"] and restored["status"] == "advisory_reminder"
+    assert not restored["was_graduated"]
 
 
 def test_expiry_blocks_promotion(tmp_path):
