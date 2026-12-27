@@ -1,10 +1,15 @@
 import json
 import re
+from hashlib import sha256
 
 import pytest
 from rb_cli.cli import app
 from repobrain_engine.hub import living_knowledge as lk
 from repobrain_engine.hub._utils import run_git
+from repobrain_engine.hub.failure_signals import (
+    approve_candidate_rule,
+    verify_candidate_replay,
+)
 from repobrain_engine.hub.pitfall_extraction import DRAFTS_FILENAME, extract_pitfalls
 from repobrain_engine.hub.storage import atomic_write_text
 from typer.testing import CliRunner
@@ -61,12 +66,12 @@ def test_git_drafts_are_deterministic_and_scoped_to_current_production_files(tmp
     assert [d["commit"] for d in result["drafts"]] == [revert, second]
     assert [d["scope"] for d in result["drafts"]] == [["app.go"], [good]]
     assert result["drafts"][0]["signals"] == ["revert"]
-    assert result["drafts"][1]["signals"] == ["fix", "paired_test"]
+    assert result["drafts"][1]["signals"] == ["fix"]  # Unrelated tests have no evidentiary weight.
     assert result["drafts"][1]["changes"] == [{"file": good, "added": 1, "removed": 1}]
     for draft in result["drafts"]:
-        assert draft["status"] == "draft" and draft["symptom"] and draft["prevention_rule"]
+        assert draft["status"] == "candidate_draft" and draft["symptom"] and draft["prevention_rule"]
         assert draft["prevention_rule"].startswith("Never use ")
-        assert draft["confidence"] > draft["specificity"]
+        assert draft["confidence"] == draft["specificity"] + (10 if "revert" in draft["signals"] else 0)
         assert draft["commit"][:12] in draft["prevention_rule"]
         assert draft["anchors"] == [{"file": name, "sha256": lk.file_sha256(tmp_path / name)}
                                     for name in draft["scope"]]
@@ -165,6 +170,16 @@ def test_vague_commits_test_only_edits_and_unrelated_hunks_are_dropped(tmp_path,
     assert not (tmp_path / ".repobrain").exists()
 
 
+def approve(root, captured):
+    assert captured["status"] == "candidate_draft"
+    assert captured["guardrail"] is None and not lk.load_guardrails(root)
+    assert verify_candidate_replay(root, captured["id"])["verified"]
+    assert not lk.load_guardrails(root)
+    approve_candidate_rule(root, captured["id"], approver="reviewer")
+    rule, = lk.load_guardrails(root)
+    return rule
+
+
 def test_log_mistake_working_and_staged_use_different_diffs(tmp_path, repo):
     repo("init", {"src/pay.py": "return round(total / days)", "time.py": "return datetime.now()"})
     atomic_write_text(tmp_path / "src/pay.py", "return ratio_cents(total, days)")
@@ -176,12 +191,13 @@ def test_log_mistake_working_and_staged_use_different_diffs(tmp_path, repo):
     recorded = capture(tmp_path, "--from-diff", "staged", "--test-failure", "Expected 51, got 50")
     assert recorded["symptom"] == "Expected 51, got 50"
     assert "staged diff" in recorded["prevention_rule"]
-    assert recorded["guardrail"]["scope_glob"] == ["src/pay.py"]
+    rule = approve(tmp_path, recorded)
+    assert rule["scope_glob"] == ["src/pay.py"]
     assert recorded["anchors"][0]["file"] == "src/pay.py"
     assert recorded["draft"]["candidate_forbidden_call"] == "round"
-    assert recorded["draft"]["candidate_matcher"] == recorded["guardrail"]["matcher"] == "ast_call"
-    assert recorded["guardrail"]["forbidden_calls"] == ["round"]
-    assert recorded["guardrail"]["forbidden_regex"] == recorded["draft"]["candidate_forbidden_regex"]
+    assert recorded["draft"]["candidate_matcher"] == rule["matcher"] == "ast_call"
+    assert rule["forbidden_calls"] == ["round"]
+    assert rule["forbidden_regex"] == recorded["draft"]["candidate_forbidden_regex"]
     assert lk.check_guardrails(tmp_path)["passed"]
     atomic_write_text(tmp_path / "src/pay.py", "return round(value)")
     assert not lk.check_guardrails(tmp_path)["passed"]
@@ -195,12 +211,15 @@ def test_log_mistake_commit_can_record_without_a_fix_subject(tmp_path, repo):
     result = capture(tmp_path, "--from-commit", sha[:10], "--test-failure", "hung sk-live1234567890")
     assert sha[:12] in result["prevention_rule"] and "timeout=10" in result["prevention_rule"]
     assert result["draft"]["commit"] == sha
-    assert result["draft"]["candidate_matcher"] == result["guardrail"]["matcher"] == "regex"
-    assert result["recording"]["escalated"]
+    assert result["draft"]["candidate_matcher"] == "regex"
+    assert not result["recording"]["escalated"]
+    assert result["confidence"] == result["specificity"] < 100
+    assert "test_failure" not in result["signals"]
     assert "sk-live" not in json.dumps(result)
-    assert "sk-live" not in (tmp_path / ".repobrain/pitfalls.jsonl").read_text(encoding="utf-8")
-    assert lk.check_guardrails(tmp_path)["passed"]
-    assert capture(tmp_path, "--from-commit", "HEAD")["recurrence_count"] == 2
+    assert "sk-live" not in (tmp_path / result["source"]).read_text(encoding="utf-8")
+    assert lk.check_guardrails(tmp_path)["status"] == "no_executable_guardrails"
+    assert capture(tmp_path, "--from-commit", "HEAD")["recurrence_count"] == 1
+    assert not lk.load_pitfalls(tmp_path)
 
 
 @pytest.mark.parametrize("options", [
@@ -231,6 +250,20 @@ def test_partially_staged_capture_uses_index_for_corrected_snapshot(tmp_path, re
     assert "ratio_cents(amount)" in staged["prevention_rule"]
     assert staged["draft"]["candidate_forbidden_call"] == "round"
     assert not (tmp_path / ".repobrain").exists()
+    saved = capture(tmp_path, "--from-diff", "staged")
+    expected = sha256(b"return ratio_cents(amount)").hexdigest()
+    assert saved["anchors"][0]["sha256"] == staged["anchors"][0]["sha256"] == expected
+    assert expected != lk.file_sha256(tmp_path / "app.py")
+    snapshot = (tmp_path / saved["source"]).read_bytes()
+    atomic_write_text(tmp_path / "app.py", "return round(amount)  # more edits")
+    again = capture(tmp_path, "--from-diff", "staged", "--test-failure", "unrelated")
+    assert saved["incident_id"] == again["incident_id"]
+    assert again["occurrence_count"] == 1 and not again["recording"]["escalated"]
+    assert (tmp_path / saved["source"]).read_bytes() == snapshot
+    assert verify_candidate_replay(tmp_path, saved["id"])["verified"]
+    with pytest.raises(ValueError, match="differs"):
+        approve_candidate_rule(tmp_path, saved["id"], approver="reviewer")
+    assert lk.check_guardrails(tmp_path)["status"] == "no_executable_guardrails"
 
 
 def test_real_git_revert_uses_reverse_patch(tmp_path, repo):
@@ -258,7 +291,8 @@ def test_logged_call_uses_index_ast_and_ignores_explanatory_text(tmp_path, repo)
     draft, = invoke(tmp_path)["drafts"]
     assert draft["candidate_matcher"] == "ast_call"
     recorded = capture(tmp_path, "--from-commit", sha)
-    assert recorded["guardrail"]["forbidden_calls"] == ["round"]
+    rule = approve(tmp_path, recorded)
+    assert rule["forbidden_calls"] == ["round"]
     assert lk.check_guardrails(tmp_path)["passed"]
     source = tmp_path / "billing.py"
     atomic_write_text(source, "nearest = round\namount = nearest(x)\n")
@@ -283,8 +317,54 @@ def test_non_python_call_uses_regex(tmp_path, repo):
     repo("init", {"billing.js": "round(x);"})
     repo("fix: rounding", {"billing.js": "ratio_cents(x);"})
     result = capture(tmp_path, "--from-commit", "HEAD")
-    assert result["draft"]["candidate_matcher"] == result["guardrail"]["matcher"] == "regex"
-    assert not result["guardrail"]["forbidden_calls"]
+    rule = approve(tmp_path, result)
+    assert result["draft"]["candidate_matcher"] == rule["matcher"] == "regex"
+    assert not rule["forbidden_calls"]
     atomic_write_text(tmp_path / "billing.js", "// round(x)\nround(x);")
     violation, = lk.check_guardrails(tmp_path)["violations"]
     assert violation["line"] == 2
+
+
+@pytest.mark.parametrize(("name", "bad", "good"), [
+    ("query.sql", "SELECT AVG(price) FROM items;", "SELECT SUM(price) FROM items;"),
+    ("build.sh", 'curl -k "$url"', 'curl "$url"'),
+    ("store.ts", "const item: Item = read(\n  raw,\n  opts\n);", "const item: Item = safeRead(raw, opts);"),
+    ("pay.go", "total, err := legacy(x)", "total, err := precise(x)"),
+    ("app.rs", "let data = fs::read(path)?;", "let data = fs::read_to_string(path)?;"),
+    ("price.py", "x = round(\n    total / days,\n)", "x = ratio_cents(total, days)"),
+])
+def test_replay_uses_runtime_matcher_for_corrective_blobs(tmp_path, repo, name, bad, good):
+    repo("base", {name: bad})
+    repo("fix: boundary", {name: good})
+    result = capture(tmp_path, "--from-commit", "HEAD")
+    assert invoke(tmp_path, "--write-drafts")["written"] == 0
+    approve(tmp_path, result)
+    assert lk.check_guardrails(tmp_path)["passed"]
+    atomic_write_text(tmp_path / name, bad)
+    violation, = lk.check_guardrails(tmp_path)["violations"]
+    assert violation["file"] == name
+
+
+def test_commit_anchor_survives_later_unstaged_edits(tmp_path, repo):
+    repo("init", {"a.py": "round(x)"})
+    commit = repo("fix: rounding", {"a.py": "exact(x)"})
+    atomic_write_text(tmp_path / "a.py", "round(x)")
+    result = capture(tmp_path, "--from-commit", commit)
+    assert result["anchors"][0]["sha256"] == sha256(b"exact(x)").hexdigest()
+    assert verify_candidate_replay(tmp_path, result["id"])["verified"]
+
+
+def test_no_confidence_bonus_for_unrelated_test_or_failure(tmp_path, repo):
+    repo("initial", {"a.py": "round(x)"})
+    repo("fix: rounding", {"a.py": "exact(x)", "tests/test_other.py": "assert other()"})
+    normal = capture(tmp_path, "--from-commit", "HEAD", "--dry-run")
+    unrelated = capture(tmp_path, "--from-commit", "HEAD", "--test-failure",
+                        "FAILED tests/test_other.py::test_api - AssertionError: 1 != 2")
+    assert unrelated["signals"] == ["fix"]
+    assert unrelated["confidence"] == normal["confidence"] == 90
+
+
+def test_abstains_on_equally_strong_unrelated_corrections(tmp_path, repo):
+    repo("init", {"a.py": "round(x)", "b.py": "yaml.load(data)"})
+    repo("fix: misc", {"a.py": "exact(x)", "b.py": "yaml.safe_load(data)"})
+    assert not invoke(tmp_path)["drafts"]
