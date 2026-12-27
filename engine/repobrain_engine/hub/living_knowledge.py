@@ -70,6 +70,7 @@ if sys.version_info >= (3, 11):
 else:
     import sre_parse as regex_parser
 
+from ._source_paths import is_test_path
 from ._utils import is_safe_path, redact_secrets, should_skip_dir
 from .contracts import EvidenceSpan
 from .storage import (
@@ -547,8 +548,16 @@ def _int_line(value: object, field: str) -> int | None:
     return number
 
 
-def _build_anchor(root: Path, raw: object) -> Anchor:
-    """Validate an anchor input and capture the source file's SHA-256.
+def _build_anchors(root: Path, inputs: Sequence[object]) -> list[Anchor]:
+    """An explicit test-only selection must never become an unanchored record."""
+    anchors = [anchor for raw in inputs if (anchor := _build_anchor(root, raw)) is not None]
+    if inputs and not anchors:
+        raise ValueError("Test-only anchors are excluded. Supply at least one production source file.")
+    return anchors
+
+
+def _build_anchor(root: Path, raw: object) -> Anchor | None:
+    """Capture a production file's SHA-256, or exclude a test path before reading it.
 
     Accepts ``"path"``, ``"path:12"``, ``"path:12-20"``, an
     :class:`~repobrain_engine.hub.contracts.EvidenceSpan`, or a mapping with
@@ -581,6 +590,8 @@ def _build_anchor(root: Path, raw: object) -> Anchor:
         raise ValueError(f"Anchor must be a string, mapping or EvidenceSpan, not {type(raw).__name__}.")
 
     resolved, relative = _resolve_inside(root, data.get("file") or data.get("path"), what="Anchor")
+    if is_test_path(relative):
+        return None
     if not resolved.exists():
         raise FileNotFoundError(f"Anchor file does not exist in the workspace: {relative}")
     if not resolved.is_file():
@@ -1960,7 +1971,7 @@ def record_pitfall(
     expiry = normalize_expires_at(expires_at)
     if pitfall_id is not None:
         _validate_record_id(pitfall_id, "pitfall_id")
-    built_anchors = [_build_anchor(root, item) for item in anchors or []]
+    built_anchors = _build_anchors(root, anchors or [])
     explicit_globs = _str_list(scope_glob, "scope_glob") or None
     explicit_excludes = _str_list(exclude_glob, "exclude_glob")
     explicit_regex = (forbidden_regex or "").strip() or None
@@ -2131,7 +2142,7 @@ def record_decision(
     expiry = normalize_expires_at(expires_at)
     invariants_list = None if invariants is None else _redact_list(_str_list(invariants, "invariants"))
     scope_list = None if scope is None else _validate_scope(scope, redact=True)
-    built_anchors = None if anchors is None else [_build_anchor(root, item) for item in anchors]
+    built_anchors = None if anchors is None else _build_anchors(root, anchors)
 
     def record_occurrence() -> dict[str, Any]:
         log_md: str | None = None
@@ -2220,13 +2231,7 @@ def rebaseline_anchors(
         if index is None:
             raise KeyError(f"No {kind} with id {record_id!r} in .repobrain/{filename}.")
         record = dict(records[index])
-        record["anchors"] = [
-            _build_anchor(
-                root,
-                {k: a[k] for k in ("file", "line", "end_line", "quote", "symbol") if a.get(k)},
-            )
-            for a in record["anchors"]
-        ]
+        record["anchors"] = _build_anchors(root, record["anchors"])
         if record["status"] == "needs_review":
             record["status"] = (
                 "graduated_to_guardrail" if kind == "pitfall" and record.get("guardrail") else "active"

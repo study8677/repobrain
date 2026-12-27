@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -100,6 +99,51 @@ def test_record_and_load_pitfall_with_anchors_and_evidence_span(tmp_path: Path) 
     assert len(loaded) == 1
     assert loaded[0]["id"] == created["id"]
     assert loaded[0]["source"] == f".repobrain/{PITFALLS_FILENAME}"
+
+
+@pytest.mark.parametrize("kind", ["pitfall", "decision"])
+def test_only_production_anchors_are_recorded(tmp_path, kind):
+    def record(anchors, *, dry_run=False):
+        if kind == "pitfall":
+            return record_pitfall(
+                tmp_path, title="Retries", symptom="Duplicates", prevention_rule="Deduplicate",
+                anchors=anchors, dry_run=dry_run,
+            )
+        return record_decision(
+            tmp_path, decision="Deduplicate", rationale="Retries", anchors=anchors, dry_run=dry_run,
+        )
+
+    tests = [
+        "tests/fixture.py:1",
+        {"path": "src/contest.test.ts", "line": 1},
+        EvidenceSpan(file="src/protest_test.go", start_line=1, end_line=1, excerpt="check"),
+        "src/test_latest.py", "src/__tests__/service.ts", "src/feature.spec.js",
+    ]
+    for path in ("tests/fixture.py", "src/contest.test.ts", "src/protest_test.go"):
+        _write(tmp_path, path, "check()\n")
+    for dry_run in (True, False):
+        with pytest.raises(ValueError, match="Test-only anchors.*production"):
+            record(tests, dry_run=dry_run)
+    assert not (tmp_path / ".repobrain").exists()
+
+    production = ["src/latest.py", "attestation.py", "contest.ts", "protest.go"]
+    for path in production:
+        _write(tmp_path, path, "load()\n")
+    mixed = [*tests, "src/latest.py:1", {"file": "attestation.py", "symbol": "load"}, *production[2:]]
+    for dry_run in (True, False):
+        view = record(mixed, dry_run=dry_run)
+        assert [anchor["file"] for anchor in view["anchors"]] == production
+    with pytest.raises(ValueError, match="Test-only anchors"):
+        record(tests)
+    load = load_pitfalls if kind == "pitfall" else load_decisions
+    stored, = load(tmp_path)
+    assert stored["recurrence_count"] == 1
+    assert stored["anchors"] == view["anchors"]
+
+    with pytest.raises(FileNotFoundError, match="missing.py"):
+        record([*tests, "missing.py"])
+    with pytest.raises(ValueError, match="escapes the workspace"):
+        record(["../tests/outside.py", "contest.ts"])
 
 
 def test_file_sha256_normalises_crlf(tmp_path: Path) -> None:
