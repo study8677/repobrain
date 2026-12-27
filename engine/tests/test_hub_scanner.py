@@ -103,6 +103,23 @@ def test_full_scan_detects_tests(tmp_path: Path) -> None:
     assert report.has_tests
 
 
+def test_scan_counts_tests_without_scheduling_test_only_modules(tmp_path):
+    root = tmp_path / "tests"
+    (root / "contest").mkdir(parents=True)
+    for name in ("attestation.py", "latest.py", "contest.ts", "protest.go"):
+        (root / "contest" / name).write_text("value = 1", encoding="utf-8")
+    assert not full_scan(root).has_tests
+    assert detect_modules(root) == ["contest"]
+
+    (root / "test_main.py").write_text("pass", encoding="utf-8")
+    assert full_scan(root).has_tests
+    for path in ("suite/run_test.go", "suite/feature.spec.ts", "sub/Tests/fixture.py", "spec/helpers.rb"):
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text("pass", encoding="utf-8")
+    assert full_scan(root).file_count == 9
+    assert detect_modules(root) == ["contest"]
+
+
 def test_full_scan_reads_readme(tmp_path: Path) -> None:
     (tmp_path / "README.md").write_text("# My Project\nGreat stuff.", encoding="utf-8")
     report = full_scan(tmp_path)

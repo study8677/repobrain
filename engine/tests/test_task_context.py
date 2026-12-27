@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from repobrain_engine.config import use_workspace_settings
+from repobrain_engine.hub.context_knowledge import _python_test_calls
 from repobrain_engine.hub.context_pipeline import query_context, _size
 from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
 from repobrain_engine.hub.storage import (
@@ -318,18 +319,59 @@ async def test_unhinted_rule_also_finds_current_test_call_without_claiming_cover
     task = "准入规则"
     before = _query(tmp_path, task=task)
     assert before["coverage"]["test_locations"] == 0
-    atomic_write_text(
-        tmp_path / "tests/test_policy.py",
-        "from policy import allow\n\ndef test_manual():\n    assert allow('manual')\n",
-    )
     atomic_write_text(tmp_path / "tests/test_other.py", "def test_label():\n    assert 'allow()'\n")
-    after = _query(tmp_path, task=task)
-    rows = [after["evidence"][c["index"]] for c in after["checks"] if c["kind"] == "test"]
-    assert [r["path"] for r in rows] == ["tests/test_policy.py"]
-    assert "assert allow" in rows[0]["text"]
-    assert after["coverage"]["test_locations"] == 1
+    for imported, alias in [
+        ("from policy import allow", "allow"),
+        ("\ufefffrom policy import allow", "allow"),
+        ("from policy import allow as check_mode", "check_mode"),
+    ]:
+        atomic_write_text(
+            tmp_path / "tests/test_policy.py",
+            f"{imported}\n\ndef test_manual():\n    assert {alias}('manual')\n",
+        )
+        after = _query(tmp_path, task=task)
+        [row] = [after["evidence"][c["index"]] for c in after["checks"] if c["kind"] == "test"]
+        assert (row["path"], row["symbol"], row["lines"]) == ("tests/test_policy.py", "allow", [2, 4])
+        assert f"assert {alias}" in row["text"]
+        assert after["coverage"]["test_locations"] == 1
     (tmp_path / "tests/test_policy.py").unlink()
     assert _query(tmp_path, task=task)["coverage"]["test_locations"] == 0
+
+
+def test_explicit_test_import_alias_cites_call_not_import():
+    source = "from billing import refund_order as run_refund\n\ndef test_refund():\n    run_refund()"
+    assert _python_test_calls(source, {"refund_order"}) == {"refund_order": 4}
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "\ufeffdef broken(:\n    refund_order()",
+        "\ufeff# refund_order()\nexample = 'refund_order()'",
+        "from billing import void as run_refund\nrun_refund()",
+        "from billing import void as refund_order\nrefund_order()",
+        "def test_local():\n    from billing import refund_order as run_refund\n    run_refund()",
+        "run_refund()\nfrom billing import refund_order as run_refund",
+    ],
+)
+def test_test_calls_reject_malformed_examples_and_unrelated_imports(source):
+    assert _python_test_calls(source, {"refund_order"}) == {}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "# run_refund()\nexample = 'run_refund()'",
+        "obj.run_refund()",
+        "run_refund = other\nrun_refund()",
+        "from other import fn as run_refund\nrun_refund()",
+        "def test_shadow(run_refund):\n    run_refund()",
+        "def run_refund(): pass\nrun_refund()",
+    ],
+)
+def test_test_import_alias_requires_unambiguous_direct_call(body):
+    source = "from billing import refund_order as run_refund\n" + body
+    assert _python_test_calls(source, {"refund_order"}) == {}
 
 
 def test_depth_continuation_exposes_third_hop(members, commit_workspace):

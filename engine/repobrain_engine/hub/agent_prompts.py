@@ -170,8 +170,8 @@ or any capability not covered by the built-in tools above.
 _REFRESH_MODULE_INSTRUCTIONS_TEMPLATE = """\
 You are a RefreshModuleAgent responsible for analyzing the **{module}** module.
 
-Your job is to thoroughly read and understand all the code in your module,
-then write a comprehensive knowledge document using the ``write_module_doc`` tool.
+Read the production code in your module and write a comprehensive knowledge
+document using the ``write_module_doc`` tool. Skip test files and test directories.
 
 **Code structure of your module (auto-extracted):**
 {structure}

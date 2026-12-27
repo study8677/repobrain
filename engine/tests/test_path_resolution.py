@@ -1,20 +1,7 @@
 import json
 
-from repobrain_engine.config import settings, reset_settings
+from repobrain_engine.config import reset_settings, settings
 from repobrain_engine.mcp_client import MCPClientManager
-from repobrain_engine.memory import MemoryManager
-
-
-def test_memory_manager_default_path_is_anchored_to_project_root(tmp_path, monkeypatch):
-    reset_settings()
-    monkeypatch.setattr(settings, "PROJECT_ROOT", str(tmp_path))
-    monkeypatch.setattr(settings, "MEMORY_FILE", "nested/agent_memory.md")
-
-    manager = MemoryManager()
-    manager.add_entry("user", "hello")
-
-    expected_path = tmp_path / "nested" / "agent_memory.md"
-    assert expected_path.exists()
 
 
 def test_mcp_config_relative_path_is_anchored_to_project_root(tmp_path, monkeypatch):

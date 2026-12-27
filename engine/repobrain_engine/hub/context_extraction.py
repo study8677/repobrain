@@ -8,6 +8,7 @@ Only complete literal arguments are considered. There is no expression evaluatio
 from __future__ import annotations
 
 import ast
+import keyword
 import re
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -33,6 +34,7 @@ _EXTS = {
     ".proto",
 }
 _VERBS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+EVENT_SCOPE_FIELDS = ("namespace", "cluster", "broker")
 _EVENTS = {
     "publish": "publisher",
     "emit": "publisher",
@@ -108,7 +110,7 @@ def _field(tokens: list[str], *keys: str, computed_keys: bool = False) -> str | 
     """Inspect outer arguments or a flat options object, never nested payloads.
 
     None means absent. Empty string means dynamic or conflicting.
-    Computed keys are only interpreted for JavaScript fetch options.
+    Computed keys are only interpreted for JavaScript request options.
     """
     if tokens[:1] == ["{"] and tokens[-1:] == ["}"]:
         tokens = tokens[1:-1]
@@ -137,8 +139,14 @@ def _field(tokens: list[str], *keys: str, computed_keys: bool = False) -> str | 
             depth += 1
         elif t in (")", "]", "}"):
             depth -= 1
+            if computed_keys and depth < 0:
+                return ""  # The argument was an expression, not a single object.
         if depth or i and tokens[i - 1] != ",":
             continue
+        if computed_keys and (
+            "\\" in t or i + 1 < len(tokens) and tokens[i + 1] not in (":", ",")
+        ):
+            return ""  # An accessor, spread or escaped key may override the field.
         if (
             tokens[i : i + 3] == [".", ".", "."]
             or t == "*"
@@ -151,7 +159,7 @@ def _field(tokens: list[str], *keys: str, computed_keys: bool = False) -> str | 
             return ""
         j = i + 2
         if j < len(tokens) and tokens[j] in ("[", "{"):
-            if tokens[j + 2 : j + 3] not in (["]"], ["}"]):
+            if computed_keys or tokens[j + 2 : j + 3] not in (["]"], ["}"]):
                 return ""
             j += 1
         if j + 1 < len(tokens) and tokens[j + 1] not in (",", "}", "]"):
@@ -378,9 +386,9 @@ def _class_body(tokens: list[str], pairs: dict[int, int], pos: int) -> int | Non
     return None
 
 
-def _python_url(args: list[list[str]], index: int) -> str:
-    """Return a client URL given at `index` or as `url=`, but never as both."""
-    named = [arg[2:] for arg in args if arg[:2] == ["url", "="]]
+def _python_url(args: list[list[str]], index: int, *keys: str) -> str:
+    """Accept a literal URL either positionally or by one unambiguous keyword."""
+    named = [arg[2:] for arg in args if arg[1:2] == ["="] and arg[0] in keys]
     if not named:
         return _literal(args[index])
     positional = [arg for arg in args if arg[1:2] != ["="] and arg[:2] != ["*", "*"]]
@@ -396,7 +404,7 @@ def _http(
     args: list[list[str]],
     body: list[str],
     prefix: str | None,
-    python: bool,
+    ext: str,
 ) -> tuple[str, str, str] | None:
     method = name.upper()
     owner = receiver.lower()
@@ -415,7 +423,10 @@ def _http(
         role = "server"
         verbs = _field(body, "methods")
         method = (verbs if verbs is not None else "GET").upper()
-        url = url or _field(body, "path") or ""
+        if ext == ".py":
+            url = _python_url(args, 0, "path", "rule")
+        else:
+            url = url or _field(body, "path") or ""
     elif name.endswith("Mapping") and decorated:
         role, method = "server", name[:-7].upper()
         named = _field(body, "value", "path") if not url else None
@@ -437,6 +448,24 @@ def _http(
     elif name == "HandleFunc" and " " in url:
         role = "server"
         method, url = url.split(" ", 1)
+    elif name == "axios" and ext in _JS_EXTS:
+        # axios(config) and axios(url[, config]) default only an absent method.
+        if url and len(args) == 1:
+            method = "GET"
+        else:
+            options = args[-1]
+            if (
+                len(args) != (2 if url else 1)
+                or options[:1] != ["{"]
+                or options[-1:] != ["}"]
+            ):
+                return None
+            named = _field(options, "url", computed_keys=True)
+            if url and named is not None:
+                return None
+            url = url or named or ""
+            explicit = _field(options, "method", computed_keys=True)
+            method = (explicit if explicit is not None else "GET").upper()
     elif name == "axios" or name == "request" and not url:
         method = (_field(body, "method") or "").upper()
         url = _field(body, "url") or ""
@@ -445,7 +474,9 @@ def _http(
         if len(args) < offset + 2:
             return None
         method = _literal(args[offset]).upper()
-        url = _python_url(args, 1) if python else _literal(args[offset + 1])
+        if ext == ".go" and receiver == "http" and name != "request" and args[offset] in (['""'], ['``']):
+            method = "GET"
+        url = _python_url(args, 1, "url") if ext == ".py" else _literal(args[offset + 1])
     elif method in _VERBS:
         if decorated or owner in {
             "app",
@@ -470,8 +501,8 @@ def _http(
             "session",
         }:
             return None
-        elif python:
-            url = _python_url(args, 0)
+        elif ext == ".py":
+            url = _python_url(args, 0, "url")
     else:
         return None
     if role == "server" and prefix is None:
@@ -493,7 +524,7 @@ def _http(
 
 def _event(
     name: str, receiver: str, args: list[list[str]], body: list[str]
-) -> tuple[str, str, str] | None:
+) -> tuple[str, str, dict[str, str]] | None:
     lower = name.lower()
     role = _EVENTS.get(lower)
     if lower == "send" and re.search(
@@ -512,18 +543,24 @@ def _event(
         topic = _literal(args[1])
     if not topic or not re.fullmatch(r"[\w./:-]+", topic):
         return None
-    scope = _field(body, "namespace", "cluster", "broker") or ""
-    if "://" in scope:
-        try:
-            parts = urlsplit(scope)
-        except ValueError:
-            return None
-        if not parts.netloc or "@" in parts.netloc:
-            return None
-        scope = parts.scheme + "://" + parts.netloc.lower() + parts.path
-    elif re.search(r"[@/?\s]", scope):
-        scope = ""
-    return role, topic, scope
+    fields = {}
+    for key in EVENT_SCOPE_FIELDS:
+        value = _field(body, key)
+        if value is None:
+            continue
+        if "://" in value:
+            try:
+                parts = urlsplit(value)
+            except ValueError:
+                return None
+            if not parts.netloc or "@" in parts.netloc:
+                return None
+            value = parts.scheme + "://" + parts.netloc.lower() + parts.path
+        elif re.search(r"[@/?\s]", value):
+            value = ""
+        # Keep an explicit unknown distinct from an omitted field.
+        fields[key] = value
+    return role, topic, fields
 
 
 def _stub_service(name: str, receiver: str) -> str:
@@ -537,10 +574,9 @@ def _stub_service(name: str, receiver: str) -> str:
     return ""
 
 
-def _proto(tokens: list[str], lines: list[int], pairs: dict[int, int]) -> list[dict]:
-    package = ""
+def _proto_package(tokens: list[str]) -> str:
+    """The file package also qualifies earlier services. Ignore message fields."""
     depth = 0
-    records = []
     for i, word in enumerate(tokens):
         if word == "{":
             depth += 1
@@ -550,8 +586,15 @@ def _proto(tokens: list[str], lines: list[int], pairs: dict[int, int]) -> list[d
             end = i + 1
             while end < len(tokens) and tokens[end] != ";":
                 end += 1
-            package = "".join(tokens[i + 1 : end])
-        elif word == "service" and i + 2 in pairs and tokens[i + 2] == "{":
+            return "".join(tokens[i + 1 : end])
+    return ""
+
+
+def _proto(tokens: list[str], lines: list[int], pairs: dict[int, int]) -> list[dict]:
+    package = _proto_package(tokens)
+    records = []
+    for i, word in enumerate(tokens):
+        if word == "service" and i + 2 in pairs and tokens[i + 2] == "{":
             service = f"{package}.{tokens[i + 1]}" if package else tokens[i + 1]
             for j in range(i + 3, pairs[i + 2] - 1):
                 if tokens[j] == "rpc" and tokens[j + 2] == "(":
@@ -647,6 +690,25 @@ def _attach_owners(
             record["end"] = max(record["end"], owner[1])
 
 
+def _assignment_target(tokens: list[str], lines: list[int], eq: int, python: bool) -> str:
+    """Find the bound name before '=' or Go ':=', skipping a Python type hint."""
+    pos = eq - 1
+    if tokens[pos] == ":":
+        pos -= 1
+    elif python:
+        # Look for a leading "name:" without interpreting the type expression.
+        start = pos
+        while (
+            start > 0
+            and lines[start - 1] == lines[eq]
+            and tokens[start - 1] not in (";", "=")
+        ):
+            start -= 1
+        if tokens[start + 1] == ":" and not keyword.iskeyword(tokens[start]):
+            pos = start
+    return tokens[pos] if pos >= 0 and tokens[pos].isidentifier() else ""
+
+
 def extract_relations(path: str, text: str) -> list[dict]:
     """Return JSON-serializable, one-based literal contract occurrences."""
     ext = Path(path).suffix.lower()
@@ -673,8 +735,9 @@ def extract_relations(path: str, text: str) -> list[dict]:
     if ext in _JS_EXTS and "=>" in tokens:
         wrappers = _fetch_wrappers(tokens, lines, pairs)
     for i, name in enumerate(tokens):
-        if owners is not None and name == "=" and i and tokens[i - 1].isidentifier():
-            stubs.pop((owners.get(lines[i]), tokens[i - 1]), None)
+        if owners is not None and name == "=" and i:
+            target = _assignment_target(tokens, lines, i, ext == ".py")
+            stubs.pop((owners.get(lines[i]), target), None)
         if i + 1 not in pairs or tokens[i + 1] != "(" or not name.isidentifier():
             continue
         receiver = tokens[i - 2] if i >= 2 and tokens[i - 1] == "." else ""
@@ -683,11 +746,11 @@ def extract_relations(path: str, text: str) -> list[dict]:
         close = pairs[i + 1]
         service = _stub_service(name, receiver)
         if service and root >= 2 and tokens[root - 1] == "=":
-            assigned = root - 3 if tokens[root - 2] == ":" else root - 2
-            if assigned >= 0 and tokens[assigned].isidentifier():
+            target = _assignment_target(tokens, lines, root - 1, ext == ".py")
+            if target:
                 if owners is None:
                     owners = _functions(text, ext == ".py", tokens, lines, pairs)
-                stubs[owners.get(lines[i]), tokens[assigned]] = service
+                stubs[owners.get(lines[i]), target] = service
         rpc_stub = (
             stubs.get((owners.get(lines[i]), receiver)) if owners is not None else None
         )
@@ -741,13 +804,21 @@ def extract_relations(path: str, text: str) -> list[dict]:
             details = _event(name, receiver, args, body)
         else:
             prefix = class_prefix if i < class_end else prefixes.get(receiver, "")
-            details = _http(name, receiver, decorated, args, body, prefix, ext == ".py")
+            details = _http(name, receiver, decorated, args, body, prefix, ext)
         if not details:
             continue
         role, key, scope = details
+        fields = {}
+        if isinstance(scope, dict):
+            fields = scope
+            if len(fields) == 1:
+                scope = next(iter(fields.values()))
+            else:
+                scope = ", ".join(f"{k}={v}" for k, v in fields.items() if v)
         if redact_secrets(key) != key or redact_secrets(scope) != scope:
             continue
         record = dict(kind=kind, role=role, key=key, line=lines[i], end=lines[close])
+        record.update(fields)
         records.append(record)
         if decorated:
             record["_decorator"] = True
