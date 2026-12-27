@@ -8,6 +8,9 @@
 - Apply a literal Flask `Blueprint(url_prefix=...)` to the routes of that
   blueprint in `rb-context`, as `APIRouter(prefix=...)` already does. Routes of
   a blueprint with a dynamic `url_prefix` are left out.
+- Read the Go module path without a trailing comment or quotes on the `module`
+  line of `go.mod`, such as `// Deprecated: ...`, so that imports of the
+  module's own packages resolve.
 - Rank a definition above calls that share a line with another declaration, such
   as `const result = computeTotal(order)`. Only the declared name gets the
   definition bonus (#461).

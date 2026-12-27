@@ -690,6 +690,69 @@ def test_knowledge_graph_file_limits_remain_configurable(
     assert len(symbol_node_ids) == 2
 
 
+@pytest.mark.parametrize(
+    "module_line",
+    [
+        "module example.com/app // Deprecated: use example.com/app/v2 instead.",
+        "module example.com/app// comment",
+        'module "example.com/app"',
+        "module `example.com/app` // quoted",
+        "module\texample.com/app",
+        r'module "example.com/\x61pp" // note',
+        r'module "example.com/\141\u0070\U00000070"',
+    ],
+)
+def test_go_module_path_is_read_from_every_module_line_form(
+    tmp_path: Path, module_line: str
+) -> None:
+    """Imports of the module's own packages must resolve however go.mod names it."""
+    (tmp_path / "go.mod").write_text(f"{module_line}\n\ngo 1.22\n", encoding="utf-8")
+    _write_text(tmp_path / "repo" / "store.go", "package repo\n\ntype Store struct{}\n")
+    _write_text(
+        tmp_path / "service" / "handler.go",
+        'package service\n\nimport "example.com/app/repo"\n\nvar _ repo.Store\n',
+    )
+
+    store = analyze_source_file(tmp_path, tmp_path / "repo" / "store.go")
+    handler = analyze_source_file(tmp_path, tmp_path / "service" / "handler.go")
+
+    assert store.package_identity == "example.com/app/repo"
+    assert handler.package_identity == "example.com/app/service"
+    assert handler.imports == [store.package_identity]
+
+
+def test_go_import_edge_targets_workspace_package_when_module_line_has_comment(
+    tmp_path: Path,
+) -> None:
+    """The import edge must reach the package in the workspace, not an orphan module."""
+    _write_text(
+        tmp_path / "go.mod",
+        "module example.com/app // Deprecated: use example.com/app/v2 instead.\n\ngo 1.22\n",
+    )
+    _write_text(tmp_path / "repo" / "store.go", "package repo\n\ntype Store struct{}\n")
+    _write_text(
+        tmp_path / "service" / "handler.go",
+        'package service\n\nimport "example.com/app/repo"\n\nvar _ repo.Store\n',
+    )
+
+    graph = build_knowledge_graph(tmp_path, full_scan(tmp_path))
+    edges = graph["edges"]
+
+    assert {
+        "from": "file:repo/store.go",
+        "to": "module:example.com/app/repo",
+        "type": "declares_package",
+    } in edges
+    assert [
+        edge["to"]
+        for edge in edges
+        if edge["from"] == "file:service/handler.go" and edge["type"] == "imports"
+    ] == ["module:example.com/app/repo"]
+    assert {
+        node["id"] for node in graph["nodes"] if node["id"].startswith("module:")
+    } == {"module:example.com/app/repo", "module:example.com/app/service"}
+
+
 def test_go_module_grouping_uses_semantic_package_and_import_signals(
     tmp_path: Path,
 ) -> None:
