@@ -448,6 +448,65 @@ service Shipping {
     ]
 
 
+@pytest.mark.parametrize("package_first", [True, False])
+def test_rpc_file_package_applies_to_services_in_either_order(package_first):
+    package = "package shipping.v1;"
+    body = """message Request { string package = 1; }
+service Shipping { rpc Track(Request) returns (Response); }
+message Response {}"""
+    proto = f"{package}\n{body}" if package_first else f"{body}\n{package}"
+    records = [
+        *_rows("api", "shipping.proto", proto),
+        *_rows("v1", "client.py", "channel.unary_unary('/shipping.v1.Shipping/Track')"),
+        *_rows("v2", "client.py", "channel.unary_unary('/shipping.v2.Shipping/Track')"),
+    ]
+    assert records[0]["key"] == "shipping.v1.Shipping/Track"
+    assert records[0]["symbol"] == "shipping.v1.Shipping.Track"
+    [link], limited = scoped_links(records, [0])
+    assert not limited
+    assert (link["source"], link["target"], link["confidence"]) == (1, 0, "matched")
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        "",
+        ": pb.ShippingStub",
+        ': "pb.ShippingStub"',
+        ": Optional[pb.ShippingStub]",
+        ": pb.ShippingStub | None",
+    ],
+)
+def test_python_stub_binding_uses_constructor_and_respects_scope(annotation):
+    source = f"""def ship():
+    client{annotation} = pb.ShippingStub(channel)
+    client.Track(request)
+    client{annotation} = other
+    client.AfterReassignment(request)
+
+def unrelated(client):
+    client.Track(request)
+"""
+    records = [
+        *_rows("cli", "client.py", source),
+        *_rows("api", "shipping.proto", "service Shipping { rpc Track(A) returns (B); }"),
+    ]
+    client, _ = records
+    assert (client["role"], client["key"], client["line"]) == ("client", "Shipping/Track", 3)
+    [link] = link_relations(records)
+    assert (link["source"], link["target"], link["confidence"]) == (0, 1, "candidate")
+
+
+def test_python_stub_annotation_alone_never_binds_a_client():
+    source = """client: pb.ShippingStub = other
+client.Track(request)
+client = pb.ShippingStub(channel)
+client: "Other" = other
+client.Track(request)
+"""
+    assert extract_relations("client.py", source) == []
+
+
 def test_rpc_qualified_paths_prevent_collisions_and_disclose_declarations():
     records = [
         *_rows(

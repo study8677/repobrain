@@ -155,3 +155,19 @@ def test_context_index_reextracts_computed_fetch_methods(tmp_path, version):
         },
     }
     assert context_index.build_context_index(tmp_path, hashes, previous) == fresh
+
+
+def test_context_index_reextracts_rpc_clients_and_packages_from_v11(tmp_path):
+    atomic_write_text(tmp_path / "client.py", "client: pb.ShippingStub = pb.ShippingStub(ch)\nclient.Track(req)")
+    atomic_write_text(tmp_path / "api.proto", "service Shipping { rpc Track(A) returns (B); }\npackage shipping.v1;")
+    hashes = {"client.py": "same-client", "api.proto": "same-service"}
+    previous = {
+        "file_hashes": hashes,
+        "context_index": {
+            "version": 11,
+            "records": {"api.proto": [{"kind": "rpc", "role": "server", "key": "Shipping/Track", "line": 1}]},
+        },
+    }
+    rebuilt = context_index.build_context_index(tmp_path, hashes, previous)
+    assert rebuilt["version"] > 11
+    assert rebuilt == context_index.build_context_index(tmp_path, hashes, None)

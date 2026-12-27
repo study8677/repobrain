@@ -8,6 +8,7 @@ Only complete literal arguments are considered. There is no expression evaluatio
 from __future__ import annotations
 
 import ast
+import keyword
 import re
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -537,10 +538,9 @@ def _stub_service(name: str, receiver: str) -> str:
     return ""
 
 
-def _proto(tokens: list[str], lines: list[int], pairs: dict[int, int]) -> list[dict]:
-    package = ""
+def _proto_package(tokens: list[str]) -> str:
+    """The file package also qualifies earlier services. Ignore message fields."""
     depth = 0
-    records = []
     for i, word in enumerate(tokens):
         if word == "{":
             depth += 1
@@ -550,8 +550,15 @@ def _proto(tokens: list[str], lines: list[int], pairs: dict[int, int]) -> list[d
             end = i + 1
             while end < len(tokens) and tokens[end] != ";":
                 end += 1
-            package = "".join(tokens[i + 1 : end])
-        elif word == "service" and i + 2 in pairs and tokens[i + 2] == "{":
+            return "".join(tokens[i + 1 : end])
+    return ""
+
+
+def _proto(tokens: list[str], lines: list[int], pairs: dict[int, int]) -> list[dict]:
+    package = _proto_package(tokens)
+    records = []
+    for i, word in enumerate(tokens):
+        if word == "service" and i + 2 in pairs and tokens[i + 2] == "{":
             service = f"{package}.{tokens[i + 1]}" if package else tokens[i + 1]
             for j in range(i + 3, pairs[i + 2] - 1):
                 if tokens[j] == "rpc" and tokens[j + 2] == "(":
@@ -647,6 +654,25 @@ def _attach_owners(
             record["end"] = max(record["end"], owner[1])
 
 
+def _assignment_target(tokens: list[str], lines: list[int], eq: int, python: bool) -> str:
+    """Find the bound name before '=' or Go ':=', skipping a Python type hint."""
+    pos = eq - 1
+    if tokens[pos] == ":":
+        pos -= 1
+    elif python:
+        # Look for a leading "name:" without interpreting the type expression.
+        start = pos
+        while (
+            start > 0
+            and lines[start - 1] == lines[eq]
+            and tokens[start - 1] not in (";", "=")
+        ):
+            start -= 1
+        if tokens[start + 1] == ":" and not keyword.iskeyword(tokens[start]):
+            pos = start
+    return tokens[pos] if pos >= 0 and tokens[pos].isidentifier() else ""
+
+
 def extract_relations(path: str, text: str) -> list[dict]:
     """Return JSON-serializable, one-based literal contract occurrences."""
     ext = Path(path).suffix.lower()
@@ -673,8 +699,9 @@ def extract_relations(path: str, text: str) -> list[dict]:
     if ext in _JS_EXTS and "=>" in tokens:
         wrappers = _fetch_wrappers(tokens, lines, pairs)
     for i, name in enumerate(tokens):
-        if owners is not None and name == "=" and i and tokens[i - 1].isidentifier():
-            stubs.pop((owners.get(lines[i]), tokens[i - 1]), None)
+        if owners is not None and name == "=" and i:
+            target = _assignment_target(tokens, lines, i, ext == ".py")
+            stubs.pop((owners.get(lines[i]), target), None)
         if i + 1 not in pairs or tokens[i + 1] != "(" or not name.isidentifier():
             continue
         receiver = tokens[i - 2] if i >= 2 and tokens[i - 1] == "." else ""
@@ -683,11 +710,11 @@ def extract_relations(path: str, text: str) -> list[dict]:
         close = pairs[i + 1]
         service = _stub_service(name, receiver)
         if service and root >= 2 and tokens[root - 1] == "=":
-            assigned = root - 3 if tokens[root - 2] == ":" else root - 2
-            if assigned >= 0 and tokens[assigned].isidentifier():
+            target = _assignment_target(tokens, lines, root - 1, ext == ".py")
+            if target:
                 if owners is None:
                     owners = _functions(text, ext == ".py", tokens, lines, pairs)
-                stubs[owners.get(lines[i]), tokens[assigned]] = service
+                stubs[owners.get(lines[i]), target] = service
         rpc_stub = (
             stubs.get((owners.get(lines[i]), receiver)) if owners is not None else None
         )
