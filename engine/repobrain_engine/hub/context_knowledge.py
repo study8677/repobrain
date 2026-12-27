@@ -236,18 +236,59 @@ def add_claims(
     return rows
 
 
+def _test_import_aliases(tree: ast.Module, symbols: set[str]) -> dict[str, ast.alias]:
+    """Only trust explicit module-level imports with a single binding in the file."""
+    aliases = {
+        item.asname: item
+        for stmt in tree.body
+        if isinstance(stmt, ast.ImportFrom)
+        for item in stmt.names
+        if item.asname and (item.name in symbols or item.asname in symbols)
+    }
+    if not aliases:
+        return {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.alias):
+            name = node.asname or node.name.split(".")[0]
+            if name == "*":
+                return {}
+            if aliases.get(name) is node:
+                continue
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            name = node.id
+        elif isinstance(node, ast.arg):
+            name = node.arg
+        elif isinstance(node, (
+            ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+            ast.ExceptHandler, ast.MatchAs, ast.MatchStar,
+        )):
+            name = node.name
+        elif isinstance(node, ast.MatchMapping):
+            name = node.rest
+        else:
+            continue
+        aliases.pop(name, None)
+    return aliases
+
+
 def _python_test_calls(source: str, symbols: set[str]) -> dict[str, int]:
     """Find actual call expressions. Comments and string examples are not tests."""
     try:
-        tree = ast.parse(source)
+        tree = ast.parse(source.removeprefix("\ufeff"))
     except (SyntaxError, ValueError, RecursionError):
         return {}
+    aliases = _test_import_aliases(tree, symbols)
     found = {}
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         fn = node.func
         name = fn.id if isinstance(fn, ast.Name) else fn.attr if isinstance(fn, ast.Attribute) else None
+        if isinstance(fn, ast.Name) and name in aliases:
+            imported = aliases[name]
+            if (node.lineno, node.col_offset) <= (imported.lineno, imported.col_offset):
+                continue
+            name = imported.name
         if name in symbols:
             found.setdefault(name, node.lineno)
     return found
