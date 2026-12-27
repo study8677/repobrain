@@ -187,3 +187,16 @@ def test_context_index_reextracts_missing_http_contracts_from_v12(tmp_path):
     assert rebuilt["records"].keys() == sources.keys()
     assert [r["key"] for r in rebuilt["records"]["web.js"]] == ["GET /orders", "GET /orders"]
     assert rebuilt == context_index.build_context_index(tmp_path, hashes, None)
+
+
+def test_context_index_reextracts_combined_event_scope_from_v13(tmp_path):
+    atomic_write_text(tmp_path / "send.py", "publish('orders.new', item, namespace='orders', broker='blue')")
+    hashes = {"send.py": "unchanged"}
+    old = {"kind": "event", "role": "publisher", "key": "orders.new", "line": 1, "end": 1}
+    previous = {
+        "file_hashes": hashes,
+        "context_index": {"version": 13, "records": {"send.py": [old]}},
+    }
+    rebuilt = context_index.build_context_index(tmp_path, hashes, previous)
+    assert rebuilt != previous["context_index"]
+    assert rebuilt == context_index.build_context_index(tmp_path, hashes, None)

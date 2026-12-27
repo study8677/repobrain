@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
 
+from .context_extraction import EVENT_SCOPE_FIELDS
 from .context_extraction import extract_relations as extract_relations
 
 
@@ -13,13 +14,18 @@ def _group_key(row: dict) -> tuple[str, str]:
     return row["kind"], key
 
 
+def _scope(row: dict) -> tuple[str | None, ...]:
+    if row["kind"] == "event":
+        return tuple(row.get(field) for field in EVENT_SCOPE_FIELDS)
+    return (row.get("scope"),)
+
+
 def _same_domain(source: dict, target: dict) -> bool:
-    if (
-        source.get("scope")
-        and target.get("scope")
-        and source["scope"] != target["scope"]
-    ):
-        return False
+    # Missing or dynamic fields cannot contradict a known value.
+    fields = EVENT_SCOPE_FIELDS if source["kind"] == "event" else ("scope",)
+    for field in fields:
+        if source.get(field) and target.get(field) and source[field] != target[field]:
+            return False
     if source["kind"] == "rpc" and "." in source["key"] and "." in target["key"]:
         return source["key"] == target["key"]
     return True
@@ -31,10 +37,11 @@ def _link(records: list[dict], i: int, j: int, count: int) -> dict:
     qualified = (
         kind == "rpc" and "." in source["key"] and source["key"] == target["key"]
     )
+    scope = _scope(source)
     if count > 1:
         confidence = "ambiguous"
         reason = f"{count} possible targets for this {kind} contract"
-    elif qualified or source.get("scope") and target.get("scope"):
+    elif qualified or (any(scope) and "" not in scope and scope == _scope(target)):
         confidence = "matched"
         reason = "Matching static contract and scope"
     else:
@@ -115,7 +122,7 @@ def scoped_links(
                     continue
                 if len(edges) >= limit:
                     return list(edges.values()), True
-                signature = source["kind"], source["key"], source.get("scope")
+                signature = source["kind"], source["key"], _scope(source)
                 if signature not in counts:
                     files = Counter(
                         (records[k]["repo"], records[k]["path"])

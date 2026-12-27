@@ -34,6 +34,7 @@ _EXTS = {
     ".proto",
 }
 _VERBS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+EVENT_SCOPE_FIELDS = ("namespace", "cluster", "broker")
 _EVENTS = {
     "publish": "publisher",
     "emit": "publisher",
@@ -523,7 +524,7 @@ def _http(
 
 def _event(
     name: str, receiver: str, args: list[list[str]], body: list[str]
-) -> tuple[str, str, str] | None:
+) -> tuple[str, str, dict[str, str]] | None:
     lower = name.lower()
     role = _EVENTS.get(lower)
     if lower == "send" and re.search(
@@ -542,18 +543,24 @@ def _event(
         topic = _literal(args[1])
     if not topic or not re.fullmatch(r"[\w./:-]+", topic):
         return None
-    scope = _field(body, "namespace", "cluster", "broker") or ""
-    if "://" in scope:
-        try:
-            parts = urlsplit(scope)
-        except ValueError:
-            return None
-        if not parts.netloc or "@" in parts.netloc:
-            return None
-        scope = parts.scheme + "://" + parts.netloc.lower() + parts.path
-    elif re.search(r"[@/?\s]", scope):
-        scope = ""
-    return role, topic, scope
+    fields = {}
+    for key in EVENT_SCOPE_FIELDS:
+        value = _field(body, key)
+        if value is None:
+            continue
+        if "://" in value:
+            try:
+                parts = urlsplit(value)
+            except ValueError:
+                return None
+            if not parts.netloc or "@" in parts.netloc:
+                return None
+            value = parts.scheme + "://" + parts.netloc.lower() + parts.path
+        elif re.search(r"[@/?\s]", value):
+            value = ""
+        # Keep an explicit unknown distinct from an omitted field.
+        fields[key] = value
+    return role, topic, fields
 
 
 def _stub_service(name: str, receiver: str) -> str:
@@ -801,9 +808,17 @@ def extract_relations(path: str, text: str) -> list[dict]:
         if not details:
             continue
         role, key, scope = details
+        fields = {}
+        if isinstance(scope, dict):
+            fields = scope
+            if len(fields) == 1:
+                scope = next(iter(fields.values()))
+            else:
+                scope = ", ".join(f"{k}={v}" for k, v in fields.items() if v)
         if redact_secrets(key) != key or redact_secrets(scope) != scope:
             continue
         record = dict(kind=kind, role=role, key=key, line=lines[i], end=lines[close])
+        record.update(fields)
         records.append(record)
         if decorated:
             record["_decorator"] = True

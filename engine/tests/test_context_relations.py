@@ -1014,6 +1014,79 @@ def test_literal_contract_selecting_both_endpoints_still_reports_consumers():
     ] == [(1, 0), (2, 3)]
 
 
+@pytest.mark.parametrize(
+    ("publisher", "compatible", "conflict"),
+    [
+        ("broker='blue'", "broker='blue'", "broker='green'"),
+        ("namespace='orders'", "namespace='orders'", "namespace='other'"),
+        (
+            "broker='blue', namespace='orders'",
+            "namespace='orders', broker='blue'",
+            "namespace='orders', broker='green'",
+        ),
+        (
+            "namespace='orders', broker='blue'",
+            "broker='blue', namespace='orders'",
+            "namespace='other', broker='blue'",
+        ),
+        (
+            "cluster='prod', broker='blue'",
+            "broker='blue', cluster='prod'",
+            "cluster='demo', broker='blue'",
+        ),
+    ],
+)
+def test_event_scope_excludes_conflicts_in_both_directions(publisher, compatible, conflict):
+    records = [
+        *_rows("api", "send.py", f"publish('orders.new', item, {publisher})"),
+        *_rows("jobs", "save.py", f"@bus.subscribe('orders.new', {compatible})"),
+        *_rows("other", "save.py", f"@bus.subscribe('orders.new', {conflict})"),
+    ]
+    for seed in (0, 1):
+        [edge], limited = scoped_links(records, [seed], max_hops=1)
+        assert not limited
+        assert (edge["source"], edge["target"], edge["confidence"]) == (0, 1, "matched")
+    assert scoped_links(records, [2], max_hops=1) == ([], False)
+
+
+@pytest.mark.parametrize(
+    ("publisher", "consumer"),
+    [
+        ("broker='blue', namespace='orders'", "broker='blue'"),
+        ("namespace='orders'", "namespace='orders', broker='blue'"),
+        ("namespace='orders', broker=host", "namespace='orders', broker=host"),
+        ("broker='blue'", "namespace='blue'"),
+    ],
+)
+def test_partial_or_unknown_event_scope_is_only_a_candidate(publisher, consumer):
+    records = [
+        *_rows("api", "send.py", f"publish('orders.new', item, {publisher})"),
+        *_rows("jobs", "save.py", f"@bus.subscribe('orders.new', {consumer})"),
+    ]
+    for seed in (0, 1):
+        [edge], _ = scoped_links(records, [seed], max_hops=1)
+        assert edge["confidence"] == "candidate"
+
+
+def test_event_ambiguity_counts_distinguish_equal_values_in_different_fields():
+    records = [
+        *_rows("one", "send.py", "publish('orders.new', item, broker='blue')"),
+        *_rows("two", "send.py", "publish('orders.new', item, namespace='blue')"),
+        *_rows("jobs", "save.py", "subscribe('orders.new', broker='blue')"),
+        *_rows("other", "save.py", "subscribe('orders.new', broker='green')"),
+    ]
+    edges, _ = scoped_links(records, [2], max_hops=1)
+    assert [(e["source"], e["confidence"]) for e in edges] == [(0, "matched"), (1, "ambiguous")]
+
+
+def test_combined_event_scope_preserves_broker_url_hygiene():
+    call = "publish('orders.new', item, namespace='orders', broker='amqp://{host}/v1?debug=true')"
+    assert extract_relations("send.py", call.format(host="user:password@broker")) == []
+    [row] = extract_relations("send.py", call.format(host="BLUE"))
+    assert "amqp://blue/v1" in row["scope"]
+    assert "debug" not in json.dumps(row)
+
+
 def test_conflicting_brokers_never_create_a_cross_domain_link():
     records = [
         *_rows(
