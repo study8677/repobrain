@@ -16,6 +16,12 @@ from repobrain_engine.hub.living_knowledge import (
 from repobrain_engine.hub.storage import atomic_write_json, atomic_write_text
 
 
+def record_recurring(workspace, **fields):
+    """Record the same pitfall twice, so it counts as recurring."""
+    record_pitfall(workspace, **fields)
+    return record_pitfall(workspace, **fields)
+
+
 @pytest.fixture
 def billing_repo(tmp_path, commit_workspace):
     repo = tmp_path / "billing"
@@ -61,7 +67,7 @@ def test_workspace_without_living_knowledge_has_zero_payload_or_budget_shift(bil
 
 @pytest.mark.parametrize("schema", ["context.v1", "context.v2"])
 def test_query_hits_living_knowledge_by_path_symbol_english_and_chinese(billing_repo, schema):
-    record_pitfall(
+    record_recurring(
         billing_repo,
         pitfall_id="refund-idempotency",
         title="Refund must require idempotency key",
@@ -79,7 +85,7 @@ def test_query_hits_living_knowledge_by_path_symbol_english_and_chinese(billing_
         ],
         terms=["idempotency_key", "退款幂等"],
     )
-    record_pitfall(
+    record_recurring(
         billing_repo,
         pitfall_id="zh-settlement-timeout",
         title="结算重试必须使用退避策略",
@@ -99,7 +105,7 @@ def test_query_hits_living_knowledge_by_path_symbol_english_and_chinese(billing_
         anchors=[{"file": "src/payments/refund.py", "line": 1, "symbol": "Decimal"}],
     )
     # Distractor in unrelated module must not pollute billing queries.
-    record_pitfall(
+    record_recurring(
         billing_repo,
         pitfall_id="auth-clock-skew",
         title="Allow JWT clock skew tolerance",
@@ -276,8 +282,8 @@ def test_drift_and_expiry_warnings_are_explicitly_surfaced_never_active(billing_
         expires_at="2020-01-01",
         also_append_log_md=False,
     )
-    # 3. Record a fresh active pitfall for ordering comparison.
-    record_pitfall(
+    # 3. Record a fresh recurring pitfall for ordering comparison.
+    record_recurring(
         billing_repo,
         pitfall_id="fresh-active-pitfall",
         title="Validate refund currency code",
@@ -299,7 +305,7 @@ def test_drift_and_expiry_warnings_are_explicitly_surfaced_never_active(billing_
     doc = query_context(billing_repo, anchors=["process_refund"], schema=schema)
     lk = doc["living_knowledge"]
 
-    # Fresh active item MUST outrank drifted item.
+    # Fresh item MUST outrank drifted item.
     pitfall_ids = [p["id"] for p in lk["pitfalls"]]
     assert pitfall_ids == ["fresh-active-pitfall", "drifted-guardrail"]
 
@@ -414,7 +420,7 @@ def test_project_mode_respects_repo_scope_and_loads_project_level_rules(tmp_path
         {"project": "shop", "members": [{"id": "api", "root": "api"}, {"id": "worker", "root": "worker"}]},
     )
     atomic_write_text(tmp_path / ".repobrain/rules.md", "# Project-wide rule: UTC timestamps only.\n")
-    record_pitfall(
+    record_recurring(
         tmp_path / "api",
         pitfall_id="api-refund-pitfall",
         title="API refund lock required",
@@ -422,7 +428,7 @@ def test_project_mode_respects_repo_scope_and_loads_project_level_rules(tmp_path
         prevention_rule="Lock order row in `issue_refund`",
         scope=["main.py"],
     )
-    record_pitfall(
+    record_recurring(
         tmp_path / "worker",
         pitfall_id="worker-only-pitfall",
         title="Worker batch chunk size",
@@ -444,3 +450,138 @@ def test_malformed_living_knowledge_store_raises_explicit_error(billing_repo):
     atomic_write_text(billing_repo / ".repobrain/pitfalls.jsonl", "{broken json\n")
     with pytest.raises(LivingKnowledgeError):
         query_context(billing_repo, anchors=["process_refund"], schema="context.v2")
+
+
+def _seed_ranking_example(repo, prefix):
+    """Five one-offs that match the task better than two recurring, not graduated pitfalls."""
+    for index in range(5):
+        record_pitfall(
+            repo,
+            pitfall_id=f"{prefix}-once-{index}",
+            title=f"Refund ledger lock timeout case {index}",
+            symptom=f"refund ledger lock timeout variant {index}",
+            prevention_rule="Check the refund ledger lock timeout",
+            scope=["main.py"],
+            terms=["refund", "ledger", "lock", "timeout"],
+        )
+    for index in range(2):
+        record_recurring(
+            repo,
+            pitfall_id=f"{prefix}-again-{index}",
+            title=f"Refund rounding {index}",
+            symptom=f"cents lost in case {index}",
+            prevention_rule="Round refunds once",
+            scope=["main.py"],
+        )
+    store = repo / ".repobrain/pitfalls.jsonl"
+    records = [json.loads(line) for line in store.read_text(encoding="utf-8").splitlines()]
+    for record in records:
+        record.update(status="active", guardrail=None)
+    atomic_write_text(store, "".join(json.dumps(r) + "\n" for r in records))
+    (repo / ".repobrain/guardrails.json").unlink(missing_ok=True)
+    return store
+
+
+TASK = "refund ledger lock timeout in main.py"
+
+
+@pytest.fixture
+def shop_project(tmp_path, commit_workspace):
+    for name in ("api", "worker"):
+        atomic_write_text(tmp_path / name / "main.py", "def refund():\n    return 'ok'\n")
+        commit_workspace(tmp_path / name)
+    atomic_write_json(
+        tmp_path / ".repobrain/project.json",
+        {"project": "shop", "members": [{"id": n, "root": n} for n in ("api", "worker")]},
+    )
+    return tmp_path
+
+
+@pytest.mark.parametrize("schema", ["context.v1", "context.v2"])
+def test_one_off_pitfalls_do_not_displace_recurring_ones(shop_project, schema):
+    api = shop_project / "api"
+    store = _seed_ranking_example(api, "api")
+    before = store.read_bytes()
+
+    single = query_context(api, task=TASK, schema=schema)["living_knowledge"]
+    assert [p["id"] for p in single["pitfalls"]] == ["api-again-0", "api-again-1"]
+    assert all(p["recurrence_count"] == 2 for p in single["pitfalls"])
+    assert store.read_bytes() == before, "one-offs stay stored for a later recurrence"
+
+
+def test_recurring_pitfalls_are_limited_across_repositories(shop_project):
+    for name in ("api", "worker"):
+        _seed_ranking_example(shop_project / name, name)
+
+    first = query_context(shop_project, task=TASK, schema="context.v2")
+    pitfalls = first["living_knowledge"]["pitfalls"]
+    assert [(p["repo"], p["id"]) for p in pitfalls] == [
+        ("api", "api-again-0"),
+        ("api", "api-again-1"),
+        ("worker", "worker-again-0"),
+    ]
+    assert first["evidence"]
+    again = query_context(shop_project, task=TASK, schema="context.v2")
+    assert again["living_knowledge"] == first["living_knowledge"]
+
+
+def test_only_one_off_pitfalls_leave_no_living_knowledge(billing_repo):
+    record_pitfall(
+        billing_repo,
+        title="Refund trace id",
+        symptom="process_refund logs miss the trace id",
+        prevention_rule="Log trace_id in process_refund",
+        scope=["src/payments/"],
+    )
+    doc = query_context(billing_repo, anchors=["process_refund"], schema="context.v2")
+    assert "living_knowledge" not in doc
+    assert doc["evidence"]
+
+
+def test_authorized_guardrails_do_not_count_towards_the_pitfall_limit(shop_project):
+    for name in ("api", "worker"):
+        for index in range(3):
+            record_pitfall(
+                shop_project / name,
+                pitfall_id=f"{name}-explicit-{index}",
+                title=f"Forbidden refund helper {index}",
+                symptom=f"helper {index} skips the ledger",
+                prevention_rule=f"Never call helper {index}",
+                scope=["main.py"],
+                forbidden_regex=rf"unsafe_{index}\(",
+            )
+            record_recurring(
+                shop_project / name,
+                pitfall_id=f"{name}-derived-{index}",
+                title=f"Recurring mistake {index}",
+                symptom=f"wrong total in report {index}",
+                prevention_rule=f"Recompute report {index}",
+                scope=["main.py"],
+            )
+
+    doc = query_context(shop_project, task="refund in main.py", schema="context.v2", budget=20000)
+    lk = doc["living_knowledge"]
+    ids = [p["id"] for p in lk["pitfalls"]]
+    explicit = {f"{n}-explicit-{i}" for n in ("api", "worker") for i in range(3)}
+    assert explicit <= set(ids)
+    derived = [p for p in lk["pitfalls"] if p["id"] not in explicit]
+    assert len(derived) == 3
+    # A pitfall left out by the limit does not leave its derived guardrail behind.
+    assert {(g["repo"], g["id"]) for g in lk["guardrails"]} == {
+        (p["repo"], p["guardrail"]["id"]) for p in lk["pitfalls"]
+    }
+
+
+def test_omitted_one_off_pitfall_keeps_its_freshness_warning(billing_repo):
+    record_pitfall(
+        billing_repo,
+        pitfall_id="expired-once",
+        title="Refund bridge workaround",
+        symptom="process_refund needs the bridge",
+        prevention_rule="Keep the bridge on",
+        scope=["src/payments/"],
+        expires_at="2020-01-01",
+    )
+    lk = query_context(billing_repo, anchors=["process_refund"], schema="context.v2")["living_knowledge"]
+    assert lk["pitfalls"] == []
+    assert any("[EXPIRED]" in w and "expired-once" in w for w in lk["warnings"])

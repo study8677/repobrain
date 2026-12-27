@@ -21,17 +21,23 @@ def test_literal_matching_preserves_symbols_anchors_and_chinese_phrases():
 
 
 def test_project_and_checkout_knowledge_preserve_confidence_and_provenance(tmp_path):
+    import json
     from types import SimpleNamespace
 
     from repobrain_engine.hub.context_evidence import EvidenceSet
     from repobrain_engine.hub.context_knowledge import collect_living_knowledge
     from repobrain_engine.hub.living_knowledge import record_decision, record_pitfall
+    from repobrain_engine.hub.storage import atomic_write_text
 
     repo = SimpleNamespace(name="api", root=tmp_path / "api")
     record_decision(tmp_path, decision="Project limits", rationale="Fairness",
                     scope=["api/src/pay/__init__.py"], also_append_log_md=False)
     record_pitfall(repo.root, title="Retry", symptom="Twice", prevention_rule="Use keys",
                    terms=["do_charge"], scope=["pay.refund"])
+    # Only recurring pitfalls reach the context.
+    store = repo.root / ".repobrain/pitfalls.jsonl"
+    record = json.loads(store.read_text(encoding="utf-8"))
+    atomic_write_text(store, json.dumps({**record, "recurrence_count": 2}) + "\n")
     result = collect_living_knowledge(
         {"api": repo}, task="Review ./src/pay/refund.py", anchors=["../outside", "src"],
         terms=[], selected={("api", "src/pay/__init__.py")}, project_root=tmp_path,
@@ -45,7 +51,8 @@ def test_project_and_checkout_knowledge_preserve_confidence_and_provenance(tmp_p
     assert "symbol:do_charge" in pitfall["match_reasons"]
     for item in (pitfall, decision):
         assert 0 < item["confidence"] <= 1 and item["decay_factor"] > 0
-        assert not item["promotion_eligible"] and item["promotion_reason"]
+        assert item["promotion_reason"]
+    assert pitfall["promotion_eligible"] and not decision["promotion_eligible"]
 
 
 def test_context_retains_review_evidence_and_guardrail_scope(tmp_path):

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Limit `get_context` and `rb-context` to three recurring pitfalls across all
+  repositories. Pitfalls seen once stay stored but no longer take their place;
+  authorized guardrails and freshness warnings are not limited (#491).
 - Rank a definition above calls that share a line with another declaration, such
   as `const result = computeTotal(order)`. Only the declared name gets the
   definition bonus (#461).

@@ -2619,6 +2619,25 @@ def _stale_warning(kind: str, record: Mapping[str, Any]) -> str | None:
     return None
 
 
+def has_authorized_guardrail(pitfall: Mapping[str, Any]) -> bool:
+    """Whether someone wrote the pitfall's guardrail, rather than recurrence deriving it."""
+    guardrail = pitfall.get("guardrail")
+    return bool(pitfall["was_graduated"] and guardrail and guardrail["source"] != "derived")
+
+
+def select_recurring_pitfalls(ranked: Sequence[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """Keep every authorized guardrail and the first ``limit`` recurring pitfalls, in order."""
+    selected: list[dict[str, Any]] = []
+    remaining = max(0, limit)
+    for pitfall in ranked:
+        if has_authorized_guardrail(pitfall):
+            selected.append(pitfall)
+        elif remaining and pitfall["recurrence_count"] >= GUARDRAIL_RECURRENCE_THRESHOLD:
+            selected.append(pitfall)
+            remaining -= 1
+    return selected
+
+
 def query_living_knowledge(
     workspace: Path | str,
     query: str = "",
@@ -2631,6 +2650,7 @@ def query_living_knowledge(
     max_rules_chars: int = DEFAULT_MAX_RULES_CHARS,
     half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
     now: datetime | None = None,
+    recurring_only: bool = False,
 ) -> dict[str, Any]:
     """Retrieve the highest-priority living knowledge for a task.
 
@@ -2640,6 +2660,9 @@ def query_living_knowledge(
     record matches.  Ordering: fresh graduated guardrails, fresh active items,
     ``needs_review``, ``expired``; then score; then id.  Every matched stale
     item yields a warning even when it falls outside the ``max_*`` limits.
+    With ``recurring_only``, pitfalls seen once are left out before the limit is
+    applied, and pitfalls with an authorized guardrail (see
+    :func:`has_authorized_guardrail`) neither need to recur nor count towards it.
     Oversized wildcard paths are ignored with a warning. Malformed stores
     raise ``LivingKnowledgeError`` with the offending file and line.
 
@@ -2705,6 +2728,8 @@ def query_living_knowledge(
             warning = _stale_warning(kind, record)
             if warning:
                 warnings.append(warning)
+        if kind == "pitfall" and recurring_only:
+            return select_recurring_pitfalls(matched, limit), len(matched)
         return matched[: max(0, limit)], len(matched)
 
     top_pitfalls, pitfall_count = _rank("pitfall", pitfalls, max_pitfalls)
