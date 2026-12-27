@@ -1,21 +1,23 @@
-"""Build review-only pitfall drafts from local Git subjects and per-file diff stats."""
+"""Extract review drafts and explicitly record mistakes from corrective Git hunks."""
 from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
+from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from subprocess import TimeoutExpired
 from typing import Any
 
 from . import living_knowledge as lk
 from ._constants import SOURCE_CODE_EXTS
+from ._mistake_patterns import Mistake, analyze_replacement
 from ._source_paths import is_test_path
 from ._utils import redact_secrets, run_git, should_skip_dir
 from .storage import atomic_write_text
 
-
 DRAFTS_FILENAME = "pitfall_drafts.jsonl"
-_FIX = re.compile(r"^(?:fix(?:es|ed)?|bug[ -]?fix|hotfix|revert)\b", re.IGNORECASE)
+_FIX = re.compile(r"^(?:fix(?:es|ed)?|bug[ -]?fix|hot[ -]?fix)\b", re.IGNORECASE)
 
 
 def _git(root: Path, *args: str) -> str:
@@ -37,24 +39,129 @@ def _production_path(name: str) -> bool:
     return not is_test_path(path) and not any(should_skip_dir(part) for part in path.parts[:-1])
 
 
-def _changes(root: Path, commit: str) -> list[dict[str, Any]]:
-    # NUL framing preserves spaces and non-ASCII paths. Never execute external diff
-    # helpers or include untrusted source snippets in the proposed lesson.
-    stats = _git(root, "diff-tree", "--root", "-r", "--no-commit-id", "--numstat", "-z",
-                 "--no-renames", "--no-ext-diff", "--no-textconv", "--diff-filter=AM", commit, "--")
-    changes = []
-    for row in stats.split("\0"):
-        if not row:
+_PATCH = (
+    "--unified=3", "--numstat", "-z", "--no-color", "--no-renames", "--no-ext-diff",
+    "--no-textconv", "--diff-filter=AM",
+)
+
+
+def _workspace(workspace: Path | str) -> Path:
+    root = Path(workspace).expanduser().resolve()
+    if _git(root, "rev-parse", "--is-inside-work-tree", "--show-prefix").strip() != "true":
+        raise ValueError("Use the Git workspace root for pitfall extraction.")
+    return root
+
+
+def _edits(patch: str) -> Iterator[tuple[str, str]]:
+    """Pair lines only within a contiguous replacement block inside one hunk."""
+    removed, added = [], []
+    in_hunk = False
+    for line in patch.split("\n"):
+        if in_hunk and line.startswith(("-", "+")) and (
+            not line[1:].strip() or line[1:].lstrip().startswith(("#", "//", "import ", "from "))
+        ):
             continue
+        if in_hunk and line.startswith("-"):
+            removed.append(line[1:])
+        elif in_hunk and line.startswith("+"):
+            added.append(line[1:])
+        elif not line.startswith("\\"):
+            if len(removed) == len(added):
+                yield from zip(removed, added)
+            removed, added = [], []
+            if line.startswith("@@ "):
+                in_hunk = True
+
+
+def _files(raw: str) -> Iterator[tuple[str, int, int, str]]:
+    """Use Git's NUL-framed names, in patch order, even for quoted/unicode paths."""
+    if not raw:
+        return
+    stats, separator, patch = raw.partition("\0\0")
+    chunks = re.split(r"(?m)^diff --git ", patch)[1:]
+    rows = stats.split("\0")
+    if not separator or len(rows) != len(chunks):
+        raise RuntimeError("Unexpected Git patch format.")
+    for row, chunk in zip(rows, chunks):
         added, removed, name = row.split("\t", 2)
-        if added == "-" or not _production_path(name):
-            continue
-        path = root / name
-        if path.resolve() != path or not path.is_file() or path.stat().st_size > lk.MAX_SCAN_BYTES:
-            continue
-        if int(added) + int(removed):
-            changes.append({"file": name, "added": int(added), "removed": int(removed)})
-    return sorted(changes, key=lambda item: item["file"])
+        if added != "-" and int(added) and "\n@@ " in chunk:
+            yield name, int(added), int(removed), chunk
+
+
+def _signals(message: str) -> list[str]:
+    if re.match(r"(?i)^revert\b", message) or re.search(r"(?im)^This reverts commit [0-9a-f]{7,64}\b", message):
+        return ["revert"]
+    return ["fix"] if _FIX.match(message) else []
+
+
+def _summary(text: str) -> str:
+    safe = redact_secrets(text)
+    return " ".join("".join(c if c.isprintable() else " " for c in safe).split())[:240]
+
+
+def _draft(root: Path, raw: str, *, commit: str | None = None, message: str = "",
+           source: str = "", failure: str = "") -> dict[str, Any] | None:
+    signals = _signals(message)
+    production = []
+    paired = False
+    for name, added, removed, patch in _files(raw):
+        if is_test_path(name) and PurePosixPath(name).suffix.lower() in SOURCE_CODE_EXTS:
+            paired = True
+        elif removed and _production_path(name):
+            path = root / name
+            if path.resolve() == path and path.is_file() and path.stat().st_size <= lk.MAX_SCAN_BYTES:
+                production.append((name, added, removed, patch))
+    if paired:
+        signals.append("paired_test")
+    if failure:
+        signals.append("test_failure")
+    if not signals and not source:
+        return None
+
+    # A test alongside a feature alone cannot justify banning a forwarded argument.
+    minimum = 80 if signals == ["paired_test"] and not source else 70
+    best: Mistake | None = None
+    for name, added, removed, patch in production:
+        current = None
+        for old, new in _edits(patch):
+            candidate = analyze_replacement(old, new)
+            if not candidate or candidate.specificity < minimum or (best and candidate.specificity <= best.specificity):
+                continue
+            # Validate against the selected snapshot, even for partially staged fixes.
+            pattern = lk._executable_pattern(candidate.regex, True)
+            if current is None:
+                if source in {"staged", "commit"}:
+                    current = _git(root, "cat-file", "blob", f"{commit or ''}:{name}").splitlines()
+                else:
+                    current = (root / name).read_text(encoding="utf-8", errors="replace").splitlines()
+            if any(pattern.search(line, timeout=lk.REGEX_TIMEOUT_SECONDS) for line in current):
+                continue
+            if any(pattern.search(line[1:]) for line in patch.split("\n") if line.startswith("+")):
+                continue
+            best = candidate
+            primary = name
+            change = {"file": name, "added": added, "removed": removed}
+    if not best:
+        return None
+
+    evidence = commit[:12] if commit else f"{source} diff"
+    subject = _summary(message.partition("\n")[0])
+    reason = failure or subject or f"{best.kind} replacement"
+    rule = f"Never use `{best.bad}` in {primary}; use `{best.good}` instead. Evidence: {evidence} ({reason})"
+    confidence = best.specificity + 10 * len(set(signals) & {"revert", "paired_test", "test_failure"})
+    return {
+        "id": f"git-{commit}" if commit else f"diff-{source}", "status": "draft", "commit": commit,
+        "title": f"Never use `{best.bad}` in {primary}", "prevention_rule": rule,
+        "symptom": failure or f"Used `{best.bad}` instead of `{best.good}`.",
+        "scope": [primary], "anchors": [{"file": primary, "sha256": lk.file_sha256(root / primary)}],
+        "changes": [change], "signals": signals, "specificity": best.specificity,
+        "confidence": min(100, confidence), "kind": best.kind,
+        "candidate_forbidden_call": best.call, "candidate_forbidden_regex": best.regex,
+    }
+
+
+def _show(root: Path, commit: str) -> str:
+    return _git(root, "show", "--format=", "--no-show-signature", "--no-notes", *_PATCH, commit, "--")
 
 
 def _append_drafts(root: Path, drafts: list[dict[str, Any]]) -> int:
@@ -68,11 +175,11 @@ def _append_drafts(root: Path, drafts: list[dict[str, Any]]) -> int:
             try:
                 row = json.loads(line)
                 if not isinstance(row, dict) or not isinstance(row.get("id"), str):
-                    raise ValueError("Expected a draft with a string id.")
+                    raise TypeError("Expected a draft with a string id.")
                 if row["id"] in known:
                     raise ValueError("Duplicate draft id.")
                 known.add(row["id"])
-            except ValueError as exc:
+            except (TypeError, ValueError) as exc:
                 raise lk.LivingKnowledgeError(f"{DRAFTS_FILENAME}:{number}: {exc}") from None
         new = [draft for draft in drafts if draft["id"] not in known]
         if new:
@@ -91,10 +198,8 @@ def extract_pitfalls(
     """Inspect up to limit recent non-merge commits. Never record occurrences or guardrails."""
     if type(limit) is not int or not 1 <= limit <= 500:
         raise ValueError("--limit must be between 1 and 500.")
-    root = Path(workspace).expanduser().resolve()
-    if _git(root, "rev-parse", "--is-inside-work-tree", "--show-prefix").strip() != "true":
-        raise ValueError("Use the Git workspace root for pitfall extraction.")
-    args = ["log", "--no-merges", "--no-show-signature", "--no-notes", "-z", "--format=%H%x00%s",
+    root = _workspace(workspace)
+    args = ["log", "--no-merges", "--no-show-signature", "--no-notes", "-z", "--format=%H%x00%B",
             f"--max-count={limit}"]
     if since is not None:
         if not since.strip():
@@ -104,32 +209,50 @@ def extract_pitfalls(
     if fields.pop() or len(fields) % 2:
         raise RuntimeError("Unexpected Git log format.")
     drafts = []
-    digests = {}
-    for commit, subject in zip(fields[::2], fields[1::2]):
-        if not _FIX.match(subject):
-            continue
-        changes = _changes(root, commit)
-        if not changes:
-            continue
-        scope = [item["file"] for item in changes]
-        anchors = []
-        for name in scope:
-            if name not in digests:
-                digests[name] = lk.file_sha256(root / name)
-            anchors.append({"file": name, "sha256": digests[name]})
-        title = " ".join(redact_secrets(subject).split())[:300]
-        symptom = re.sub(r"^(?:[^(\s:]+)(?:\([^)]*\))?!?[: ]+", "", title) or title
-        primary = max(changes, key=lambda item: item["added"] + item["removed"])["file"]
-        drafts.append({
-            "id": f"git-{commit}", "status": "draft", "commit": commit,
-            "title": title, "symptom": symptom,
-            "prevention_rule": (
-                f"Before changing {primary}, check for a recurrence of {symptom!r} "
-                f"against commit {commit[:12]}."
-            ),
-            "scope": scope, "anchors": anchors, "changes": changes,
-        })
+    for commit, message in zip(fields[::2], fields[1::2]):
+        draft = _draft(root, _show(root, commit), commit=commit, message=message)
+        if draft:
+            drafts.append(draft)
     preview = dry_run or not write_drafts
     written = _append_drafts(root, drafts) if drafts and not preview else 0
     return {"scanned": len(fields) // 2, "drafts": drafts, "dry_run": preview,
             "draft_file": f".repobrain/{DRAFTS_FILENAME}", "written": written}
+
+
+def log_mistake(
+    workspace: Path | str, *, from_diff: str | None = None, from_commit: str | None = None,
+    test_failure: str | None = None, dry_run: bool = False,
+) -> dict[str, Any]:
+    """Record the strongest concrete replacement in one explicitly selected change."""
+    if (from_diff is None) == (from_commit is None):
+        raise ValueError("Select exactly one of --from-diff staged|working or --from-commit SHA.")
+    root = _workspace(workspace)
+    failure = _summary(test_failure or "")
+    if from_commit is not None:
+        if not re.fullmatch(r"HEAD|[0-9a-fA-F]{4,64}", from_commit):
+            raise ValueError("--from-commit requires a commit SHA or HEAD.")
+        metadata = _git(root, "show", "-s", "--no-show-signature", "--no-notes", "--format=%H%x00%P%x00%B",
+                        f"{from_commit}^{{commit}}", "--")
+        commit, parents, message = metadata.split("\0", 2)
+        if len(parents.split()) > 1:
+            raise ValueError("Select a non-merge commit.")
+        draft = _draft(root, _show(root, commit), commit=commit, message=message, source="commit", failure=failure)
+    else:
+        if from_diff not in ("staged", "working"):
+            raise ValueError("--from-diff must be staged or working.")
+        flags = ["--cached"] if from_diff == "staged" else []
+        raw = _git(root, "diff", *flags, *_PATCH, "--")
+        draft = _draft(root, raw, source=from_diff, failure=failure)
+    if not draft:
+        raise ValueError("No concrete production mistake with a distinguishing matcher found in this change.")
+    # Do not let prose similarity overwrite an unrelated explicit guardrail.
+    identity = json.dumps([draft["scope"], draft["candidate_forbidden_regex"]]).encode()
+    result = lk.record_pitfall(
+        root, title=draft["title"], symptom=draft["symptom"], prevention_rule=draft["prevention_rule"],
+        pitfall_id="mistake-" + sha256(identity).hexdigest()[:24],
+        anchors=draft["anchors"], scope=draft["scope"], scope_glob=draft["scope"],
+        # A basename glob also matches nested files. Keep root-file lessons at the root.
+        exclude_glob=["*/**"] if "/" not in draft["scope"][0] else [],
+        forbidden_regex=draft["candidate_forbidden_regex"], dry_run=dry_run,
+    )
+    return {**result, "draft": draft}

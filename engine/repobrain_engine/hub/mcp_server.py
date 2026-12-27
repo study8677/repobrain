@@ -209,6 +209,7 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
         instructions += (
             " Use ask_project for a separate model-generated answer. "
             "Use refresh_project to update the knowledge base when requested. "
+            "Use extract_pitfalls to preview Git lessons and log_mistake to record a verified fix. "
             "Use record_pitfall, record_decision, and check_guardrails to manage "
             "and verify living project knowledge. Use diagnose_living_knowledge to inspect "
             "store integrity and freshness without writing."
@@ -448,7 +449,7 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
     async def extract_pitfalls(
         since: str | None = None, limit: int = 50, ctx: Context = None,
     ) -> dict[str, Any]:
-        """Preview review-only drafts from recent Git fixes and reverts without writing.
+        """Preview matched mistakes from fixes, reverts and test-backed changes without writing.
         since accepts a Git date. limit bounds non-merge commits scanned (1–500).
         """
         from repobrain_engine.hub.pitfall_extraction import extract_pitfalls as extract
@@ -463,6 +464,32 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
             return await asyncio.to_thread(_run)
         except Exception as exc:
             raise ValueError(_format_tool_error("extract_pitfalls", exc)) from None
+
+    async def log_mistake(
+        from_diff: str | None = None,
+        from_commit: str | None = None,
+        test_failure: str | None = None,
+        dry_run: bool = False,
+        ctx: Context = None,
+    ) -> dict[str, Any]:
+        """Record one corrected mistake and its executable guardrail.
+
+        Choose from_diff ('staged' or 'working') or from_commit (SHA or HEAD).
+        Include an optional test_failure summary. Use dry_run to preview.
+        """
+        from repobrain_engine.hub.pitfall_extraction import log_mistake as record
+
+        target = await resolve(ctx)
+
+        def _run() -> dict[str, Any]:
+            with use_workspace_settings(target):
+                return record(target, from_diff=from_diff, from_commit=from_commit,
+                              test_failure=test_failure, dry_run=dry_run)
+
+        try:
+            return await asyncio.to_thread(_run)
+        except (ValueError, RuntimeError, OSError) as exc:
+            raise ValueError(_format_tool_error("log_mistake", exc)) from None
 
     async def rebaseline_anchors(
         record_id: str | None = None,
@@ -544,6 +571,7 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
         mcp.tool()(ask_project)
         mcp.tool()(refresh_project)
         mcp.tool()(record_pitfall)
+        mcp.tool()(log_mistake)
         mcp.tool()(record_decision)
         mcp.tool()(rebaseline_anchors)
         mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))(extract_pitfalls)

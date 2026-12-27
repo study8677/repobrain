@@ -319,7 +319,9 @@ async def test_rebaseline_requires_explicit_apply(tmp_path, monkeypatch):
 async def test_extract_pitfalls_mcp_is_read_only(tmp_path, monkeypatch, commit_workspace):
     from repobrain_engine.hub._utils import run_git
 
-    atomic_write_text(tmp_path / "app.py", "fixed")
+    atomic_write_text(tmp_path / "app.py", "round(amount)")
+    commit_workspace(tmp_path)
+    atomic_write_text(tmp_path / "app.py", "ratio_cents(amount)")
     atomic_write_text(tmp_path / "test_app.py", "test")
     commit_workspace(tmp_path)
     result = run_git(["commit", "--amend", "-qm", "fix: prevent crash"], cwd=tmp_path)
@@ -334,3 +336,20 @@ async def test_extract_pitfalls_mcp_is_read_only(tmp_path, monkeypatch, commit_w
     preview = await server._tool_manager.get_tool(tool.name).fn(limit=1)
     assert preview["drafts"][0]["scope"] == ["app.py"]
     assert preview["written"] == 0 and not (tmp_path / ".repobrain").exists()
+
+
+@pytest.mark.asyncio
+async def test_log_mistake_mcp_is_workspace_scoped(tmp_path, monkeypatch, commit_workspace):
+    atomic_write_text(tmp_path / "app.py", "return datetime.now()")
+    commit_workspace(tmp_path)
+    atomic_write_text(tmp_path / "app.py", "return datetime.now(timezone.utc)")
+    server = _build_server(tmp_path, monkeypatch)
+    with pytest.raises(ValueError, match="Unsupported log_mistake"):
+        await server.call_tool("log_mistake", {"workspace": ".."})
+    tool = server._tool_manager.get_tool("log_mistake").fn
+    preview = await tool(from_diff="working", dry_run=True)
+    assert preview["draft"]["kind"] == "timezone" and not (tmp_path / ".repobrain").exists()
+    recorded = await tool(from_diff="working", test_failure="naive timestamp")
+    assert recorded["guardrail"]["forbidden_regex"] == preview["draft"]["candidate_forbidden_regex"]
+    assert recorded["symptom"] == "naive timestamp"
+    assert (tmp_path / ".repobrain" / "pitfalls.jsonl").is_file()
