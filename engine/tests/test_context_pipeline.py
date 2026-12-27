@@ -299,6 +299,25 @@ def test_budget_counts_whole_rows_and_preserves_endpoint_indices(shop):
         assert row["text"] == "\n".join(src[start - 1 : end])
 
 
+def test_budget_remaps_links_and_impact_after_oversized_first_row():
+    items = [dict(text="x" * 1000), dict(text="A"), dict(text="B")]
+    links = [dict(source=0, target=1), dict(source=1, target=2)]
+    impact = [dict(via=2, index=0), dict(via=2, index=1)]
+    doc = _pack(dict(matches=3), items, links, impact, 300)
+
+    assert doc["evidence"] == items[1:]
+    assert doc["links"] == [dict(source=0, target=1)]
+    assert doc["impact"] == [dict(via=1, index=0)]
+    assert (doc["omitted"], doc["omitted_links"], doc["omitted_impact"]) == (1, 1, 1)
+    for field, keys, expected in (
+        ("links", ("source", "target"), ["A", "B"]),
+        ("impact", ("via", "index"), ["B", "A"]),
+    ):
+        row, = doc[field]
+        assert [doc["evidence"][row[key]]["text"] for key in keys] == expected
+    assert len(json.dumps(doc, ensure_ascii=False, separators=(",", ":"))) == 166 <= 300
+
+
 def test_budget_keeps_first_evidence_row_that_fits_exactly():
     row = dict(text="x" * 402)
     doc = _pack(dict(matches=1), [row], [], [], 512)
