@@ -6,7 +6,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
-
 from repobrain_engine.hub.contracts import EvidenceSpan
 from repobrain_engine.hub.living_knowledge import (
     DECISIONS_FILENAME,
@@ -568,10 +567,10 @@ def test_explicit_guardrail_graduates_immediately_and_survives_recurrence(tmp_pa
 
 
 def test_check_guardrails_pass_fail_exact_lines_and_filters(tmp_path: Path) -> None:
-    # Empty workspace passes cleanly
+    # An empty workspace has no enforcement coverage.
     empty = check_guardrails(tmp_path)
-    assert empty["status"] == "PASS"
-    assert empty["passed"] is True
+    assert empty["status"] == "no_executable_guardrails"
+    assert empty["passed"] is False
     assert empty["exit_code"] == 0
     assert empty["checked_guardrails"] == 0
 
@@ -652,13 +651,13 @@ def test_check_guardrails_drifted_and_expired_handling(tmp_path: Path) -> None:
 
     # include_drifted=False: skips and warns
     skipped = check_guardrails(tmp_path, include_drifted=False, now=_utc(2026, 6, 5))
-    assert skipped["status"] == "PASS"
+    assert skipped["status"] == "no_executable_guardrails"
     assert skipped["checked_guardrails"] == 0
     assert any("include_drifted=False" in w for w in skipped["warnings"])
 
     # Expired: not enforced and warns
     expired = check_guardrails(tmp_path, include_drifted=True, now=_utc(2026, 6, 11))
-    assert expired["status"] == "PASS"
+    assert expired["status"] == "no_executable_guardrails"
     assert expired["checked_guardrails"] == 0
     assert any("expired" in w for w in expired["warnings"])
 

@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+import re
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -1075,7 +1076,8 @@ def run_suite_c(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
         (ws / "src/ui/theme.py").read_text(encoding="utf-8") + "\ncompile_palette(\"legacy\")\n",
     )
     gate = check_guardrails(ws, now=eval_now)
-    if not gate["passed"] or gate["checked_guardrails"] != 0:
+    if (gate["status"] != "no_executable_guardrails" or gate["passed"] or gate["exit_code"] != 0
+            or gate["checked_guardrails"] != 0 or gate["violations"]):
         silent_leaks += 1
         failures.append(f"Expired guardrail was erroneously enforced by check_guardrails: {gate}")
 
@@ -1171,7 +1173,8 @@ def run_suite_d(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
         failures.append(f"Expected 0 persisted guardrails after 1st hits, got {load_guardrails(ws)}")
 
     pre_gate = check_guardrails(ws, now=eval_now)
-    if pre_gate["checked_guardrails"] != 0 or not pre_gate["passed"]:
+    if (pre_gate["status"] != "no_executable_guardrails" or pre_gate["passed"] or pre_gate["exit_code"] != 0
+            or pre_gate["checked_guardrails"] != 0 or pre_gate["violations"]):
         failures.append(f"1st-hit pitfalls must not be enforced as hard guardrails: {pre_gate}")
 
     # Step 2: Record 2nd hit (exact ID + EN similarity + ZH similarity + bilingual similarity)
@@ -1373,7 +1376,7 @@ def run_suite_e(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
     spec = cases["suite_e_polyglot"]
     now = _parse_utc(cases["reference_timestamps"]["eval_time"])
     failures = []
-    _init_git_workspace(ws, spec["controls"])
+    _init_git_workspace(ws, {**spec["controls"], **spec["before"]})
     expected = set()
     for path, test, subject, body in spec["fixes"]:
         # The existing command has regression coverage, the new command lacks it.
@@ -1383,30 +1386,41 @@ def run_suite_e(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
             if path == "cli/new.py" else body
         )
         _commit_files(ws, {path: body, test: test_source}, subject)
-        expected.add((subject, path))
+        head = run_git(["rev-parse", "HEAD"], cwd=ws)
+        if head.returncode:
+            raise RuntimeError(redact_secrets(head.stderr))
+        expected.add((head.stdout.strip(), path))
     for i in range(10):
         _commit_files(ws, {"tests/check.py": f"assert {i} >= 0\n"}, f"fix: test fixture {i}")
     _commit_files(ws, {"cli/covered.py": spec["controls"]["cli/covered.py"] + "# covered\n"},
                   "docs: explain fix flags")
     result = extract_pitfalls(ws)
-    actual = {(d["title"], a["file"]) for d in result["drafts"] for a in d["anchors"]}
+    actual = {(d["commit"], a["file"]) for d in result["drafts"] for a in d["anchors"]}
     metrics = _classification("Suite E", "Git Draft Anchor", expected, actual, failures)
     if (len(result["drafts"]) != len(expected) or control_root(ws).exists()
             or any(d["scope"] != [a["file"] for a in d["anchors"]] for d in result["drafts"])):
         failures.append("Draft counts, scopes or read-only isolation differed from the fixture.")
 
+    for draft in result["drafts"]:
+        path = draft["scope"][0]
+        pattern = re.compile(draft["candidate_forbidden_regex"])
+        if (not draft["prevention_rule"].startswith("Never use ") or path not in spec["before"]
+                or not pattern.search(spec["before"][path])
+                or pattern.search((ws / path).read_text(encoding="utf-8"))):
+            failures.append(f"Draft does not distinguish the corrected code in {path}")
+
     # Only reviewed reports enter the store. Identical wording in other modules
     # should not pollute a file-only lookup, even after repeated observations.
-    report = dict(title="Workspace path expansion", symptom="Tilde resolves below cwd",
-                  prevention_rule="Expand the home directory before resolving a workspace.")
+    report = {"title": "Workspace path expansion", "symptom": "Tilde resolves below cwd",
+              "prevention_rule": "Expand the home directory before resolving a workspace."}
     for i in range(spec["noise_records"]):
         record_pitfall(ws, **report, scope=[f"plugins/{i}/workspace.py"],
                        pitfall_id=f"noise-{i}", now=now)
     wanted, returned = set(), set()
     for i, (path, _, subject, _) in enumerate(spec["fixes"]):
         key = f"lesson-{i}"
-        lesson = report if path == "cli/new.py" else dict(
-            title=subject, symptom=subject, prevention_rule=f"Check the regression in {path}.")
+        lesson = report if path == "cli/new.py" else {
+            "title": subject, "symptom": subject, "prevention_rule": f"Check the regression in {path}."}
         for _ in range(2):
             record_pitfall(ws, **lesson, pitfall_id=key, scope=[path], anchors=[path], now=now)
         wanted.add((path, key))
@@ -1415,9 +1429,10 @@ def run_suite_e(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
         knowledge = packet.get("living_knowledge") or {}
         lessons = knowledge.get("pitfalls", [])
         returned.update((path, item["id"]) for item in lessons)
-        if (len(lessons) > 1 or any(item.get("recurrence_count") != 2 or not item.get("source")
+        if (len(lessons) > 1 or any(item.get("status") != "advisory_reminder" or item.get("recurrence_count") != 2
+                                    or not item.get("source")
                                     or not item["is_fresh"] for item in lessons)
-                or (path in spec["controls"] and knowledge.get("guardrails"))
+                or knowledge.get("guardrails")
                 or len(json.dumps(packet, ensure_ascii=False, separators=(",", ":"))) > 6000):
             failures.append(f"Unexpected reminder provenance, spillover or budget for {path}")
     metrics += _classification("Suite E", "Noisy File Reminder", wanted, returned, failures)
@@ -1433,8 +1448,8 @@ def run_suite_f(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
     now = _parse_utc(cases["reference_timestamps"]["eval_time"])
     ages = cases["suite_f_decay_days"]
     failures = []
-    report = dict(title="Retry duplicates", symptom="Retry sends twice",
-                  prevention_rule="Avoid `send_again(` on retries.")
+    report = {"title": "Retry duplicates", "symptom": "Retry sends twice",
+              "prevention_rule": "Avoid `send_again(` on retries."}
     files = {f"{state}-{days}.py": "send()\n" for days in ages
              for state in ("changed", "missing", "current")}
     _init_git_workspace(ws, files)
@@ -1561,9 +1576,9 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     lines = [
         "# RepoBrain Living Knowledge & Anti-Recurrence Guardrails Benchmark",
         "",
-        f"- **Verdict**: **{verdict}** "
-        f"({summary['suites_passed']}/{summary['suites_total']} suites, "
-        f"{summary['metrics_passed']}/{summary['metrics_total']} metrics)",
+        (f"- **Verdict**: **{verdict}** "
+         f"({summary['suites_passed']}/{summary['suites_total']} suites, "
+         f"{summary['metrics_passed']}/{summary['metrics_total']} metrics)"),
         "- **Mode**: 100% Offline, Deterministic, Zero-LLM-API (`tempfile.TemporaryDirectory()`)",
         f"- **Environment**: {env['os']} | Python {env['python']} | Total runtime: {report['total_elapsed_ms']:.2f} ms",
         "",
