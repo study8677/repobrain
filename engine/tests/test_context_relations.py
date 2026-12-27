@@ -824,6 +824,78 @@ def handler(): pass
             [],
         ),
         (
+            "api.py",
+            """bp = Blueprint('shop', __name__, url_prefix='/v1')
+@bp.route('/shop', methods=['POST'])
+def handler(): pass
+""",
+            ["POST /v1/shop"],
+        ),
+        (
+            "api.py",
+            """bp = flask.Blueprint('shop', __name__, url_prefix='/v1/')
+@bp.get('/shop')
+def handler(): pass
+""",
+            ["GET /v1/shop"],
+        ),
+        (
+            "api.py",
+            """bp = Blueprint('shop', __name__)
+@bp.route('/shop')
+def handler(): pass
+""",
+            ["GET /shop"],
+        ),
+        (
+            "api.py",
+            """bp = Blueprint('shop', __name__, url_prefix=service_prefix)
+@bp.route('/shop')
+def handler(): pass
+""",
+            [],
+        ),
+        (
+            "api.py",
+            """bp = Blueprint('shop', __name__, url_prefix='')
+@bp.route('/shop')
+def handler(): pass
+""",
+            ["GET /shop"],
+        ),
+        (
+            "api.py",
+            """bp = Blueprint('shop', __name__, url_prefix="", template_folder='t')
+@bp.route('/shop')
+def handler(): pass
+""",
+            ["GET /shop"],
+        ),
+        (
+            "api.py",
+            """bp = Blueprint('shop', __name__, url_prefix=None)
+@bp.route('/shop')
+def handler(): pass
+""",
+            ["GET /shop"],
+        ),
+        (
+            "api.py",
+            """bp = Blueprint('shop', __name__, url_prefix=None or service_prefix)
+@bp.route('/shop')
+def handler(): pass
+""",
+            [],
+        ),
+        (
+            "api.py",
+            """bp = Blueprint('shop', __name__, url_prefix='', **options)
+@bp.route('/shop')
+def handler(): pass
+""",
+            [],
+        ),
+        (
             "api.java",
             """@RequestMapping("/v2")
 class ShopController {
