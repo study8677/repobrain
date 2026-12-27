@@ -721,10 +721,38 @@ def test_go_module_path_is_read_from_every_module_line_form(
     assert handler.imports == [store.package_identity]
 
 
+def test_go_import_literals_preserve_order_and_ignore_non_imports(tmp_path: Path) -> None:
+    source = tmp_path / "main.go"
+    _write_text(
+        source,
+        'package main\n'
+        'import client `example.com/app/client`\n'
+        '// import `example.com/ignored`\n'
+        'import (\n'
+        '    "fmt"\n'
+        '    /* `example.com/comment` */\n'
+        '    _ `example.com/app/driver` // "not/a/path"\n'
+        '    . `strings`\n'
+        '    "example.com/app/client"\n'
+        ')\n'
+        'var example = `\nimport "example.com/inside-string"\n`\n'
+        '/*\nimport `example.com/inside-comment`\n*/\n',
+    )
+    assert analyze_source_file(tmp_path, source).imports == [
+        "example.com/app/client", "fmt", "example.com/app/driver", "strings",
+    ]
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("literal", ['"example.com/app/repo"', "`example.com/app/repo`"])
+@pytest.mark.parametrize("alias", ["", "repo", "库", "π٢"])
 def test_go_import_edge_targets_workspace_package_when_module_line_has_comment(
-    tmp_path: Path,
+    tmp_path: Path, grouped: bool, literal: str, alias: str,
 ) -> None:
     """The import edge must reach the package in the workspace, not an orphan module."""
+    spec = f"{alias} {literal}" if alias else literal
+    declaration = f"import (\n    {spec}\n)" if grouped else f"import {spec}"
+    qualifier = alias or "repo"
     _write_text(
         tmp_path / "go.mod",
         "module example.com/app // Deprecated: use example.com/app/v2 instead.\n\ngo 1.22\n",
@@ -732,7 +760,7 @@ def test_go_import_edge_targets_workspace_package_when_module_line_has_comment(
     _write_text(tmp_path / "repo" / "store.go", "package repo\n\ntype Store struct{}\n")
     _write_text(
         tmp_path / "service" / "handler.go",
-        'package service\n\nimport "example.com/app/repo"\n\nvar _ repo.Store\n',
+        f"package service\n\n{declaration}\n\nvar _ {qualifier}.Store\n",
     )
 
     graph = build_knowledge_graph(tmp_path, full_scan(tmp_path))
