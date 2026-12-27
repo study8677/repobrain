@@ -9,6 +9,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from ._source_paths import is_test_path
 from ._utils import redact_secrets
 from .context_index import Checkout, load_checkout
 from .context_evidence import EvidenceSet, source_item
@@ -238,6 +239,7 @@ def _literal_hits(
         for path, lines in repo.matches.items():
             if files and (name, path) not in files:
                 continue
+            penalize_path = is_test_path(path) or path.endswith(".md")
             for line, text in enumerate(lines, 1):
                 # Line-wide modifiers are shared by every occurrence: rescanning
                 # the prefix and re-slicing the suffix per hit was quadratic on
@@ -247,7 +249,6 @@ def _literal_hits(
                 declared = _declared_names(text)
                 header = bool(re.match(r"\s*(?:raise |except |@)", text))
                 demoted = text.lstrip().startswith(("#", "//", "import ", "from "))
-                test_file = "test" in path.lower() or path.endswith(".md")
                 best: tuple[int, re.Match[str]] | None = None
                 for found in needle.finditer(text):
                     # Score every occurrence: a partial identifier must not mask
@@ -267,7 +268,7 @@ def _literal_hits(
                         score += 15
                     if demoted:
                         score -= 8
-                    if test_file:
+                    if penalize_path:
                         score -= 10
                     if re.fullmatch(r"[A-Za-z_]\w*", found.group()):
                         start = found.start()
