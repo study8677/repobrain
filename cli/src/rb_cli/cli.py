@@ -747,6 +747,38 @@ def _split_csv_options(values: list[str] | None) -> list[str]:
     return items
 
 
+@app.command("extract-pitfalls")
+def extract_pitfalls_cmd(
+    workspace: str = typer.Option(".", "--workspace", "-w", help="Git workspace root."),
+    since: str | None = typer.Option(None, "--since", help="Git date, e.g. 2026-01-01 or '2 weeks ago'."),
+    limit: int = typer.Option(50, "--limit", help="Recent non-merge commits to inspect (1–500)."),
+    write_drafts: bool = typer.Option(False, "--write-drafts", help="Save new drafts to .repobrain/pitfall_drafts.jsonl."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview only, even with --write-drafts."),
+    json_output: bool = typer.Option(False, "--json", help="Emit structured drafts and diff statistics."),
+) -> None:
+    """Suggest pitfall drafts from recent fixes and reverts offline. Read-only by default."""
+    try:
+        from repobrain_engine.hub.pitfall_extraction import extract_pitfalls
+
+        result = extract_pitfalls(workspace, since=since, limit=limit,
+                                  write_drafts=write_drafts, dry_run=dry_run)
+    except ImportError as exc:
+        _emit_cli_error(f"{exc}. Install: {_INSTALL_ENGINE_HINT}", json_output=json_output, exit_code=1)
+    except (RuntimeError, ValueError, OSError) as exc:
+        _emit_cli_error(str(exc), json_output=json_output, exit_code=1)
+    if json_output:
+        typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        typer.echo(f"Scanned {result['scanned']} commits, found {len(result['drafts'])} draft(s)")
+        for draft in result["drafts"]:
+            typer.echo(f"{draft['commit'][:12]}  {draft['title']}")
+            typer.echo("  " + ", ".join(draft["scope"]))
+        if result["dry_run"]:
+            typer.echo("Preview only. Use --write-drafts to save for review.")
+        else:
+            typer.echo(f"Saved {result['written']} new draft(s) to {result['draft_file']}")
+
+
 @app.command("diagnose")
 def diagnose_cmd(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),

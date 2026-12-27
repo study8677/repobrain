@@ -445,6 +445,25 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
         except Exception as exc:  # MCP errors must not expose private diagnostics.
             raise ValueError(_format_tool_error("record_decision", exc)) from None
 
+    async def extract_pitfalls(
+        since: str | None = None, limit: int = 50, ctx: Context = None,
+    ) -> dict[str, Any]:
+        """Preview review-only drafts from recent Git fixes and reverts without writing.
+        since accepts a Git date. limit bounds non-merge commits scanned (1–500).
+        """
+        from repobrain_engine.hub.pitfall_extraction import extract_pitfalls as extract
+
+        target = await resolve(ctx)
+
+        def _run() -> dict[str, Any]:
+            with use_workspace_settings(target):
+                return extract(target, since=since, limit=limit)
+
+        try:
+            return await asyncio.to_thread(_run)
+        except Exception as exc:
+            raise ValueError(_format_tool_error("extract_pitfalls", exc)) from None
+
     async def rebaseline_anchors(
         record_id: str | None = None,
         all_stale: bool = False,
@@ -527,6 +546,7 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
         mcp.tool()(record_pitfall)
         mcp.tool()(record_decision)
         mcp.tool()(rebaseline_anchors)
+        mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))(extract_pitfalls)
         mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))(check_guardrails)
         mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))(diagnose_living_knowledge)
     mcp.run(transport="stdio")

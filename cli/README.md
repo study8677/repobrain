@@ -38,6 +38,28 @@ rb migrate --dry-run
 rb migrate
 ```
 
+To find candidates from Git history without a model, run at a Git root or
+select one with `-w`.
+
+```bash
+rb extract-pitfalls --since "30 days ago" --limit 100 --json
+rb extract-pitfalls --write-drafts --dry-run
+rb extract-pitfalls --write-drafts
+```
+
+The limit counts recent non-merge commits inspected (default 50, maximum
+500). The extractor recognizes fix, bugfix, hotfix and revert subjects.
+It uses Git diff statistics for added or modified source files and SHA-256
+anchors from the current checkout. Test names and directories, deleted
+files, symlinks and binary diffs are excluded. The heuristics can miss
+unusual names. Review each proposal against its commit.
+
+By default both the CLI and the single-workspace MCP tool `extract_pitfalls`
+only preview drafts. CLI `--write-drafts` adds new commit IDs to
+`.repobrain/pitfall_drafts.jsonl` and preserves previous reviews.
+`--dry-run` always prevents writes. Drafts never count as recurrences or
+appear in context. Use `rb log-pitfall` separately for verified lessons.
+
 Use an existing file for the anchor. The log commands validate anchors even
 in previews. Automatic matching combines normalized words, CJK bigrams,
 character trigrams and compatible source locations. Use a stable `--id` to
