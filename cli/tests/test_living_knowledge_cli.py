@@ -319,8 +319,8 @@ def test_check_guardrails_pass_fail_path_json_and_drift(tmp_path: Path) -> None:
     )
     assert drifted_skipped.exit_code == 0, drifted_skipped.output
     skipped_payload = json.loads(drifted_skipped.output)
-    assert skipped_payload["status"] == "PASS"
-    assert skipped_payload["passed"] is True
+    assert skipped_payload["status"] == "no_executable_guardrails"
+    assert skipped_payload["passed"] is False
     assert any("include_drifted=False" in w for w in skipped_payload["warnings"])
 
     # Fix violation -> PASS on whole workspace (even with --include-drifted)

@@ -114,3 +114,64 @@ Repair invalid records before migrating.
 Schema v1 remains readable. Migration and writes that upgrade legacy files
 first save timestamped originals in `.repobrain/backups/`. Each file is
 replaced atomically. Repeating a completed migration creates no backups.
+
+## Enforcing guardrails
+
+Use `rb check-guardrails --staged --require-rules` before a commit. RepoBrain
+loads the policy from the workspace's `.repobrain` store and reads changed
+source files from the Git index. It checks added, copied, modified and
+renamed files. `--path` narrows that set. Only selected index blobs
+participate in anchor drift checks. Omit `--staged` to scan the working tree.
+
+A violation exits 1. When no executable rules are enabled, including when
+the store is absent, the report says `no_executable_guardrails` and
+`passed` is false. The default exit code for this status is 0.
+`--require-rules` (alias `--strict`) changes it to 1. An empty staged
+diff with enabled rules can pass with zero files checked.
+
+A recurring pitfall needs an executable matcher to graduate. Prose alone
+becomes an `advisory_reminder` on the second occurrence. To enable a
+check, record the same ID with an explicit `--forbidden-regex` or quote
+the forbidden call in the prevention rule, as in “Never call `round()`
+on billing amounts.” RepoBrain derives an AST rule from quoted calls.
+
+Manual rules in `.repobrain/guardrails.json` can use the following forms.
+
+```json
+{
+  "schema_version": 2,
+  "guardrails": [
+    {
+      "id": "billing-calls",
+      "matcher": "ast_call",
+      "forbidden_calls": ["round", "datetime.now"],
+      "scope_glob": ["billing/**/*.py"]
+    },
+    {
+      "id": "legacy-api",
+      "matcher": "regex",
+      "forbidden_regex": "\\blegacy_api\\s*\\(",
+      "match_comments": false
+    },
+    {
+      "id": "billing-tests",
+      "matcher": "command",
+      "command": ["python", "-m", "pytest", "tests/billing"]
+    }
+  ]
+}
+```
+
+- Python AST checks compare dotted names by suffix, so `datetime.now`
+  matches `dt.datetime.now()` after `import datetime as dt`. They track
+  simple assignments and import aliases, ignore comments and literal
+  text, and report the call line. Dynamic dispatch is outside this analysis.
+- Existing `forbidden_regex` rules work without a `matcher` field. Regex
+  checks skip Python, JS, TS and Go comments unless `match_comments` is
+  true. They still inspect string contents.
+- Commands run once per enabled rule in the workspace root with a
+  60-second timeout. An argument list invokes the program directly. A
+  string runs through the system shell. Only use `--run-commands` after
+  reviewing the repository's commands. Skipped commands produce warnings
+  and do not count toward `--require-rules`. Run them separately from
+  `--staged` because they can read the working tree.

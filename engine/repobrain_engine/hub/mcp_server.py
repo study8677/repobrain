@@ -348,9 +348,9 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
     ) -> dict[str, Any]:
         """Record a project pitfall in .repobrain/pitfalls.jsonl.
 
-        Merges matching recurrences and automatically graduates a fresh, confident pitfall to a
-        hard guardrail in .repobrain/guardrails.json on its second occurrence
-        (or immediately when an explicit forbidden_regex/scope_glob is given).
+        Fresh, confident recurrences graduate only with an executable matcher.
+        Prose alone becomes an advisory reminder. An explicit forbidden_regex
+        can graduate on the first occurrence.
 
         Anchors accept workspace-relative strings ("path", "path:line",
         "path:start-end") or objects with file, line, end_line, quote, symbol.
@@ -515,7 +515,7 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
         target_paths. Set include_drifted=False to skip guardrails whose
         source pitfall anchors have drifted.
 
-        Returns structured JSON with status ("PASS"/"FAIL"), passed,
+        Returns structured JSON with status ("PASS"/"FAIL"/"no_executable_guardrails"), passed,
         exit_code, checked_guardrails, checked_files, violations (with file,
         line, snippet, prevention_rule, message), and warnings.
         """
