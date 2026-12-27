@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Final
 
 import typer
-from dotenv import dotenv_values
 from rich.console import Console
 
 from rb_cli.doctor_provider import (
@@ -782,7 +781,7 @@ def log_decision_cmd(
     anchor: list[str] | None = typer.Option(
         None,
         "--anchor",
-        help="Source anchor as path, path:line, or path:start-end (repeatable).",
+        help="Production source anchor as path, path:line, or path:start-end (repeatable). Test files are excluded.",
     ),
     expires_at: str | None = typer.Option(
         None,
@@ -897,7 +896,7 @@ def log_pitfall_cmd(
     anchor: list[str] | None = typer.Option(
         None,
         "--anchor",
-        help="Source anchor as path, path:line, or path:start-end (repeatable).",
+        help="Production source anchor as path, path:line, or path:start-end (repeatable). Test files are excluded.",
     ),
     term: list[str] | None = typer.Option(
         None,

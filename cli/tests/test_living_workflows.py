@@ -45,6 +45,10 @@ def test_adapter_parity_and_init_zero_mutations(tmp_path):
         block = (root / name).read_bytes()
         assert block.count(START) == block.count(END) == 1
         assert all(cmd.encode() in block for cmd in COMMANDS)
+        managed = block.split(START)[1].split(END)[0]
+        assert b"Never generate KB docs for test files" in managed
+        assert b"Do not log test-only failures or fixture changes as pitfalls, rules, or decisions" in managed
+        assert b"Anchor it to the affected production code" in managed
     after = snapshot(root)
     assert set(json.loads(invoke("init", root, "--dry-run", "--json"))["files"].values()) == {"unchanged"}
     invoke("init", root)
@@ -79,9 +83,13 @@ def test_preview_validates_and_predicts_writes(tmp_path, kind):
     args = (["log-pitfall", "-t", "Bad calls", "-s", "Freezes", "-r", "Avoid calls"]
             if kind == "pitfall" else ["log-decision", "Use queue", "Ordering"])
     args.extend(["-w", str(tmp_path)])
+    (tmp_path / "test_app.py").write_bytes(b"call()\n")
+    test_only = runner.invoke(app, args + ["--anchor", "test_app.py:1"])
+    assert test_only.exit_code == 2 and "Test-only anchors" in test_only.output
+    assert not (tmp_path / ".repobrain").exists()
     bad = runner.invoke(app, args + ["--anchor", "app.py:2", "--dry-run"])
     assert bad.exit_code == 2 and not (tmp_path / ".repobrain").exists()
-    args.extend(["--anchor", "app.py:1"])
+    args.extend(["--anchor", "test_app.py:1", "--anchor", "app.py:1"])
     output = invoke(*args, "--dry-run")
     assert "Dry run" in output and "sha256" in output and "is_fresh" in output
     assert not (tmp_path / ".repobrain").exists()
@@ -89,6 +97,7 @@ def test_preview_validates_and_predicts_writes(tmp_path, kind):
     before = snapshot(tmp_path)
     preview = json.loads(invoke(*args, "--json", "--dry-run"))
     assert before == snapshot(tmp_path)
+    assert [a["file"] for a in preview["anchors"]] == ["app.py"]
     assert preview["dry_run"] and preview["confidence"] > 0 and preview["is_fresh"]
     if kind == "pitfall":
         assert preview["match_score"] == 1 and preview["match_reason"]

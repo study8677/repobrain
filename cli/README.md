@@ -38,8 +38,13 @@ rb migrate --dry-run
 rb migrate
 ```
 
-Use an existing file for the anchor. The log commands validate anchors even
-in previews. Automatic matching combines normalized words, CJK bigrams,
+Anchor pitfalls and decisions to existing production files. Both log commands
+discard test paths from mixed selections and reject test-only selections before
+writing, including during `--dry-run`. If a failing test exposes a production
+bug, record the defect and its prevention at the affected production code.
+Keep test-only failures and fixture changes out of pitfalls, rules and decisions.
+
+Automatic matching combines normalized words, CJK bigrams,
 character trigrams and compatible source locations. Use a stable `--id` to
 identify a specific record. Inspect `match_score` and `match_reason` in the
 pitfall output to see why it matched.
