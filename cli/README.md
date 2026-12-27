@@ -18,6 +18,47 @@ retrieves a local `context.v2` response. Add `--project shop.json` to both
 commands for a trusted project. `rb ask "..." --project shop.json` explicitly
 sends selected evidence to the invoking workspace's model.
 
+For a source lookup without a published analysis, try
+`rb context --task "fix living knowledge anchor drift" --json`. Multi-word
+tasks match words in snake_case and camelCase, including adjacent pairs in
+module names. When a production definition or call covers the query with
+its module, the search favors those locations and matching local definitions.
+Use `--anchor SYMBOL` for a literal identifier.
+
+## Host checks
+
+Install the CLI and engine in the same environment. From the project root,
+preview the changes and select the integrations you use.
+
+```bash
+rb install-hooks --all --dry-run --json
+rb install-hooks --git --claude --codex
+rb diagnose --json
+rb install-hooks --all --uninstall
+```
+
+- `--git` runs the check before any existing pre-commit shell commands.
+  A non-shell script runs through a preserved `pre-commit.repobrain-user`
+  file. Uninstall restores it. Git worktrees can share the same hooks
+  directory. Review the reported path before installing.
+- If the CLI supports `check-guardrails --staged`, Git checks the index.
+  Otherwise the installer reports `working_tree` and the hook warns on
+  every run. **Unstaged edits can hide staged violations in this mode.**
+  Reinstall after upgrading to a CLI with staged support.
+- `--claude` adds a `PostToolUse` check to `.claude/settings.json` for edits,
+  writes and notebook edits. Failures go to stderr with exit code 2 so
+  Claude can correct the edit.
+- `--codex` adds instructions to `AGENTS.md` for checking the executable,
+  retrieving context and checking guardrails. This is guidance. Use
+  `--git` for an automatic commit check.
+
+The integrations use the absolute path of the current `rb` executable.
+Review machine-specific paths before sharing settings or instructions.
+Rerun the installer after moving the environment. `rb diagnose --json`
+reports `enforcement_readiness` separately from knowledge health, including
+PATH visibility, staged support and whether each integration matches the
+current runner. These checks do not measure rule coverage.
+
 ## Living rules and pitfalls
 
 Run `rb init . --dry-run` to see which files would change. Remove `--dry-run`
