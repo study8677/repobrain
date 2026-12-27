@@ -10,8 +10,8 @@ from repobrain_engine.hub._mistake_patterns import analyze_replacement
     ("doc = yaml.load(body)", "doc = yaml.safe_load(body)", "call"),
     ("doc = yaml.load(", "doc = yaml.safe_load(", "call"),
     ("now = datetime.now()", "now = datetime.now(timezone.utc)", "timezone"),
-    ("if path.startswith(root):", "if within_boundary(path, root):", "call"),
-    ("if path.startswith(root):", 'if path == root or path.startswith(root + "/"):', "boundary"),
+    ("if path.startswith(base_dir):", "if within_boundary(path, base_dir):", "call"),
+    ("if path.startswith(base_dir):", 'if path == base_dir or path.startswith(base_dir + "/"):', "boundary"),
     ("if key in task:", "if matches_token(key, task):", "membership"),
     ('if "test" in path.lower():', "if is_test_path(path):", "membership"),
     ("score = max(len(k) for k in keys if k in task)",
@@ -33,6 +33,14 @@ def test_patterns_discriminate_removed_expression(before, after, kind):
     assert re.search(match.regex, before)
     assert not re.search(match.regex, after)
     assert match.bad != match.good and match.specificity >= 80
+
+
+def test_boundary_examples_are_skipped_when_identifier_matches_a_secret(monkeypatch):
+    # GitHub's Windows image sets this machine-wide PostgreSQL default.
+    monkeypatch.setenv("PGPASSWORD", "root")
+    before = "if path.startswith(root):"
+    assert analyze_replacement(before, "if within_boundary(path, root):") is None
+    assert analyze_replacement(before, 'if path == root or path.startswith(root + "/"):') is None
 
 
 @pytest.mark.parametrize(("before", "after"), [

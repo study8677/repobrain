@@ -170,9 +170,11 @@ def _claude(text: str | None, rb: str, uninstall: bool) -> str | None:
         del hooks["PostToolUse"]
         if not hooks:
             del settings["hooks"]
-    return (
-        json.dumps(settings, ensure_ascii=False, indent=2, allow_nan=False) + "\n" if settings else None
-    )
+    if not settings:
+        return None
+    newline = "\r\n" if text and "\r\n" in text else "\n"
+    rendered = json.dumps(settings, ensure_ascii=False, indent=2, allow_nan=False)
+    return rendered.replace("\n", newline) + newline
 
 
 @dataclass(frozen=True)

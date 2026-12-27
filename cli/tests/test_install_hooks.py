@@ -3,10 +3,12 @@
 import json
 import os
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from unittest.mock import patch
 
 import pytest
 from rb_cli import cli, hooks
@@ -34,17 +36,18 @@ def project(tmp_path, monkeypatch):
     return root, rb
 
 
-def test_preview_install_repeat_and_uninstall_preserve_user_data(project):
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_preview_install_repeat_and_uninstall_preserve_user_data(project, newline):
     root, rb = project
     git = root / ".git/hooks/pre-commit"
     settings = root / ".claude/settings.json"
     agents = root / "AGENTS.md"
     existing = "#!/usr/bin/env bash\necho user\nexit 0"
-    atomic_write_text(git, existing, mode=0o750)
+    atomic_write_text(git, existing, mode=0o750, newline=newline)
     atomic_write_text(agents, "用户指令\r\nDo not overwrite", newline="")
     group = {"matcher": "Write", "hooks": [{"type": "command", "command": "echo custom"}]}
     user = {"env": {"FOO": "bar"}, "hooks": {"PostToolUse": [group], "PreToolUse": [group]}}
-    atomic_write_json(settings, user)
+    atomic_write_text(settings, json.dumps(user, indent=2) + "\n", newline=newline)
     paths = [git, agents, settings]
 
     def snapshot():
@@ -57,8 +60,9 @@ def test_preview_install_repeat_and_uninstall_preserve_user_data(project):
     assert report["hooks"] == preview["hooks"]
     assert all(v["action"] == "updated" for v in report["hooks"].values())
     assert report["executable"] == rb.as_posix()
-    assert git.read_bytes().startswith(b"#!/usr/bin/env bash\n# repobrain:")
-    assert git.read_bytes().endswith(b"echo user\nexit 0")
+    installed = git.read_bytes()
+    assert installed.startswith(f"#!/usr/bin/env bash{newline}# repobrain:guardrails:start\n".encode())
+    assert installed.endswith(f"# repobrain:guardrails:end\necho user{newline}exit 0".encode())
     if os.name != "nt":
         assert stat.S_IMODE(git.stat().st_mode) == 0o750
     assert agents.read_bytes().endswith(before[1][0])
@@ -165,11 +169,14 @@ def test_real_guardrail_blocks_git_and_reports_post_edit_failure(project, monkey
 def test_diagnose_and_refresh_moved_runner(project, monkeypatch):
     root, rb = project
     invoke(root, "--all")
-    monkeypatch.setenv("PATH", os.defpath)
+    # Windows' default search path omits Git for Windows.
+    git = shutil.which("git")
+    assert git
+    monkeypatch.setenv("PATH", str(Path(git).parent))
     readiness = invoke(root, command="diagnose")["enforcement_readiness"]
     assert not readiness["rb_on_path"]
     for key in ("git_pre_commit_installed", "claude_configured", "codex_configured"):
-        assert readiness[key]
+        assert readiness[key], readiness
     moved = rb.rename(root / "rb")
     monkeypatch.setattr(sys, "argv", [str(moved)])
     assert not invoke(root, command="diagnose")["enforcement_readiness"]["git_pre_commit_installed"]
@@ -179,6 +186,16 @@ def test_diagnose_and_refresh_moved_runner(project, monkeypatch):
         text = Path(change["path"]).read_text(encoding="utf-8")
         assert moved.as_posix() in text and "$tools" not in text
         assert text.count("check-guardrails") == 1
+
+
+def test_diagnose_without_git_reports_only_the_git_error(project, monkeypatch):
+    root, _ = project
+    invoke(root, "--all")
+    monkeypatch.setenv("PATH", str(root / "empty"))
+    readiness = invoke(root, command="diagnose")["enforcement_readiness"]
+    assert not readiness["git_pre_commit_installed"]
+    assert readiness["errors"].keys() == {"git"}
+    assert readiness["claude_configured"] and readiness["codex_configured"]
 
 
 @pytest.mark.parametrize(
@@ -274,7 +291,19 @@ def test_context_can_find_venv_sibling_without_path(tmp_path, monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", run)
     assert cli._run_hub(tmp_path, "context", "--task=example") == 0
-    assert seen[0][0] == str(sibling)
+    assert Path(seen[0][0]).samefile(sibling)
+
+
+def test_context_uses_windows_pathext_spelling(tmp_path, monkeypatch):
+    scripts = tmp_path / "My venv" / "Scripts"
+    monkeypatch.setattr(sys, "executable", str(scripts / "python.exe"))
+    with (
+        patch("shutil.which", side_effect=[None, str(scripts / "rb-context.EXE")]) as which,
+        patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as run,
+    ):
+        assert cli._run_hub(tmp_path, "context", "--task=example") == 0
+    which.assert_called_with("rb-context", path=str(scripts))
+    assert PureWindowsPath(run.call_args.args[0][0]) == PureWindowsPath(scripts / "rb-context.exe")
 
 
 def test_binary_pre_commit_round_trip_without_decoding(project):
