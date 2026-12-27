@@ -94,9 +94,13 @@ _LEX = {
 }
 
 
-# Objects that put a prefix in front of their routes, and the argument that sets it.
+# Objects that put a prefix in front of their routes, the argument that sets it,
+# and literals that mean the same as leaving that argument out.
 _PREFIX_FIELDS = {"APIRouter": "prefix", "Blueprint": "url_prefix"}
-_NO_PREFIX = ("''", '""', "None")
+_EMPTY_PREFIXES = {
+    "APIRouter": ("''", '""'),
+    "Blueprint": ("''", '""', "None"),
+}
 
 
 def _literal(tokens: list[str]) -> str:
@@ -173,16 +177,33 @@ def _field(tokens: list[str], *keys: str, computed_keys: bool = False) -> str | 
     return value
 
 
-def _without_empty_prefix(tokens: list[str]) -> list[str]:
-    """Drop `url_prefix=''` or `url_prefix=None`: it means the same as leaving it out."""
-    for i in range(len(tokens) - 2):
-        if (
-            tokens[i : i + 2] == ["url_prefix", "="]
-            and tokens[i + 2] in _NO_PREFIX
-            and tokens[i + 3 : i + 4] in ([], [","])
+def _without_empty_prefix(
+    tokens: list[str], key: str, empty: tuple[str, ...]
+) -> list[str]:
+    """Drop an explicit empty prefix argument: it means the same as leaving it out."""
+    depth = 0
+    drop = None
+    for i, token in enumerate(tokens):
+        if token in ("(", "[", "{"):
+            depth += 1
+        elif token in (")", "]", "}"):
+            depth -= 1
+        elif (
+            depth == 0
+            and (i == 0 or tokens[i - 1] == ",")
+            and tokens[i : i + 2] == [key, "="]
         ):
-            return tokens[:i] + tokens[i + 3 :]
-    return tokens
+            if drop is not None:
+                return tokens
+            if (
+                i + 2 < len(tokens)
+                and tokens[i + 2] in empty
+                and tokens[i + 3 : i + 4] in ([], [","])
+            ):
+                drop = i
+            else:
+                return tokens
+    return tokens if drop is None else tokens[:drop] + tokens[drop + 3 :]
 
 
 def _lex(text: str, python: bool) -> tuple[list[str], list[int], dict[int, int]]:
@@ -772,10 +793,11 @@ def extract_relations(path: str, text: str) -> list[dict]:
             stubs.get((owners.get(lines[i]), receiver)) if owners is not None else None
         )
         if name in _PREFIX_FIELDS and root >= 2 and tokens[root - 1] == "=":
-            fields = tokens[i + 2 : close]
-            if name == "Blueprint":
-                fields = _without_empty_prefix(fields)
-            value = _field(fields, _PREFIX_FIELDS[name])
+            key = _PREFIX_FIELDS[name]
+            fields = _without_empty_prefix(
+                tokens[i + 2 : close], key, _EMPTY_PREFIXES[name]
+            )
+            value = _field(fields, key)
             prefixes[tokens[root - 2]] = None if value == "" else value or ""
             continue
         if name == "RequestMapping" and decorated:
