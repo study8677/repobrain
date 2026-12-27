@@ -38,6 +38,28 @@ rb migrate --dry-run
 rb migrate
 ```
 
+To find candidates from Git history without a model, run at a Git root or
+select one with `-w`.
+
+```bash
+rb extract-pitfalls --since "30 days ago" --limit 100 --json
+rb extract-pitfalls --write-drafts --dry-run
+rb extract-pitfalls --write-drafts
+```
+
+The limit counts recent non-merge commits inspected (default 50, maximum
+500). The extractor recognizes fix, bugfix, hotfix and revert subjects.
+It uses Git diff statistics for added or modified source files and SHA-256
+anchors from the current checkout. Test names and directories, deleted
+files, symlinks and binary diffs are excluded. The heuristics can miss
+unusual names. Review each proposal against its commit.
+
+By default both the CLI and the single-workspace MCP tool `extract_pitfalls`
+only preview drafts. CLI `--write-drafts` adds new commit IDs to
+`.repobrain/pitfall_drafts.jsonl` and preserves previous reviews.
+`--dry-run` always prevents writes. Drafts never count as recurrences or
+appear in context. Use `rb log-pitfall` separately for verified lessons.
+
 Anchor pitfalls and decisions to existing production files. Both log commands
 discard test paths from mixed selections and reject test-only selections before
 writing, including during `--dry-run`. If a failing test exposes a production
@@ -55,7 +77,29 @@ Engine callers can set `half_life_days`. Drift retains 40% of the decayed
 score. Expired entries score zero. Automatic promotion requires two
 observations, fresh sources and at least 0.75 confidence. An explicit
 guardrail can graduate on the first fresh report. Review changed source
-before accepting it with the engine's `rebaseline_anchors` function.
+before refreshing SHA-256 anchors.
+
+```bash
+rb diagnose --strict --json
+rb rebaseline --id refund-retry --dry-run
+rb rebaseline --id refund-retry
+rb rebaseline --all-stale --dry-run
+```
+
+`rb diagnose` is read-only. It reports record status counts, anchor changes,
+missing files, schema versions and guardrail checks. By default a completed
+report exits 0. Use `--strict` in CI to exit 1 on warnings or errors.
+
+Diagnostics and rebaselining ignore test anchors in older mixed records.
+A record anchored only to tests requires a production anchor before it can
+be rebaselined.
+
+Use `--kind pitfall` or `--kind decision` if IDs overlap. Rebaselining
+checks all selected files, line ranges, quotes and symbols before writing.
+Missing or broken anchors fail the batch. Unchanged records keep their
+timestamps. After reviewing the preview, omit `--dry-run` to apply it.
+The single-workspace MCP tool `rebaseline_anchors` defaults to a preview
+and requires `dry_run=false` to write.
 
 `rb doctor` reports store and host issues offline. The single-workspace
 MCP tool `diagnose_living_knowledge` returns structured diagnostics.

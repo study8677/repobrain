@@ -1,6 +1,6 @@
 """Offline, deterministic, zero-LLM-API benchmark for RepoBrain Living Knowledge.
 
-Evaluates four core engineering guarantees across synthetic bilingual (EN + ZH)
+Evaluates six core engineering guarantees across synthetic bilingual (EN + ZH)
 Git workspaces inside ``tempfile.TemporaryDirectory()``:
 
 - Suite A: Rule & Pitfall Recall Precision, Recall Rate, Top-Priority Ranking,
@@ -14,6 +14,8 @@ Git workspaces inside ``tempfile.TemporaryDirectory()``:
 - Suite D: 2-Hit Guardrail Escalation (1st hit stays ``active``, 2nd hit via
   exact ID or bilingual EN/ZH similarity escalates to ``graduated_to_guardrail``)
   and 100% Violation Interception with 0% Clean-Code False Positives.
+- Suite E: Polyglot fix drafts and high-noise file-scoped reminders.
+- Suite F: Independent drift, age and graduation precision and recall.
 """
 from __future__ import annotations
 
@@ -22,7 +24,7 @@ import json
 import platform
 import sys
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
@@ -42,6 +44,7 @@ from repobrain_engine.hub.living_knowledge import (  # noqa: E402
     LEGACY_DECISIONS_RELPATH,
     RULES_FILENAME,
     check_guardrails,
+    diagnose_living_knowledge,
     load_decisions,
     load_guardrails,
     load_legacy_decisions_md,
@@ -52,6 +55,7 @@ from repobrain_engine.hub.living_knowledge import (  # noqa: E402
     record_pitfall,
     render_living_knowledge_markdown,
 )
+from repobrain_engine.hub.pitfall_extraction import extract_pitfalls  # noqa: E402
 from repobrain_engine.hub.storage import (  # noqa: E402
     atomic_write_text,
     control_root,
@@ -134,10 +138,16 @@ def _pct(num: int, den: int) -> float:
 def _init_git_workspace(root: Path, files: dict[str, str]) -> None:
     """Materialize a clean synthetic Git checkout inside ``root``."""
     root.mkdir(parents=True, exist_ok=True)
+    result = run_git(["init", "-q", "--template="], cwd=root)
+    if result.returncode:
+        raise RuntimeError(redact_secrets(result.stderr))
+    _commit_files(root, files, "seed synthetic workspace")
+
+
+def _commit_files(root: Path, files: dict[str, str], subject: str) -> None:
     for rel_path, content in files.items():
         atomic_write_text(root / rel_path, content)
     git_steps = (
-        ["init", "-q", "--template="],
         ["add", "-f", "--", *sorted(files.keys())],
         [
             "-c",
@@ -150,7 +160,7 @@ def _init_git_workspace(root: Path, files: dict[str, str]) -> None:
             "core.hooksPath=.git/hooks",
             "commit",
             "-qm",
-            "seed synthetic workspace",
+            subject,
         ],
     )
     for args in git_steps:
@@ -1343,6 +1353,154 @@ def run_suite_d(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
     )
 
 
+def _classification(suite: str, name: str, expected: set, actual: set,
+                    failures: list[str]) -> list[MetricRow]:
+    """Compare exact identities so unrelated hits cannot compensate for misses."""
+    if actual != expected:
+        failures.append(f"{name} missed {sorted(expected - actual)} and added {sorted(actual - expected)}")
+    hits = len(expected & actual)
+    return [
+        MetricRow(suite, f"{name} {label}", _pct(hits, total) if total else 0.0,
+                  hits, total, "==", 100.0)
+        for label, total in (("Precision", len(actual)), ("Recall", len(expected)))
+    ]
+
+
+def run_suite_e(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
+    """Separate Git candidates from verified reminders in a noisy polyglot checkout."""
+    t0 = perf_counter()
+    ws = scratch / "suite_e"
+    spec = cases["suite_e_polyglot"]
+    now = _parse_utc(cases["reference_timestamps"]["eval_time"])
+    failures = []
+    _init_git_workspace(ws, spec["controls"])
+    expected = set()
+    for path, test, subject, body in spec["fixes"]:
+        # The existing command has regression coverage, the new command lacks it.
+        test_source = (
+            "from pathlib import Path\nfrom cli.covered import covered\n"
+            "def test_home(): assert covered('~/demo') == Path.home() / 'demo'\n"
+            if path == "cli/new.py" else body
+        )
+        _commit_files(ws, {path: body, test: test_source}, subject)
+        expected.add((subject, path))
+    for i in range(10):
+        _commit_files(ws, {"tests/check.py": f"assert {i} >= 0\n"}, f"fix: test fixture {i}")
+    _commit_files(ws, {"cli/covered.py": spec["controls"]["cli/covered.py"] + "# covered\n"},
+                  "docs: explain fix flags")
+    result = extract_pitfalls(ws)
+    actual = {(d["title"], a["file"]) for d in result["drafts"] for a in d["anchors"]}
+    metrics = _classification("Suite E", "Git Draft Anchor", expected, actual, failures)
+    if (len(result["drafts"]) != len(expected) or control_root(ws).exists()
+            or any(d["scope"] != [a["file"] for a in d["anchors"]] for d in result["drafts"])):
+        failures.append("Draft counts, scopes or read-only isolation differed from the fixture.")
+
+    # Only reviewed reports enter the store. Identical wording in other modules
+    # should not pollute a file-only lookup, even after repeated observations.
+    report = dict(title="Workspace path expansion", symptom="Tilde resolves below cwd",
+                  prevention_rule="Expand the home directory before resolving a workspace.")
+    for i in range(spec["noise_records"]):
+        record_pitfall(ws, **report, scope=[f"plugins/{i}/workspace.py"],
+                       pitfall_id=f"noise-{i}", now=now)
+    wanted, returned = set(), set()
+    for i, (path, _, subject, _) in enumerate(spec["fixes"]):
+        key = f"lesson-{i}"
+        lesson = report if path == "cli/new.py" else dict(
+            title=subject, symptom=subject, prevention_rule=f"Check the regression in {path}.")
+        for _ in range(2):
+            record_pitfall(ws, **lesson, pitfall_id=key, scope=[path], anchors=[path], now=now)
+        wanted.add((path, key))
+    for path in [row[0] for row in spec["fixes"]] + list(spec["controls"]):
+        packet = query_context(ws, files=[path], budget=6000)
+        knowledge = packet.get("living_knowledge") or {}
+        lessons = knowledge.get("pitfalls", [])
+        returned.update((path, item["id"]) for item in lessons)
+        if (len(lessons) > 1 or any(item.get("recurrence_count") != 2 or not item.get("source")
+                                    or not item["is_fresh"] for item in lessons)
+                or (path in spec["controls"] and knowledge.get("guardrails"))
+                or len(json.dumps(packet, ensure_ascii=False, separators=(",", ":"))) > 6000):
+            failures.append(f"Unexpected reminder provenance, spillover or budget for {path}")
+    metrics += _classification("Suite E", "Noisy File Reminder", wanted, returned, failures)
+    return SuiteOutcome("suite_e", "Suite E — Polyglot Git Drafts and Scoped Reminders",
+                        round((perf_counter() - t0) * 1000, 2), metrics, failures,
+                        {"commits": result["scanned"], "noise_records": spec["noise_records"]})
+
+
+def run_suite_f(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
+    """Cross age with drift, then compare persisted promotions to labeled recurrences."""
+    t0 = perf_counter()
+    ws = scratch / "suite_f"
+    now = _parse_utc(cases["reference_timestamps"]["eval_time"])
+    ages = cases["suite_f_decay_days"]
+    failures = []
+    report = dict(title="Retry duplicates", symptom="Retry sends twice",
+                  prevention_rule="Avoid `send_again(` on retries.")
+    files = {f"{state}-{days}.py": "send()\n" for days in ages
+             for state in ("changed", "missing", "current")}
+    _init_git_workspace(ws, files)
+    stale, decayed = set(), set()
+    for name in files:
+        key = Path(name).stem
+        state, age = key.split("-")
+        record_pitfall(ws, **report, pitfall_id=key, anchors=[name],
+                       now=now - timedelta(days=int(age)))
+        if state == "changed":
+            atomic_write_text(ws / name, "send(1)\n")
+        elif state == "missing":
+            (ws / name).unlink()
+        if state != "current":
+            stale.add((key, state))
+        if int(age) >= 90:
+            decayed.add(key)
+    health = diagnose_living_knowledge(ws, now=now)
+    actual = {(item["id"], item["reason"]) for item in health["anchor_issues"]}
+    metrics = _classification("Suite F", "Stale Anchor", stale, actual, failures)
+    metrics += _classification("Suite F", "Age Decay", decayed,
+                               {r["id"] for r in health["decayed"]}, failures)
+    views = load_pitfalls(ws, now=now)
+    correct = 0
+    for view in views:
+        key = view["id"]
+        state, age = key.split("-")
+        target = round((0.65 if state == "current" else 0.26) * 2 ** (-int(age) / 90), 6)
+        if view["confidence"] == target:
+            correct += 1
+        else:
+            failures.append(f"{key} expected confidence {target}, got {view['confidence']}")
+    metrics.append(MetricRow("Suite F", "Drift-Adjusted Confidence Accuracy", _pct(correct, len(files)),
+                             correct, len(files), "==", 100.0))
+
+    # Repeat all reports without supplying new evidence. Stale reports must not
+    # graduate just because the same ID was seen again.
+    expected = {f"current-{days}" for days in ages}
+    for name in files:
+        record_pitfall(ws, **report, pitfall_id=Path(name).stem, now=now)
+    for _ in range(2):
+        record_pitfall(ws, **report, pitfall_id="expired", scope=["legacy"],
+                       expires_at="2025-01-01", now=now)
+    # Generated IDs collide on identical descriptions. Incompatible anchors
+    # must stay distinct. Only the first symbol is actually repeated.
+    for name in ("queue.py", "mailer.py"):
+        atomic_write_text(ws / name, "send()\nretry()\n")
+    observations = [("queue.py", "send"), ("queue.py", "retry"), ("mailer.py", "send")]
+    ids = []
+    for name, symbol in observations + [observations[0]]:
+        row = record_pitfall(ws, **report, anchors=[{"file": name, "symbol": symbol}], now=now)
+        ids.append(row["id"])
+    if len(set(ids[:3])) != 3 or ids[0] != ids[-1] or ids[0] in expected:
+        failures.append(f"Distinct source locations or repeated symbol misclassified: {ids}")
+    expected.add(ids[0])
+    promoted = {rule["pitfall_id"] for rule in load_guardrails(ws)}
+    metrics += _classification("Suite F", "Two-Hit Graduation", expected, promoted, failures)
+    for row in load_pitfalls(ws, now=now):
+        if (row["status"] == "graduated_to_guardrail") != (row["id"] in promoted):
+            failures.append(f"Guardrail store disagrees with status for {row['id']}")
+        if row["id"] in promoted and (row["recurrence_count"] != 2 or not row["is_fresh"]):
+            failures.append(f"Invalid graduation for {row['id']}")
+    return SuiteOutcome("suite_f", "Suite F — Anchor Drift, Age Decay and Two-Hit Graduation",
+                        round((perf_counter() - t0) * 1000, 2), metrics, failures)
+
+
 # ---------------------------------------------------------------------------
 # Runner & Formatting
 # ---------------------------------------------------------------------------
@@ -1358,6 +1516,8 @@ def run_all_benchmarks() -> dict[str, Any]:
             run_suite_b(cases, scratch),
             run_suite_c(cases, scratch),
             run_suite_d(cases, scratch),
+            run_suite_e(cases, scratch),
+            run_suite_f(cases, scratch),
         ]
     total_ms = round((perf_counter() - started) * 1000.0, 2)
     all_metrics = [m for s in suites for m in s.metrics]

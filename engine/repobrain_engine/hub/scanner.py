@@ -28,7 +28,7 @@ from repobrain_engine.hub._constants import (
     SOURCE_CODE_EXTS,
     WORKSPACE_ROOT_MODULE_ID,
 )
-from repobrain_engine.hub._source_paths import TEST_DIRECTORIES, is_test_path
+from repobrain_engine.hub._source_paths import is_test_directory, is_test_path
 from repobrain_engine.hub._utils import env_float, env_int, is_safe_path, run_git, scan_file_allowed
 
 # ---------------------------------------------------------------------------
@@ -545,7 +545,7 @@ def full_scan(root: Path) -> ScanReport:
         filenames = [name for name in filenames if scan_file_allowed(dirpath / name)]
 
         # Detect test directories and pytest markers during the walk
-        if dirpath != root and dirpath.name.lower() in TEST_DIRECTORIES:
+        if dirpath != root and is_test_directory(dirpath.name):
             report.has_tests = True
         for fname in filenames:
             if fname in pytest_file_names:
@@ -621,13 +621,13 @@ def list_root_module_files(root: Path) -> list[Path]:
 
 def _dir_has_code(directory: Path, venv_dirs: set[str]) -> bool:
     """Only schedule modules with production code for document generation."""
-    if directory.name.lower() in TEST_DIRECTORIES:
+    if is_test_directory(directory.name):
         return False
     skip = _MODULE_SKIP_DIRS | venv_dirs
     for dirpath_str, dirnames, filenames in os.walk(directory):
         dirnames[:] = [
             d for d in dirnames
-            if d not in skip and d.lower() not in TEST_DIRECTORIES
+            if d not in skip and not is_test_directory(d)
             and not d.startswith(".") and not d.endswith(".egg-info")
         ]
         for fname in filenames:
@@ -712,9 +712,8 @@ _AUTO_SPLIT_THRESHOLD = int(os.environ.get("RB_AUTO_SPLIT_THRESHOLD", "6"))
 
 
 _NON_MODULE_DIR_NAMES: frozenset[str] = frozenset({
-    *TEST_DIRECTORIES,
     "docs", "doc", "examples", "example", "samples",
-    "scripts", "tools", "fixtures",
+    "scripts", "tools",
 })
 """Directory names that are not considered primary code modules when
 resolving two-level module structure (e.g. ``engine/tests/`` is not

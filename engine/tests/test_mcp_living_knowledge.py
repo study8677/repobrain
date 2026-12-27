@@ -295,3 +295,42 @@ async def test_stdio_diagnosis_annotations_and_write_previews(tmp_path, monkeypa
         assert not response.isError and response.structuredContent["status"] == "error"
         assert response.structuredContent["files"]["pitfalls.jsonl"]["errors"][0]["line"] == 1
         assert not (ws / ".repobrain/living_knowledge.lock").exists()
+
+
+@pytest.mark.asyncio
+async def test_rebaseline_requires_explicit_apply(tmp_path, monkeypatch):
+    from repobrain_engine.hub import living_knowledge as lk
+
+    server = _build_server(tmp_path, monkeypatch)
+    tool = server._tool_manager.get_tool("rebaseline_anchors").fn
+    atomic_write_text(tmp_path / "jobs.py", "run()")
+    lk.record_decision(tmp_path, decision_id="job", decision="Schedule", rationale="IO",
+                       anchors=["jobs.py"])
+    atomic_write_text(tmp_path / "jobs.py", "run(2)")
+    assert (await tool(record_id="job"))["dry_run"]
+    assert lk.load_decisions(tmp_path)[0]["is_drifted"]
+    with pytest.raises(ValueError, match="Unsupported rebaseline_anchors"):
+        await server.call_tool("rebaseline_anchors", {"workspace": ".."})
+    assert (await tool(all_stale=True, dry_run=False))["updated"] == 1
+    assert lk.load_decisions(tmp_path)[0]["is_fresh"]
+
+
+@pytest.mark.asyncio
+async def test_extract_pitfalls_mcp_is_read_only(tmp_path, monkeypatch, commit_workspace):
+    from repobrain_engine.hub._utils import run_git
+
+    atomic_write_text(tmp_path / "app.py", "fixed")
+    atomic_write_text(tmp_path / "test_app.py", "test")
+    commit_workspace(tmp_path)
+    result = run_git(["commit", "--amend", "-qm", "fix: prevent crash"], cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    server = _build_server(tmp_path, monkeypatch)
+    tool = next(t for t in await server.list_tools() if t.name == "extract_pitfalls")
+    assert tool.annotations.readOnlyHint
+    assert set(tool.inputSchema["properties"]) == {"since", "limit"}
+    for args in ({"write_drafts": True}, {"workspace": ".."}):
+        with pytest.raises(ValueError, match="Unsupported extract_pitfalls"):
+            await server.call_tool(tool.name, args)
+    preview = await server._tool_manager.get_tool(tool.name).fn(limit=1)
+    assert preview["drafts"][0]["scope"] == ["app.py"]
+    assert preview["written"] == 0 and not (tmp_path / ".repobrain").exists()

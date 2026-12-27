@@ -439,6 +439,7 @@ def _region(text: str, line: int | None, end_line: int | None) -> str:
 _ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _ANCHOR_STRING_RE = re.compile(r"^(?P<file>.+?)(?::(?P<line>\d+)(?:-(?P<end>\d+))?)?$")
+_TEST_ONLY_ANCHORS = "Test-only anchors are excluded. Supply at least one production source file."
 _ANCHOR_INPUT_KEYS = frozenset(
     {"file", "path", "line", "start_line", "end_line", "quote", "excerpt", "symbol", "sha256"}
 )
@@ -552,8 +553,16 @@ def _build_anchors(root: Path, inputs: Sequence[object]) -> list[Anchor]:
     """An explicit test-only selection must never become an unanchored record."""
     anchors = [anchor for raw in inputs if (anchor := _build_anchor(root, raw)) is not None]
     if inputs and not anchors:
-        raise ValueError("Test-only anchors are excluded. Supply at least one production source file.")
+        raise ValueError(_TEST_ONLY_ANCHORS)
     return anchors
+
+
+def _production_anchors(anchors: list[Anchor]) -> list[Anchor]:
+    """Filter legacy anchors before checking drift, without reading test files."""
+    production = [anchor for anchor in anchors if not is_test_path(anchor["file"])]
+    if anchors and not production:
+        raise LivingKnowledgeError(_TEST_ONLY_ANCHORS)
+    return production
 
 
 def _build_anchor(root: Path, raw: object) -> Anchor | None:
@@ -1823,14 +1832,24 @@ def diagnose_living_knowledge(
     pitfalls, decisions, guardrails = stores
     clock_skew = []
     freshness = dict(active=0, needs_review=0, expired=0, graduated=0)
+    anchor_counts = dict(current=0, changed=0, missing=0, unreadable=0)
+    anchor_issues = []
     low_confidence, decayed = [], []
     for store in (pitfalls, decisions):
         for record in store.records:
             try:
+                record["anchors"] = _production_anchors(record["anchors"])
                 view = verify_record_freshness(root, record, now=moment, half_life_days=half_life_days)
             except (OSError, LivingKnowledgeError, RuntimeError) as exc:
                 store.error(f"{record['id']}: {exc}")
                 continue
+            anchor_counts["current"] += len(record["anchors"]) - len(view["drift"])
+            for drift in view["drift"]:
+                anchor_counts[drift["reason"]] += 1
+                anchor_issues.append({
+                    "kind": "pitfall" if store is pitfalls else "decision",
+                    "id": _redact(record["id"]), **_redact_output(drift),
+                })
             future = [key for key in ("created_at", "updated_at", "last_seen_at")
                       if key in record and _timestamp(record[key]) > moment]
             if future:
@@ -1875,7 +1894,8 @@ def diagnose_living_knowledge(
     }
     migration_needed = any(1 in store.versions for store in stores)
     errors = any(info["errors"] for info in files.values())
-    warning = (migration_needed or truncated or clock_skew or low_confidence or decayed or duplicates
+    warning = (freshness["expired"] or freshness["needs_review"] or anchor_issues
+               or migration_needed or truncated or clock_skew or low_confidence or decayed or duplicates
                or any(item["warning"] for item in regex_checks)
                or alignment["legacy_only"] or alignment["structured_only"]
                or (alignment["rules_present"] and not files[RULES_FILENAME]["nonempty"]))
@@ -1883,6 +1903,7 @@ def diagnose_living_knowledge(
         "status": "error" if errors else "warning" if warning else "ok",
         "store_present": any(info["present"] for info in files.values()),
         "schema_version": SCHEMA_VERSION, "migration_needed": migration_needed,
+        "anchor_counts": anchor_counts, "anchor_issues": anchor_issues,
         "files": files, "freshness": freshness, "low_confidence": low_confidence,
         "decayed": decayed, "near_duplicates": duplicates,
         "duplicate_checks_truncated": truncated, "clock_skew": clock_skew,
@@ -2201,6 +2222,67 @@ def record_decision(
     return _record_operation(root, dry_run, record_occurrence)
 
 
+def _refresh_anchors(root: Path, record: dict, moment: datetime) -> None:
+    record["anchors"] = _build_anchors(root, record["anchors"])
+    if record["status"] == "needs_review":
+        record["status"] = "graduated_to_guardrail" if record.get("guardrail") else "active"
+    record["updated_at"] = _updated_stamp(record, moment)
+    if "last_seen_at" in record:
+        record["last_seen_at"] = record["updated_at"]
+
+
+def rebaseline_stale_anchors(
+    workspace: Path | str, *, record_id: str | None = None, all_stale: bool = False,
+    kind: RecordKind | None = None, dry_run: bool = False, now: datetime | None = None,
+) -> dict[str, Any]:
+    """Validate every selected refactor before replacing any store. Skip unchanged records."""
+    if (record_id is not None) == all_stale:
+        raise ValueError("Select exactly one of --id or --all-stale.")
+    if kind not in (None, "pitfall", "decision"):
+        raise ValueError("--kind must be pitfall or decision.")
+    if record_id is not None:
+        _validate_record_id(record_id, "id")
+    root = _workspace_root(workspace)
+    if not root.is_dir():
+        raise ValueError(f"Workspace is not a directory: {root}")
+    moment = _utc_now(now)
+
+    def plan_and_apply():
+        changes = []
+        affected = []
+        found = False
+        for category, filename in (("pitfall", PITFALLS_FILENAME), ("decision", DECISIONS_FILENAME)):
+            if kind and category != kind:
+                continue
+            store = _read_store(root, filename)
+            before = len(changes)
+            for record in store.records:
+                if record_id is not None:
+                    if record["id"] != record_id:
+                        continue
+                    if found:
+                        raise ValueError(f"Ambiguous id {record_id!r}. Specify --kind.")
+                    found = True
+                production = _production_anchors(record["anchors"])
+                drift = verify_record_freshness(root, {**record, "anchors": production}, now=moment)["drift"]
+                if not drift:
+                    continue
+                _refresh_anchors(root, record, moment)
+                changes.append({"id": record["id"], "kind": category, "anchors": drift})
+            if len(changes) > before:
+                _save_records(root, store, dry_run=True)
+                affected.append(store)
+        if record_id is not None and not found:
+            raise ValueError(f"Unknown record id {record_id!r}.")
+        if not dry_run:
+            for store in affected:
+                _save_records(root, store)
+        return {"dry_run": dry_run, "changes": _redact_output(changes),
+                "updated": 0 if dry_run else len(changes)}
+
+    return _record_operation(root, dry_run, plan_and_apply)
+
+
 def rebaseline_anchors(
     workspace: Path | str,
     record_id: str,
@@ -2230,16 +2312,8 @@ def rebaseline_anchors(
         index = next((i for i, r in enumerate(records) if r["id"] == record_id), None)
         if index is None:
             raise KeyError(f"No {kind} with id {record_id!r} in .repobrain/{filename}.")
-        record = dict(records[index])
-        record["anchors"] = _build_anchors(root, record["anchors"])
-        if record["status"] == "needs_review":
-            record["status"] = (
-                "graduated_to_guardrail" if kind == "pitfall" and record.get("guardrail") else "active"
-            )
-        record["updated_at"] = _updated_stamp(record, moment)
-        if kind == "pitfall":
-            record["last_seen_at"] = record["updated_at"]
-        records[index] = record  # type: ignore[assignment]
+        record = records[index]
+        _refresh_anchors(root, record, moment)
         _save_records(root, store)
     view = verify_record_freshness(root, record, now=moment)
     view["source"] = f".repobrain/{filename}"
@@ -2807,4 +2881,3 @@ def format_living_knowledge_for_ask(
             now=now,
         )
     )
-
