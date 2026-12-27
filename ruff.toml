@@ -1,0 +1,6 @@
+# Keep lint suggestions compatible with the minimum runtime in both packages.
+target-version = "py310"
+
+[lint.flake8-bugbear]
+# Typer consumes these declarations as CLI metadata when building commands.
+extend-immutable-calls = ["typer.Option"]

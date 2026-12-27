@@ -21,18 +21,18 @@ from typing import Final
 
 import typer
 from rich.console import Console
-
-from rb_cli.doctor_provider import (
-    check_provider as _check_provider,
-    configuration_source,
-    load_workspace_env as _load_workspace_env,
-    provider_routes,
-)
-from rb_cli.host_adapters import check_host_adapters, plan_init
-from rb_cli.reader import append_to_memory
 from rich.panel import Panel
 from rich.text import Text
 from rich.tree import Tree
+
+from rb_cli.doctor_provider import check_provider as _check_provider
+from rb_cli.doctor_provider import (
+    configuration_source,
+    provider_routes,
+)
+from rb_cli.doctor_provider import load_workspace_env as _load_workspace_env
+from rb_cli.host_adapters import check_host_adapters, plan_init
+from rb_cli.reader import append_to_memory
 
 # Use a group (rich_markup_mode) so subcommands like `rb init` are not
 # flattened into the root command by Typer's single-command optimisation.
@@ -107,6 +107,9 @@ def _run_hub(workspace: Path, *args: str) -> int:
     engine_args[options_end:options_end] = ["--workspace", str(workspace)]
 
     script_path = shutil.which(script_name)
+    if command == "context" and not script_path:
+        # Codex can invoke rb by absolute path with the venv absent from PATH.
+        script_path = shutil.which(script_name, path=str(Path(sys.executable).parent))
     if script_path:
         cmd = [script_path, *engine_args]
         return subprocess.run(cmd, check=False).returncode
@@ -224,7 +227,10 @@ def _active_knowledge_root(workspace: Path) -> Path:
         try:
             from repobrain_engine.config import Settings
             from repobrain_engine.hub.refresh_lifecycle import generation_config
-            from repobrain_engine.hub.versions import select_ask_generation, workspace_head
+            from repobrain_engine.hub.versions import (
+                select_ask_generation,
+                workspace_head,
+            )
 
             head = workspace_head(workspace)
             config = generation_config(Settings(
@@ -807,6 +813,41 @@ def log_mistake_cmd(
         typer.echo("Preview only." if dry_run else f"Recorded {result['id']} in {result['source']}")
 
 
+@app.command("install-hooks")
+def install_hooks_cmd(
+    workspace: str = typer.Option(".", "--workspace", "-w", help="Project root."),
+    git: bool = typer.Option(False, "--git", help="Manage the Git pre-commit check."),
+    claude: bool = typer.Option(False, "--claude", help="Check after Claude Code edits."),
+    codex: bool = typer.Option(False, "--codex", help="Add runner guidance to AGENTS.md."),
+    all_hosts: bool = typer.Option(False, "--all", help="Select all three integrations."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without writing."),
+    uninstall: bool = typer.Option(False, "--uninstall", help="Remove selected managed hooks."),
+    json_output: bool = typer.Option(False, "--json", help="Emit the plan as JSON."),
+) -> None:
+    """Install, update or remove project guardrail integrations."""
+    try:
+        _import_living_knowledge()
+        from rb_cli.hooks import install_hooks
+
+        selected = {"git": git, "claude": claude, "codex": codex}
+        report = install_hooks(
+            Path(workspace).expanduser().resolve(),
+            [name for name, enabled in selected.items() if enabled or all_hosts],
+            uninstall=uninstall, dry_run=dry_run,
+        )
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        _emit_cli_error(str(exc), json_output=json_output, exit_code=1)
+    if json_output:
+        typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+        return
+    if dry_run:
+        typer.echo("Dry run. No files changed.")
+    if report["executable"]:
+        typer.echo(f"Runner  {report['executable']}")
+    for name, change in report["hooks"].items():
+        typer.echo(f"{name}  {change['action']}  {change['path']}")
+
+
 @app.command("diagnose")
 def diagnose_cmd(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
@@ -819,12 +860,21 @@ def diagnose_cmd(
         if not root.is_dir():
             raise ValueError(f"Workspace is not a directory: {root}")
         report = _import_living_knowledge().diagnose_living_knowledge(root)
+        from rb_cli.hooks import enforcement_readiness
+
+        report["enforcement_readiness"] = enforcement_readiness(root)
     except (RuntimeError, ValueError, OSError) as exc:
         _emit_cli_error(str(exc), json_output=json_output, exit_code=1)
     if json_output:
         typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
     else:
         _print_living_diagnosis(report)
+        readiness = report["enforcement_readiness"]
+        typer.echo("Enforcement readiness  " + ", ".join(
+            f"{key}={value}" for key, value in readiness.items() if key != "errors"
+        ))
+        for host, error in readiness.get("errors", {}).items():
+            typer.echo(f"{host}  {error}")
         counts = ", ".join(f"{k}={v}" for k, v in report["anchor_counts"].items())
         typer.echo(f"Anchors  {counts}")
         typer.echo(f"Guardrails checked  {len(report['guardrail_regex_checks'])}")
@@ -975,9 +1025,9 @@ def log_decision_cmd(
     console.print(
         Text.assemble(
             (
-                f"Logged decision {result['id']} "
+                (f"Logged decision {result['id']} "
                 f"(action: {recording['action']}, status: {result['status']}) "
-                f"to {result['source']}{suffix}",
+                f"to {result['source']}{suffix}"),
                 "green",
             )
         ),
@@ -1119,11 +1169,11 @@ def log_pitfall_cmd(
     console.print(
         Text.assemble(
             (
-                f"Logged pitfall {result['id']} "
+                (f"Logged pitfall {result['id']} "
                 f"(action: {recording['action']}, status: {result['status']}, "
                 f"recurrence_count: {result['recurrence_count']}, confidence: {result['confidence']}, "
                 f"promotion: {result['promotion_reason']}) "
-                f"to {result['source']}",
+                f"to {result['source']}"),
                 "green",
             )
         ),
@@ -1142,8 +1192,8 @@ def log_pitfall_cmd(
         console.print(
             Text.assemble(
                 (
-                    f"Graduated to guardrail {guardrail['id']} in "
-                    f".repobrain/guardrails.json ({detail})",
+                    (f"Graduated to guardrail {guardrail['id']} in "
+                    f".repobrain/guardrails.json ({detail})"),
                     "bold yellow",
                 )
             ),
@@ -1209,9 +1259,9 @@ def check_guardrails_cmd(
     console.print(
         Text.assemble(
             (
-                f"{result['status']}: {len(violations)} violation(s) across "
+                (f"{result['status']}: {len(violations)} violation(s) across "
                 f"{result['checked_files']} file(s) "
-                f"({result['checked_guardrails']} guardrail(s))",
+                f"({result['checked_guardrails']} guardrail(s))"),
                 style,
             )
         ),
@@ -1244,10 +1294,11 @@ def clean_cmd(
     """Clean temporary logs/caches. Persisted .repobrain/memory/ is preserved."""
     workspace_path = Path(workspace).expanduser().resolve()
 
-    if not force:
-        if not typer.confirm(f"Are you sure you want to clean temporary logs in {workspace_path}?"):
-            console.print("[dim]Aborted clean.[/dim]")
-            raise typer.Exit()
+    if not force and not typer.confirm(
+        f"Are you sure you want to clean temporary logs in {workspace_path}?"
+    ):
+        console.print("[dim]Aborted clean.[/dim]")
+        raise typer.Exit()
 
     cleaned_count = 0
     failed_items: list[tuple[Path, OSError]] = []
