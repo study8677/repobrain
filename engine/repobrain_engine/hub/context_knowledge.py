@@ -263,8 +263,9 @@ def add_test_locations(checkouts: dict[str, Checkout], items: list[dict]) -> Non
             if text is None:
                 continue
             calls = _python_test_calls(text, remaining)
+            if calls and path not in repo.matches:
+                repo.matches[path] = text.splitlines()
             for symbol, line in calls.items():
-                repo.matches.setdefault(path, text.splitlines())
                 row = source_item(repo, path, max(1, line - 2), line + 1, "test")
                 row["symbol"] = symbol
                 items.append(row)
