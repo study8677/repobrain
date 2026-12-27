@@ -5,6 +5,9 @@
 - Limit `get_context` and `rb-context` to three recurring pitfalls across all
   repositories. Pitfalls seen once stay stored but no longer take their place;
   authorized guardrails and freshness warnings are not limited (#491).
+- Apply a literal Flask `Blueprint(url_prefix=...)` to the routes of that
+  blueprint in `rb-context`, as `APIRouter(prefix=...)` already does. Routes of
+  a blueprint with a dynamic `url_prefix` are left out.
 - Rank a definition above calls that share a line with another declaration, such
   as `const result = computeTotal(order)`. Only the declared name gets the
   definition bonus (#461).
