@@ -109,7 +109,7 @@ def _field(tokens: list[str], *keys: str, computed_keys: bool = False) -> str | 
     """Inspect outer arguments or a flat options object, never nested payloads.
 
     None means absent. Empty string means dynamic or conflicting.
-    Computed keys are only interpreted for JavaScript fetch options.
+    Computed keys are only interpreted for JavaScript request options.
     """
     if tokens[:1] == ["{"] and tokens[-1:] == ["}"]:
         tokens = tokens[1:-1]
@@ -138,8 +138,14 @@ def _field(tokens: list[str], *keys: str, computed_keys: bool = False) -> str | 
             depth += 1
         elif t in (")", "]", "}"):
             depth -= 1
+            if computed_keys and depth < 0:
+                return ""  # The argument was an expression, not a single object.
         if depth or i and tokens[i - 1] != ",":
             continue
+        if computed_keys and (
+            "\\" in t or i + 1 < len(tokens) and tokens[i + 1] not in (":", ",")
+        ):
+            return ""  # An accessor, spread or escaped key may override the field.
         if (
             tokens[i : i + 3] == [".", ".", "."]
             or t == "*"
@@ -152,7 +158,7 @@ def _field(tokens: list[str], *keys: str, computed_keys: bool = False) -> str | 
             return ""
         j = i + 2
         if j < len(tokens) and tokens[j] in ("[", "{"):
-            if tokens[j + 2 : j + 3] not in (["]"], ["}"]):
+            if computed_keys or tokens[j + 2 : j + 3] not in (["]"], ["}"]):
                 return ""
             j += 1
         if j + 1 < len(tokens) and tokens[j + 1] not in (",", "}", "]"):
@@ -379,9 +385,9 @@ def _class_body(tokens: list[str], pairs: dict[int, int], pos: int) -> int | Non
     return None
 
 
-def _python_url(args: list[list[str]], index: int) -> str:
-    """Return a client URL given at `index` or as `url=`, but never as both."""
-    named = [arg[2:] for arg in args if arg[:2] == ["url", "="]]
+def _python_url(args: list[list[str]], index: int, *keys: str) -> str:
+    """Accept a literal URL either positionally or by one unambiguous keyword."""
+    named = [arg[2:] for arg in args if arg[1:2] == ["="] and arg[0] in keys]
     if not named:
         return _literal(args[index])
     positional = [arg for arg in args if arg[1:2] != ["="] and arg[:2] != ["*", "*"]]
@@ -397,7 +403,7 @@ def _http(
     args: list[list[str]],
     body: list[str],
     prefix: str | None,
-    python: bool,
+    ext: str,
 ) -> tuple[str, str, str] | None:
     method = name.upper()
     owner = receiver.lower()
@@ -416,7 +422,10 @@ def _http(
         role = "server"
         verbs = _field(body, "methods")
         method = (verbs if verbs is not None else "GET").upper()
-        url = url or _field(body, "path") or ""
+        if ext == ".py":
+            url = _python_url(args, 0, "path", "rule")
+        else:
+            url = url or _field(body, "path") or ""
     elif name.endswith("Mapping") and decorated:
         role, method = "server", name[:-7].upper()
         named = _field(body, "value", "path") if not url else None
@@ -438,6 +447,24 @@ def _http(
     elif name == "HandleFunc" and " " in url:
         role = "server"
         method, url = url.split(" ", 1)
+    elif name == "axios" and ext in _JS_EXTS:
+        # axios(config) and axios(url[, config]) default only an absent method.
+        if url and len(args) == 1:
+            method = "GET"
+        else:
+            options = args[-1]
+            if (
+                len(args) != (2 if url else 1)
+                or options[:1] != ["{"]
+                or options[-1:] != ["}"]
+            ):
+                return None
+            named = _field(options, "url", computed_keys=True)
+            if url and named is not None:
+                return None
+            url = url or named or ""
+            explicit = _field(options, "method", computed_keys=True)
+            method = (explicit if explicit is not None else "GET").upper()
     elif name == "axios" or name == "request" and not url:
         method = (_field(body, "method") or "").upper()
         url = _field(body, "url") or ""
@@ -446,7 +473,9 @@ def _http(
         if len(args) < offset + 2:
             return None
         method = _literal(args[offset]).upper()
-        url = _python_url(args, 1) if python else _literal(args[offset + 1])
+        if ext == ".go" and receiver == "http" and name != "request" and args[offset] in (['""'], ['``']):
+            method = "GET"
+        url = _python_url(args, 1, "url") if ext == ".py" else _literal(args[offset + 1])
     elif method in _VERBS:
         if decorated or owner in {
             "app",
@@ -471,8 +500,8 @@ def _http(
             "session",
         }:
             return None
-        elif python:
-            url = _python_url(args, 0)
+        elif ext == ".py":
+            url = _python_url(args, 0, "url")
     else:
         return None
     if role == "server" and prefix is None:
@@ -768,7 +797,7 @@ def extract_relations(path: str, text: str) -> list[dict]:
             details = _event(name, receiver, args, body)
         else:
             prefix = class_prefix if i < class_end else prefixes.get(receiver, "")
-            details = _http(name, receiver, decorated, args, body, prefix, ext == ".py")
+            details = _http(name, receiver, decorated, args, body, prefix, ext)
         if not details:
             continue
         role, key, scope = details

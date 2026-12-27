@@ -399,6 +399,75 @@ def test_url_keyword_is_never_guessed(path, text):
     assert extract_relations(path, text) == []
 
 
+@pytest.mark.parametrize("route", ["'/orders'", "path='/orders'", "rule='/orders'"])
+def test_flask_literal_route_links_to_client(route):
+    records = [
+        *_rows("web", "orders.ts", "axios.post('/orders', data)"),
+        *_rows("api", "orders.py", f"@app.route({route}, methods=['POST'])\ndef create(): pass"),
+    ]
+    assert (records[1]["key"], records[1]["symbol"]) == ("POST /orders", "create")
+    [edge] = link_relations(records)
+    assert (edge["source"], edge["target"]) == (0, 1)
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        "rule=endpoint",
+        "rule='/orders' + suffix",
+        "rule=['/orders']",
+        "'/orders', rule='/other'",
+        "endpoint, rule='/orders'",
+        "rule='/orders', path='/other'",
+        "rule=endpoint, path='/other'",
+        "rule='/orders', rule='/other'",
+        "rule='/orders', **options",
+    ],
+)
+def test_flask_route_rejects_dynamic_or_conflicting_rules(route):
+    assert extract_relations("app.py", f"@app.route({route})\ndef create(): pass") == []
+
+
+@pytest.mark.parametrize(
+    ("path", "call", "method"),
+    [
+        ("client.go", 'http.NewRequest("", "https://example.org/orders", nil)', "GET"),
+        ("client.go", 'http.NewRequestWithContext(ctx, "", "https://example.org/orders", nil)', "GET"),
+        ("client.go", 'http.NewRequest("POST", "https://example.org/orders", nil)', "POST"),
+        ("client.js", "axios({url:'https://example.org/orders'})", "GET"),
+        ("client.js", "axios('https://example.org/orders')", "GET"),
+        ("client.ts", "axios('https://example.org/orders', {params: {method: 'PUT'}})", "GET"),
+        ("client.ts", "axios('https://example.org/orders', {method: 'patch'})", "PATCH"),
+        ("client.ts", "axios({url:'https://example.org/orders', ['method']: 'DELETE'})", "DELETE"),
+    ],
+)
+def test_http_constructor_defaults_and_explicit_verbs(path, call, method):
+    [row] = extract_relations(path, call)
+    assert (row["role"], row["key"], row["scope"]) == ("client", f"{method} /orders", "example.org")
+
+
+@pytest.mark.parametrize(
+    ("path", "call"),
+    [
+        ("client.go", 'http.NewRequest(method, "/orders", nil)'),
+        ("client.go", 'http.NewRequestWithContext(ctx, "" + verb, "/orders", nil)'),
+        ("client.go", 'http.NewRequest("", "/orders" + suffix, nil)'),
+        ("client.ts", "axios(url)"),
+        ("client.ts", "axios('/orders', options)"),
+        ("client.ts", "axios('/orders', {url: '/other'})"),
+        ("client.ts", "axios({url: '/orders', method})"),
+        ("client.ts", "axios({url: '/orders', method: verb})"),
+        ("client.ts", "axios({url: '/orders', method: 'POST', method: 'GET'})"),
+        ("client.ts", "axios({url: '/orders', ...options})"),
+        ("client.ts", "axios({url: '/orders', [key]: 'POST'})"),
+        ("client.ts", "axios({url: '/orders', get method() { return 'POST' }})"),
+        ("client.ts", "axios({url: '/orders'} || {})"),
+    ],
+)
+def test_http_constructor_never_guesses_dynamic_options(path, call):
+    assert extract_relations(path, call) == []
+
+
 @pytest.mark.parametrize("field_name", ["parcel", "package"])
 def test_proto_message_field_named_package_preserves_rpc_relations(field_name):
     proto = f"""syntax = "proto3";

@@ -171,3 +171,19 @@ def test_context_index_reextracts_rpc_clients_and_packages_from_v11(tmp_path):
     rebuilt = context_index.build_context_index(tmp_path, hashes, previous)
     assert rebuilt["version"] > 11
     assert rebuilt == context_index.build_context_index(tmp_path, hashes, None)
+
+
+def test_context_index_reextracts_missing_http_contracts_from_v12(tmp_path):
+    sources = {
+        "app.py": "@app.route(rule='/orders')\ndef orders(): pass",
+        "client.go": 'http.NewRequest("", "/orders", nil)',
+        "web.js": "axios('/orders')\naxios({url:'/orders'})",
+    }
+    for path, source in sources.items():
+        atomic_write_text(tmp_path / path, source)
+    hashes = dict.fromkeys(sources, "unchanged")
+    previous = {"file_hashes": hashes, "context_index": {"version": 12, "records": {}}}
+    rebuilt = context_index.build_context_index(tmp_path, hashes, previous)
+    assert rebuilt["records"].keys() == sources.keys()
+    assert [r["key"] for r in rebuilt["records"]["web.js"]] == ["GET /orders", "GET /orders"]
+    assert rebuilt == context_index.build_context_index(tmp_path, hashes, None)
