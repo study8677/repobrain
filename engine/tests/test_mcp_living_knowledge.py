@@ -295,3 +295,21 @@ async def test_stdio_diagnosis_annotations_and_write_previews(tmp_path, monkeypa
         assert not response.isError and response.structuredContent["status"] == "error"
         assert response.structuredContent["files"]["pitfalls.jsonl"]["errors"][0]["line"] == 1
         assert not (ws / ".repobrain/living_knowledge.lock").exists()
+
+
+@pytest.mark.asyncio
+async def test_rebaseline_requires_explicit_apply(tmp_path, monkeypatch):
+    from repobrain_engine.hub import living_knowledge as lk
+
+    server = _build_server(tmp_path, monkeypatch)
+    tool = server._tool_manager.get_tool("rebaseline_anchors").fn
+    atomic_write_text(tmp_path / "jobs.py", "run()")
+    lk.record_decision(tmp_path, decision_id="job", decision="Schedule", rationale="IO",
+                       anchors=["jobs.py"])
+    atomic_write_text(tmp_path / "jobs.py", "run(2)")
+    assert (await tool(record_id="job"))["dry_run"]
+    assert lk.load_decisions(tmp_path)[0]["is_drifted"]
+    with pytest.raises(ValueError, match="Unsupported rebaseline_anchors"):
+        await server.call_tool("rebaseline_anchors", {"workspace": ".."})
+    assert (await tool(all_stale=True, dry_run=False))["updated"] == 1
+    assert lk.load_decisions(tmp_path)[0]["is_fresh"]

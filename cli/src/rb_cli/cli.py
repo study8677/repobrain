@@ -596,6 +596,11 @@ def _doctor_living(workspace: Path, engine_ok: bool) -> bool:
     except (RuntimeError, OSError, ValueError) as exc:
         _doctor_print(f"✗ Living knowledge: {_redact_cli_error(str(exc))}")
         return True
+    _print_living_diagnosis(report)
+    return bool(problems) or report["status"] == "error"
+
+
+def _print_living_diagnosis(report: dict) -> None:
     status = report["status"]
     prefix = {"ok": "✓", "warning": "⚠", "error": "✗"}[status]
     presence = "present" if report["store_present"] else "absent"
@@ -626,7 +631,6 @@ def _doctor_living(workspace: Path, engine_ok: bool) -> bool:
         _doctor_print(f"Legacy alignment: rules.md present={legacy['rules_present']}, "
                       f"decisions/log.md matched={legacy['matched']}, "
                       f"legacy only={len(legacy['legacy_only'])}, structured only={len(legacy['structured_only'])}")
-    return bool(problems) or status == "error"
 
 
 @app.command("doctor")
@@ -741,6 +745,59 @@ def _split_csv_options(values: list[str] | None) -> list[str]:
             if cleaned and cleaned not in items:
                 items.append(cleaned)
     return items
+
+
+@app.command("diagnose")
+def diagnose_cmd(
+    workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
+    strict: bool = typer.Option(False, "--strict", help="Exit 1 for warnings or errors."),
+    json_output: bool = typer.Option(False, "--json", help="Emit the complete health report."),
+) -> None:
+    """Inspect living knowledge, source anchors and guardrails without writing."""
+    try:
+        root = Path(workspace).expanduser().resolve()
+        if not root.is_dir():
+            raise ValueError(f"Workspace is not a directory: {root}")
+        report = _import_living_knowledge().diagnose_living_knowledge(root)
+    except (RuntimeError, ValueError, OSError) as exc:
+        _emit_cli_error(str(exc), json_output=json_output, exit_code=1)
+    if json_output:
+        typer.echo(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        _print_living_diagnosis(report)
+        counts = ", ".join(f"{k}={v}" for k, v in report["anchor_counts"].items())
+        typer.echo(f"Anchors  {counts}")
+        typer.echo(f"Guardrails checked  {len(report['guardrail_regex_checks'])}")
+        for issue in report["anchor_issues"]:
+            typer.echo(f"{issue['kind']} {issue['id']}  {issue['detail']}")
+    if strict and report["status"] != "ok":
+        raise typer.Exit(code=1)
+
+
+@app.command("rebaseline")
+def rebaseline_cmd(
+    workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
+    record_id: str | None = typer.Option(None, "--id", help="Pitfall or decision identifier."),
+    all_stale: bool = typer.Option(False, "--all-stale", help="Select every drifted record."),
+    kind: str | None = typer.Option(None, "--kind", help="Limit to pitfall or decision."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Validate and preview without writing."),
+    json_output: bool = typer.Option(False, "--json", help="Include old and new SHA-256 digests."),
+) -> None:
+    """Accept reviewed refactors for --id or --all-stale after checking anchor spans."""
+    try:
+        result = _import_living_knowledge().rebaseline_stale_anchors(
+            workspace, record_id=record_id, all_stale=all_stale, kind=kind, dry_run=dry_run,
+        )
+    except (RuntimeError, ValueError, OSError) as exc:
+        _emit_cli_error(str(exc), json_output=json_output, exit_code=1)
+    if json_output:
+        typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        action = "Would update" if dry_run else "Updated"
+        typer.echo(f"{action} {len(result['changes'])} record(s)")
+        for change in result["changes"]:
+            for anchor in change["anchors"]:
+                typer.echo(f"{change['kind']} {change['id']}  {anchor['detail']}")
 
 
 @app.command("migrate")
