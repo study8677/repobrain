@@ -334,7 +334,7 @@ def _build_ask_context(workspace: Path, question: str = "") -> str:
     """Collect project context for Q&A with structure-first priority."""
     live_context = current_working_context().prompt
     context_parts: list[str] = [live_context] if live_context else []
-    max_chars = int(os.environ.get("RB_ASK_CONTEXT_MAX_CHARS", "30000"))
+    remaining = int(os.environ.get("RB_ASK_CONTEXT_MAX_CHARS", "30000")) - len(live_context or "")
 
     prioritized_sources = [
         (knowledge_root(workspace) / "structure.md", ".repobrain/structure.md"),
@@ -379,9 +379,10 @@ def _build_ask_context(workspace: Path, question: str = "") -> str:
     for path, label in prioritized_sources:
         rendered = _read_context_file(path, label)
         if rendered:
-            if sum(len(p) for p in context_parts) + len(rendered) > max_chars:
+            if len(rendered) > remaining:
                 break
             context_parts.append(rendered)
+            remaining -= len(rendered)
 
     memory_dir = control_root(workspace) / "memory"
     if memory_dir.exists():
@@ -391,9 +392,10 @@ def _build_ask_context(workspace: Path, question: str = "") -> str:
                 f".repobrain/memory/{memory_file.name}",
             )
             if rendered:
-                if sum(len(p) for p in context_parts) + len(rendered) > max_chars:
+                if len(rendered) > remaining:
                     break
                 context_parts.append(rendered)
+                remaining -= len(rendered)
 
     return "\n\n".join(context_parts) if context_parts else "(no context available)"
 
