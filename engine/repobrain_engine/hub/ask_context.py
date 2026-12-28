@@ -578,10 +578,13 @@ def _fit_context_sources(sources: list[tuple[str, str]], budget: int) -> list[st
 
 
 # A media term, or its plural, must end a word: "immediately", "intermediate" and
-# "mediator" contain "media" (#499), while "multimedia" and "images" ask for media.
-# The term matches in any case, the word end only in lower case, so "ImageLoader",
-# "image_loader" and "项目里的image资源" still ask for media.
-_MEDIA_QUESTION = re.compile(r"(?i:media|image|video)s?(?![a-z])")
+# "mediator" contain "media" (#499), in any case, while "multimedia" and "images"
+# ask for media. A word ends before anything but an ASCII letter, or where a
+# camelCase name turns upper case, so "ImageLoader", "image_loader" and
+# "项目里的image资源" still ask for media and "MEDIATOR" does not.
+_MEDIA_QUESTION = re.compile(
+    r"(?i:media|image|video)(?i:s)?(?:(?![A-Za-z])|(?<=[a-z])(?=[A-Z]))"
+)
 
 
 def _build_ask_context(

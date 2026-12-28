@@ -31,6 +31,11 @@ def _kept(workspace: Path, question: str) -> str:
     "What does the intermediate layer do?",
     "Where is the Mediator class?",
     "How does request mediation work?",
+    "WHICH MODULE RUNS IMMEDIATELY AFTER STARTUP?",
+    "What does the INTERMEDIATE layer do?",
+    "Where is the MEDIATOR class?",
+    "How does request MEDIATION work?",
+    "What does the InterMediate layer do?",
     "Where does startup happen?",
 ])
 def test_words_that_only_contain_media_keep_normal_priority(two_sources, question):
