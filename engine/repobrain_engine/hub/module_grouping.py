@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from repobrain_engine.hub._constants import SOURCE_CODE_EXTS
+from repobrain_engine.hub._source_paths import is_test_path
 from repobrain_engine.hub._utils import scan_file_allowed
 from repobrain_engine.hub.language_adapters import FileSemantics
 from repobrain_engine.hub.semantic_index import analyze_source_file
@@ -80,7 +81,7 @@ _MAX_FILE_TOKENS = 50_000
 
 #: Token discount factors by file category.
 CATEGORY_WEIGHTS: dict[str, float] = {
-    "test": 0.3,
+    "test": 0.0,
     "glue": 0.5,
     "config": 0.5,
     "interface": 1.0,
@@ -239,16 +240,8 @@ def _classify_file(
     Uses semantic adapter output and filename heuristics — no AST parsing.
     """
     name = fpath.stem.lower()
-    fname = fpath.name.lower()
 
-    # Test files
-    if semantics and semantics.is_test_file:
-        return "test"
-    if (name.startswith("test_") or name.endswith("_test")
-            or any(part.lower() in {"test", "tests"} for part in fpath.parts[:-1])
-            or fname.endswith(".test.ts") or fname.endswith(".test.tsx")
-            or fname.endswith(".spec.ts") or fname.endswith(".spec.tsx")
-            or fname.endswith("_test.go")):
+    if (semantics and semantics.is_test_file) or is_test_path(fpath):
         return "test"
 
     # Glue files (language-specific index/init files)
@@ -367,26 +360,18 @@ def group_files(
     Returns:
         List of FileGroups ready for sub-agent assignment.
     """
+    # Tests stay in local inventory, outside every doc and fact prompt.
+    files = [f for f in files if f.category != "test"]
     if not files:
         return []
 
-    # Separate test files — they always get their own group
-    test_files = [f for f in files if f.category == "test"]
-    non_test_files = [f for f in files if f.category != "test"]
-
-    # If non-test files fit in one group, keep them together, but still route
-    # tests through chunking. Large all-test modules can otherwise produce a
-    # single agent instruction string that exceeds provider limits.
-    total_eff = sum(f.effective_tokens for f in non_test_files)
-    if total_eff <= token_budget and len(non_test_files) <= MAX_FILES_PER_GROUP:
-        groups = [_make_group("main", non_test_files)] if non_test_files else []
-        if test_files:
-            groups.extend(_chunk_files("tests", test_files, token_budget))
-        return _dedupe_group_names(groups)
+    total_eff = sum(f.effective_tokens for f in files)
+    if total_eff <= token_budget and len(files) <= MAX_FILES_PER_GROUP:
+        return [_make_group("main", files)]
 
     # Signal 1: Import graph connected components
-    dep_graph = build_file_dependency_graph(non_test_files, workspace)
-    components = _find_connected_components(dep_graph, non_test_files)
+    dep_graph = build_file_dependency_graph(files, workspace)
+    components = _find_connected_components(dep_graph, files)
 
     # Signal 2+3: Merge orphan files by directory + prefix
     groups = _merge_by_directory_and_prefix(components, token_budget)
@@ -402,12 +387,6 @@ def group_files(
 
     # Merge tiny groups (< 3K effective tokens) with neighbors
     final_groups = _merge_tiny_groups(final_groups, token_budget)
-
-    # Add test group
-    if test_files:
-        # Split tests into budget-sized chunks if needed
-        test_groups = _chunk_files("tests", test_files, token_budget)
-        final_groups.extend(test_groups)
 
     return _dedupe_group_names(final_groups)
 

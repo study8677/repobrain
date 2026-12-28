@@ -14,11 +14,11 @@ import os
 import shutil
 import tempfile
 import uuid
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator
 
 logger = logging.getLogger(__name__)
 
@@ -38,14 +38,18 @@ _knowledge_root_override: ContextVar[Path | None] = ContextVar(
 )
 
 
-def atomic_write_text(path: Path, content: str) -> None:
+def atomic_write_text(
+    path: Path, content: str, *, newline: str | None = None, mode: int | None = None,
+) -> None:
     """Persist an artifact completely before exposing its completion marker."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as handle:
             handle.write(content)
             handle.flush()
+            if mode is not None:
+                os.chmod(temporary, mode)
             os.fsync(handle.fileno())
         os.replace(temporary, path)
     finally:

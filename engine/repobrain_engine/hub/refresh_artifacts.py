@@ -13,6 +13,7 @@ from repobrain_engine.hub._constants import (
 from repobrain_engine.hub.contracts import ModuleRegistryEntry, RefreshStatus
 from repobrain_engine.hub.storage import atomic_write_text, knowledge_root
 
+from ._source_paths import is_test_path
 from ._utils import redact_secrets
 
 
@@ -152,9 +153,10 @@ def _format_scan_report(report) -> str:
     if report.readme_snippet:
         lines.append(f"\nREADME excerpt:\n{report.readme_snippet}")
 
-    if report.scanned_file_samples:
+    samples = [rel for rel in report.scanned_file_samples if not is_test_path(rel)]
+    if samples:
         lines.append("\nScanned file samples:")
-        for rel in report.scanned_file_samples[:30]:
+        for rel in samples[:30]:
             lines.append(f"  - {rel}")
 
     if report.config_contents:
@@ -165,6 +167,8 @@ def _format_scan_report(report) -> str:
     if report.entry_points:
         lines.append("\n--- Entry point files (first lines) ---")
         for name, content in report.entry_points.items():
+            if is_test_path(name):
+                continue
             lines.append(f"\n### {name}\n```\n{content}\n```")
 
     if report.git_summary:
@@ -305,6 +309,7 @@ def _list_module_files(mod_path: Path) -> str:
                 f.is_file()
                 and f.suffix.lower() in SOURCE_CODE_EXTS
                 and "__pycache__" not in str(f)
+                and not is_test_path(f.relative_to(mod_path))
             ):
                 files.append(f"- {f.relative_to(mod_path)}")
     except OSError:

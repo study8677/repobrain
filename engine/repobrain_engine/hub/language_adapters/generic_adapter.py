@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from repobrain_engine.hub._constants import LANG_MAP
+from repobrain_engine.hub._source_paths import is_test_path
 from repobrain_engine.hub.language_adapters.base import FileSemantics
 
 
@@ -48,7 +49,7 @@ class GenericLanguageAdapter:
             imports=[],
             symbols=[],
             entrypoints=[],
-            is_test_file=self._is_test_file(abs_path.name),
+            is_test_file=is_test_path(rel_path),
             test_targets=[],
             signature_summary=signature_summary,
         )
@@ -64,14 +65,3 @@ class GenericLanguageAdapter:
         preview = "\n".join(lines[:20])
         header = f"# Summary from {rel_path}\n# language: {language}\n"
         return f"{header}\n{preview}".strip()
-
-    def _is_test_file(self, filename: str) -> bool:
-        """Detect likely test files for unsupported languages."""
-        lower = filename.lower()
-        return (
-            lower.startswith("test_")
-            or lower.endswith("_test")
-            or ".test." in lower
-            or ".spec." in lower
-        )
-
