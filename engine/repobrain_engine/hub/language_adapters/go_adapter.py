@@ -6,6 +6,8 @@ from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path
 
+import regex
+
 from repobrain_engine.hub._source_paths import is_test_path
 from repobrain_engine.hub.language_adapters.base import FileSemantics, SymbolDef
 
@@ -14,7 +16,20 @@ _PACKAGE_RE = re.compile(
     r"^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?://[^\n]*)?$",
     re.MULTILINE,
 )
-_IMPORT_SINGLE_RE = re.compile(r'^\s*import\s+(?:[A-Za-z_][A-Za-z0-9_]*\s+)?(?:"([^"]+)")', re.MULTILINE)
+# The module path in go.mod: bare or quoted, and without a trailing comment.
+_GO_MOD_MODULE_RE = re.compile(
+    r"""^\s*module\s+(?:"(?P<quoted>[^"]+)"|`(?P<raw>[^`]+)`|(?P<bare>(?:(?!//)[^\s"`])+))"""
+)
+# A numeric escape in a "quoted" path. Valid module paths are ASCII without
+# backslashes or control characters, so no other escape can appear in one.
+_GO_ASCII_ESCAPE_RE = re.compile(
+    r"\\(?:(?:x|u00|U000000)(?P<hex>[0-7][0-9A-Fa-f])|(?P<octal>[01][0-7]{2}))"
+)
+_IMPORT_SINGLE_RE = re.compile(r"^\s*import\s+")
+# Go identifiers start with a Unicode letter or underscore and may then include decimal digits.
+_IMPORT_SPEC_RE = regex.compile(
+    r'^\s*(?:(?:[\p{L}_][\p{L}\p{Nd}_]*|\.)\s+)?(?:"([^"]+)"|`([^`]+)`)'
+)
 _IMPORT_BLOCK_START_RE = re.compile(r"^\s*import\s*\(\s*(?://.*)?$")
 _IMPORT_BLOCK_END_RE = re.compile(r"^\s*\)\s*(?://.*)?$")
 _FUNC_RE = re.compile(
@@ -100,30 +115,34 @@ class GoLanguageAdapter:
 
     def _extract_imports(self, content: str) -> list[str]:
         """Extract imported package paths from single and block imports."""
+
+        # A multiline raw string or comment can itself contain an import declaration.
+        def mask_non_imports(match: re.Match[str]) -> str:
+            token = match.group()
+            if token.startswith("/") or "\n" in token:
+                return " " + "\n" * token.count("\n")
+            return token
+
         imports: list[str] = []
-        lines = content.splitlines()
+        lines = _GO_TOKEN_RE.sub(mask_non_imports, content).splitlines()
         in_block = False
         for line in lines:
             if in_block:
-                stripped = line.strip()
-                if _IMPORT_BLOCK_END_RE.match(stripped):
+                if _IMPORT_BLOCK_END_RE.match(line):
                     in_block = False
                     continue
-                if not stripped or stripped.startswith("//"):
-                    continue
-                match = re.search(r'"([^"]+)"', stripped)
-                if match:
-                    imports.append(match.group(1))
-                continue
-
-            block_match = _IMPORT_BLOCK_START_RE.match(line)
-            if block_match:
+            elif _IMPORT_BLOCK_START_RE.match(line):
                 in_block = True
                 continue
+            else:
+                single = _IMPORT_SINGLE_RE.match(line)
+                if not single:
+                    continue
+                line = line[single.end():]
 
-            single_match = _IMPORT_SINGLE_RE.match(line)
-            if single_match:
-                imports.append(single_match.group(1))
+            match = _IMPORT_SPEC_RE.match(line)
+            if match:
+                imports.append(match.group(1) or match.group(2))
 
         return self._dedupe(imports)
 
@@ -390,14 +409,23 @@ class GoLanguageAdapter:
             if go_mod.is_file():
                 try:
                     for line in go_mod.read_text(encoding="utf-8").splitlines():
-                        stripped = line.strip()
-                        if stripped.startswith("module "):
-                            return stripped.split(None, 1)[1].strip(), current
+                        match = _GO_MOD_MODULE_RE.match(line)
+                        if match:
+                            if match["quoted"]:
+                                return self._decode_ascii_escapes(match["quoted"]), current
+                            return match["raw"] or match["bare"], current
                 except OSError:
                     return None, None
             if current == workspace_resolved or current.parent == current:
                 return None, None
             current = current.parent
+
+    def _decode_ascii_escapes(self, text: str) -> str:
+        """Decode the numeric ASCII escapes of an interpreted Go string."""
+        return _GO_ASCII_ESCAPE_RE.sub(
+            lambda match: chr(int(match["hex"], 16) if match["hex"] else int(match["octal"], 8)),
+            text,
+        )
 
     def _normalize_spaces(self, text: str) -> str:
         """Normalize whitespace for declaration parsing."""
