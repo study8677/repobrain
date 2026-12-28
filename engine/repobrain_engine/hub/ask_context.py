@@ -577,6 +577,13 @@ def _fit_context_sources(sources: list[tuple[str, str]], budget: int) -> list[st
     return [fitted[index] for index in sorted(fitted)]
 
 
+# A media term, or its plural, must end a word: "immediately", "intermediate" and
+# "mediator" contain "media" (#499), while "multimedia" and "images" ask for media.
+# The term matches in any case, the word end only in lower case, so "ImageLoader",
+# "image_loader" and "项目里的image资源" still ask for media.
+_MEDIA_QUESTION = re.compile(r"(?i:media|image|video)s?(?![a-z])")
+
+
 def _build_ask_context(
     workspace: Path,
     question: str = "",
@@ -616,9 +623,6 @@ def _build_ask_context(
     if question:
         q_lower = question.lower()
         boost_keywords = {
-            "media": "media_manifest",
-            "image": "media_manifest",
-            "video": "media_manifest",
             "data": "data_overview",
             "csv": "data_overview",
             "json": "data_overview",
@@ -630,6 +634,8 @@ def _build_ask_context(
         for kw, label_fragment in boost_keywords.items():
             if kw in q_lower:
                 boosted.add(label_fragment)
+        if _MEDIA_QUESTION.search(question):
+            boosted.add("media_manifest")
         if boosted:
             top: list[tuple[Path, str]] = []
             rest: list[tuple[Path, str]] = []
