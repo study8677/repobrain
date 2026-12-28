@@ -90,6 +90,24 @@ def test_search_with_git_grep_leading_dash_queries(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
+def test_git_backed_tools_keep_non_ascii_paths(tmp_path: Path, monkeypatch) -> None:
+    from repobrain_engine.hub.scanner import extract_git_insights
+
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.email", "test@example.com")
+    _git(tmp_path, "config", "user.name", "Test User")
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "说明.md").write_text("needle\n", encoding="utf-8")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "add guide")
+    monkeypatch.setattr(ask_tools, "_search_with_rg", lambda *args, **kwargs: None)
+
+    assert "\ndocs/说明.md:1:" in _make_tools(tmp_path)["search_code"]("needle")
+    assert "+++ b/docs/说明.md" in create_git_tools(tmp_path)["git_diff"]("HEAD")
+    assert "- docs/说明.md" in extract_git_insights(tmp_path)
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
 def test_search_code_leading_dash_queries_via_git_grep_fallback(
     tmp_path: Path, monkeypatch
 ) -> None:
