@@ -11,8 +11,8 @@ from pathlib import Path
 from typing import Any
 
 from ._utils import redact_secrets
-from .context_index import Checkout, matching_paths, read_source
 from .context_evidence import EvidenceSet, source_item
+from .context_index import Checkout, matching_paths, read_source
 from .contracts import GroupFactsDocument, ModuleClaim
 from .fact_extraction import is_test_source
 from .living_knowledge import (
@@ -25,7 +25,11 @@ from .living_knowledge import (
     _read_snapshot,
     _safe_control_path,
     query_living_knowledge,
+    select_recurring_pitfalls,
 )
+
+# Ordinary recurring pitfalls surfaced across all repositories of one request.
+MAX_CONTEXT_PITFALLS = 3
 
 
 @dataclass(frozen=True)
@@ -103,7 +107,7 @@ def _group_matches(
 ) -> list[Match]:
     expected = repo.snapshot["groups"][group_id]
     if not isinstance(saved, dict) or not isinstance(expected, dict):
-        raise ValueError("Invalid group.")
+        raise TypeError("Invalid group.")
     inputs = saved.get("inputs")
     if not isinstance(inputs, dict) or set(inputs) != {
         name.removeprefix("[summary] ") for name in expected["files"]
@@ -367,7 +371,7 @@ def living_knowledge_fingerprint_parts(roots: Iterable[Path]) -> list[tuple[str,
         if resolved in seen:
             continue
         seen.add(resolved)
-        parts.extend(_read_snapshot(resolved, lambda: _fingerprints(resolved)))
+        parts.extend(_read_snapshot(resolved, lambda resolved=resolved: _fingerprints(resolved)))
     return parts
 
 
@@ -425,8 +429,7 @@ def _module_variants(path: str) -> list[str]:
         if stem.endswith(suffix):
             stem = stem[: -len(suffix)]
             break
-    if stem.endswith("/__init__"):
-        stem = stem[: -len("/__init__")]
+    stem = stem.removesuffix("/__init__")
     parts = [p for p in stem.split("/") if p]
     if len(parts) < 2:
         return []
@@ -458,7 +461,7 @@ def _status_rank(record: Mapping[str, Any]) -> int:
     status = record.get("status")
     if status == "graduated_to_guardrail":
         return 0
-    if status == "active":
+    if status in ("active", "advisory_reminder"):
         return 1
     if status == "needs_review":
         return 2
@@ -490,22 +493,13 @@ def _shape_drift(drift: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _shape_guardrail(guardrail: Mapping[str, Any], *, repo: str | None) -> dict[str, Any]:
-    shaped: dict[str, Any] = {
-        "id": str(guardrail["id"]),
-        "title": redact_secrets(str(guardrail["title"])),
-        "message": redact_secrets(str(guardrail["message"])),
-        "scope_glob": list(guardrail.get("scope_glob") or []),
-    }
+    shaped = _shape_embedded_guardrail(guardrail)
+    shaped["title"] = redact_secrets(str(guardrail["title"]))
+    shaped["message"] = redact_secrets(str(guardrail["message"]))
     if repo is not None:
         shaped["repo"] = repo
     if guardrail.get("pitfall_id") is not None:
         shaped["pitfall_id"] = guardrail["pitfall_id"]
-    if guardrail.get("forbidden_regex") is not None:
-        shaped["forbidden_regex"] = guardrail["forbidden_regex"]
-    if guardrail.get("exclude_glob"):
-        shaped["exclude_glob"] = list(guardrail["exclude_glob"])
-    if guardrail.get("source"):
-        shaped["source"] = guardrail["source"]
     if "pitfall_status" in guardrail and guardrail["pitfall_status"] is not None:
         shaped["pitfall_status"] = guardrail["pitfall_status"]
     if "is_fresh" in guardrail:
@@ -518,6 +512,10 @@ def _shape_embedded_guardrail(guardrail: Mapping[str, Any]) -> dict[str, Any]:
         "id": str(guardrail["id"]),
         "scope_glob": list(guardrail.get("scope_glob") or []),
     }
+    if guardrail.get("matcher"):
+        shaped["matcher"] = guardrail["matcher"]
+    if guardrail.get("forbidden_calls"):
+        shaped["forbidden_calls"] = guardrail["forbidden_calls"]
     if guardrail.get("forbidden_regex") is not None:
         shaped["forbidden_regex"] = guardrail["forbidden_regex"]
     if guardrail.get("exclude_glob"):
@@ -747,6 +745,8 @@ def collect_living_knowledge(
             paths=query_paths,
             symbols=query_symbols,
             include_rules=True,
+            max_pitfalls=MAX_CONTEXT_PITFALLS,
+            recurring_only=True,
         )
         repo_tag = label if multi_target else None
         for pitfall in res["pitfalls"]:
@@ -776,6 +776,17 @@ def collect_living_knowledge(
         return None
 
     all_pitfalls.sort(key=lambda r: (_status_rank(r), -r.get("score", 0), r.get("repo", ""), r["id"]))
+    # Each root is already limited; apply the same limit to the combined list and
+    # drop the guardrails that only came along with a pitfall left out here.
+    kept_pitfalls = select_recurring_pitfalls(all_pitfalls, MAX_CONTEXT_PITFALLS)
+    kept_ids = {(p.get("repo"), p["id"]) for p in kept_pitfalls}
+    dropped_guardrails = {
+        (p.get("repo"), p["guardrail"]["id"])
+        for p in all_pitfalls
+        if p.get("guardrail") and (p.get("repo"), p["id"]) not in kept_ids
+    }
+    all_pitfalls = kept_pitfalls
+    all_guardrails = [g for g in all_guardrails if (g.get("repo"), g["id"]) not in dropped_guardrails]
     all_decisions.sort(key=lambda r: (_status_rank(r), -r.get("score", 0), r.get("repo", ""), r["id"]))
     all_guardrails.sort(
         key=lambda g: (

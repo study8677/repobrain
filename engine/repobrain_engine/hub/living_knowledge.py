@@ -13,7 +13,8 @@ knowledge that humans and agents record while working:
 ``.repobrain/guardrails.json``
     Deterministic list of hard guardrail rules.  A fresh, confident pitfall that recurs
     (``recurrence_count >= 2``) or that is recorded with an explicit guardrail
-    spec *graduates* and its guardrail is synchronised into this file.
+    spec *graduates* only with an executable matcher. Recurring prose
+    remains an advisory reminder.
 ``.repobrain/rules.md`` / ``.repobrain/decisions/log.md``
     Human-authored rules and the legacy ``rb log-decision`` log, read for
     backward compatibility.
@@ -32,7 +33,7 @@ views expose the *effective* status in ``status`` with this precedence:
    instant.
 2. ``needs_review``  -- any anchor file changed, was deleted/moved, or the
    base status is ``needs_review``.
-3. the base status   -- ``graduated_to_guardrail`` or ``active``.
+3. the base status   -- ``graduated_to_guardrail``, ``advisory_reminder`` or ``active``.
 
 Verified views always keep ``base_status``, ``was_graduated``, ``guardrail``,
 ``is_expired``, ``is_drifted``, ``is_fresh``, ``drift`` and ``drift_reasons``
@@ -53,14 +54,22 @@ import math
 import os
 import re
 import stat
+import subprocess
 import sys
+import tokenize
 import unicodedata
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from itertools import combinations, islice
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Sequence, TypeVar, TypedDict
+from typing import (
+    Any,
+    Literal,
+    TypedDict,
+    TypeVar,
+)
 
 import regex as timed_regex
 from pydantic import ValidationError
@@ -70,6 +79,8 @@ if sys.version_info >= (3, 11):
 else:
     import sre_parse as regex_parser
 
+from ._guardrail_index import StagedFiles
+from ._guardrail_matchers import PYTHON_SUFFIXES, Source
 from ._source_paths import is_test_path
 from ._utils import is_safe_path, redact_secrets, should_skip_dir
 from .contracts import EvidenceSpan
@@ -90,7 +101,7 @@ RULES_FILENAME = "rules.md"
 LEGACY_DECISIONS_RELPATH = "decisions/log.md"
 LOCK_FILENAME = "living_knowledge.lock"
 
-PITFALL_STATUSES = frozenset({"active", "needs_review", "expired", "graduated_to_guardrail"})
+PITFALL_STATUSES = frozenset({"active", "needs_review", "expired", "advisory_reminder", "graduated_to_guardrail"})
 DECISION_STATUSES = frozenset({"active", "needs_review", "expired"})
 GUARDRAIL_SOURCES = frozenset({"explicit", "derived", "manual"})
 GUARDRAIL_RECURRENCE_THRESHOLD = 2
@@ -108,7 +119,7 @@ MAX_DIAGNOSTIC_ERRORS = 100
 MAX_DUPLICATE_PAIRS = 10_000
 DEFAULT_MAX_RULES_CHARS = 8000
 
-PitfallStatus = Literal["active", "needs_review", "expired", "graduated_to_guardrail"]
+PitfallStatus = Literal["active", "needs_review", "expired", "advisory_reminder", "graduated_to_guardrail"]
 DecisionStatus = Literal["active", "needs_review", "expired"]
 RecordKind = Literal["pitfall", "decision"]
 
@@ -135,6 +146,10 @@ class Guardrail(TypedDict):
     id: str
     pitfall_id: str | None
     title: str
+    matcher: str | None
+    forbidden_calls: list[str]
+    command: str | list[str] | None
+    match_comments: bool
     forbidden_regex: str | None
     scope_glob: list[str]
     exclude_glob: list[str]
@@ -194,13 +209,14 @@ class GuardrailViolation(TypedDict):
     file: str
     line: int
     snippet: str
-    forbidden_regex: str
+    matcher: str
+    forbidden_regex: str | None
     prevention_rule: str
     message: str
 
 
 class GuardrailCheckResult(TypedDict):
-    status: Literal["PASS", "FAIL"]
+    status: Literal["PASS", "FAIL", "no_executable_guardrails"]
     passed: bool
     exit_code: int
     checked_guardrails: int
@@ -275,7 +291,7 @@ def normalize_expires_at(value: object) -> str | None:
     if isinstance(value, date):
         return value.isoformat()
     if not isinstance(value, str):
-        raise ValueError(f"expires_at must be a string, date or datetime, not {type(value).__name__}.")
+        raise ValueError(f"expires_at must be a string, date or datetime, not {type(value).__name__}.")  # noqa: TRY004 - invalid record data
     text = value.strip()
     if not text:
         return None
@@ -455,7 +471,7 @@ def _optional_text(value: object, field: str) -> str:
     if value is None:
         return ""
     if not isinstance(value, str):
-        raise ValueError(f"{field} must be a string.")
+        raise ValueError(f"{field} must be a string.")  # noqa: TRY004 - invalid record data
     return value.strip()
 
 
@@ -466,11 +482,11 @@ def _str_list(values: object, field: str) -> list[str]:
     if isinstance(values, str):
         values = [values]
     if not isinstance(values, Iterable) or isinstance(values, Mapping):
-        raise ValueError(f"{field} must be a string or a list of strings.")
+        raise ValueError(f"{field} must be a string or a list of strings.")  # noqa: TRY004 - invalid record data
     result: list[str] = []
     for item in values:
         if not isinstance(item, str):
-            raise ValueError(f"{field} entries must be strings, got {type(item).__name__}.")
+            raise ValueError(f"{field} entries must be strings, got {type(item).__name__}.")  # noqa: TRY004 - invalid record data
         text = item.strip()
         if text and text not in result:
             result.append(text)
@@ -487,7 +503,7 @@ def _validate_id(value: str, field: str) -> str:
 
 def _derive_id(prefix: str, title: str, body: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", title.casefold()).strip("-")[:48].strip("-")
-    digest = hashlib.sha256(f"{title}\n{body}".encode("utf-8")).hexdigest()[:8]
+    digest = hashlib.sha256(f"{title}\n{body}".encode()).hexdigest()[:8]
     return f"{slug}-{digest}" if slug else f"{prefix}-{digest}"
 
 
@@ -539,7 +555,7 @@ def _int_line(value: object, field: str) -> int | None:
     if value is None:
         return None
     if isinstance(value, bool):
-        raise ValueError(f"Anchor {field} must be an integer.")
+        raise ValueError(f"Anchor {field} must be an integer.")  # noqa: TRY004 - invalid record data
     try:
         number = int(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
@@ -596,7 +612,7 @@ def _build_anchor(root: Path, raw: object) -> Anchor | None:
             raise ValueError(f"Unknown anchor fields: {sorted(unknown)}")
         data = dict(raw)
     else:
-        raise ValueError(f"Anchor must be a string, mapping or EvidenceSpan, not {type(raw).__name__}.")
+        raise ValueError(f"Anchor must be a string, mapping or EvidenceSpan, not {type(raw).__name__}.")  # noqa: TRY004 - invalid record data
 
     resolved, relative = _resolve_inside(root, data.get("file") or data.get("path"), what="Anchor")
     if is_test_path(relative):
@@ -887,6 +903,12 @@ def _negative_code_spans(text: str) -> list[str]:
     return [span for span in dict.fromkeys(forbidden) if span]
 
 
+def _forbidden_spans(prevention_rule: str, symptom: str) -> list[str]:
+    return _negative_code_spans(prevention_rule or "") or [
+        span.strip() for span in _BACKTICK_RE.findall(symptom or "") if span.strip()
+    ]
+
+
 def derive_forbidden_regex(prevention_rule: str, symptom: str = "") -> str | None:
     """Derive a deterministic regex from backtick-quoted anti-patterns.
 
@@ -895,9 +917,7 @@ def derive_forbidden_regex(prevention_rule: str, symptom: str = "") -> str | Non
     otherwise every backtick span in ``symptom`` is used.  Returns ``None`` when
     no code pattern is quoted -- supply ``forbidden_regex`` explicitly then.
     """
-    spans = _negative_code_spans(prevention_rule or "")
-    if not spans:
-        spans = [s.strip() for s in _BACKTICK_RE.findall(symptom or "") if s.strip()]
+    spans = _forbidden_spans(prevention_rule, symptom)
     if not spans:
         return None
     return "|".join(re.escape(span) for span in dict.fromkeys(spans))
@@ -1047,11 +1067,22 @@ def _executable_pattern(pattern: str, case_sensitive: bool) -> timed_regex.Patte
         raise ValueError(_redact(f"Invalid forbidden_regex: {exc}")) from None
 
 
-def _ci_snippet(guardrail_id: str, regex: str | None, globs: list[str], excludes: list[str]) -> str:
+def _derived_calls(record: Mapping[str, Any]) -> list[str]:
+    """Recognize quoted call expressions and historical call prefixes like `round(`."""
+    calls = []
+    for span in _forbidden_spans(record["prevention_rule"], record["symptom"]):
+        match = re.fullmatch(r"([\w.]+)\s*\((?:[^()]*\))?", span)
+        if not match or not all(part.isidentifier() for part in match[1].split(".")):
+            return []
+        calls.append(match[1])
+    return list(dict.fromkeys(calls))
+
+
+def _ci_snippet(guardrail_id: str, matcher: str | None, globs: list[str], excludes: list[str]) -> str:
     lines = [
         f"# RepoBrain guardrail {guardrail_id} (exit code 1 on violation)",
-        "rb check-guardrails --workspace .",
-        f"# forbidden_regex: {regex}" if regex else "# forbidden_regex: <none: add one to enforce>",
+        "rb check-guardrails --workspace . --require-rules" + (" --run-commands" if matcher == "command" else ""),
+        f"# matcher: {matcher}",
         "# scope_glob: " + ", ".join(globs),
     ]
     if excludes:
@@ -1059,39 +1090,70 @@ def _ci_snippet(guardrail_id: str, regex: str | None, globs: list[str], excludes
     return "\n".join(lines)
 
 
+def _validate_calls(calls: object) -> list[str]:
+    if not isinstance(calls, list) or any(
+        not isinstance(name, str) or not all(part.isidentifier() for part in name.split(".")) for name in calls
+    ):
+        raise ValueError("forbidden_calls must be a list of dotted Python names.")
+    return calls
+
+
+def _call_prefix(regex: str) -> list[str]:
+    """Recognize a whole call-prefix pattern used by pre-AST pitfall reports."""
+    if regex.startswith(r"\b") and regex.endswith(r"\s*\("):
+        name = regex.removeprefix(r"\b").removesuffix(r"\s*\(")
+        if name.isidentifier():
+            return [name]
+    return []
+
+
 def _build_guardrail(
     root: Path,
     record: Mapping[str, Any],
     *,
     forbidden_regex: str | None,
+    forbidden_calls: list[str] | None = None,
     scope_glob: list[str] | None,
     exclude_glob: list[str] | None,
     case_sensitive: bool,
     message: str | None,
     source: str,
-) -> Guardrail:
-    regex = forbidden_regex or derive_forbidden_regex(record["prevention_rule"], record["symptom"])
-    if regex is not None:
-        _reject_secret(regex, "forbidden_regex")
-        _compile_forbidden(regex, case_sensitive)
+) -> Guardrail | None:
+    regex = forbidden_regex
+    calls = forbidden_calls or []
+    if not regex and not calls:
+        regex = derive_forbidden_regex(record["prevention_rule"], record["symptom"])
+        calls = _derived_calls(record)
+    elif regex and not calls and case_sensitive:
+        calls = _call_prefix(regex)
     globs = _validate_globs(
         scope_glob or _derive_scope_globs(root, record["scope"], record["anchors"]), "scope_glob"
     )
     excludes = _validate_globs(list(exclude_glob or []), "exclude_glob")
     for glob in globs + excludes:
         _reject_secret(glob, "guardrail glob")
+    if regex is not None:
+        _reject_secret(regex, "forbidden_regex")
+        _compile_forbidden(regex, case_sensitive)
+    elif not calls:
+        return None
+    matcher = "ast_call" if calls else "regex"
     guardrail_id = f"guardrail-{record['id']}"
     return {
         "id": guardrail_id,
         "pitfall_id": record["id"],
         "title": record["title"],
+        "matcher": matcher,
+        "forbidden_calls": calls,
+        "command": None,
+        "match_comments": False,
         "forbidden_regex": regex,
         "scope_glob": globs,
         "exclude_glob": excludes,
         "case_sensitive": bool(case_sensitive),
         "message": _redact(message.strip()) if message and message.strip()
         else f"{record['title']}: {record['prevention_rule']}",
-        "ci_check_snippet": _ci_snippet(guardrail_id, regex, globs, excludes),
+        "ci_check_snippet": _ci_snippet(guardrail_id, matcher, globs, excludes),
         "source": source,
     }
 
@@ -1101,12 +1163,20 @@ def _build_guardrail(
 # ---------------------------------------------------------------------------
 
 
-def _validate_stored_anchor(root: Path, raw: object, where: str) -> Anchor:
+def _validate_stored_anchor(root: Path | None, raw: object, where: str) -> Anchor:
     if not isinstance(raw, dict):
         raise LivingKnowledgeError(f"{where}: anchor must be an object.")
     file_value = raw.get("file")
     try:
-        _, relative = _resolve_inside(root, file_value, what="Anchor")
+        if root is None:
+            # Index paths are lexical. A working-tree symlink must never
+            # redirect an anchor or change whether a staged rule applies.
+            path = PurePosixPath(_require_text(file_value, "Anchor file"))
+            if path.is_absolute() or ".." in path.parts or not path.parts or "\x00" in file_value:
+                raise ValueError("Invalid staged anchor path.")
+            relative = path.as_posix()
+        else:
+            _, relative = _resolve_inside(root, file_value, what="Anchor")
         line = _int_line(raw.get("line"), "line")
         end_line = _int_line(raw.get("end_line"), "end_line")
     except ValueError as exc:
@@ -1136,13 +1206,54 @@ def _validate_stored_guardrail(raw: object, where: str) -> Guardrail:
         pitfall_id = raw.get("pitfall_id")
         if pitfall_id is not None:
             _validate_id(pitfall_id, "guardrail pitfall_id")
-        regex = raw.get("forbidden_regex")
+        matcher = raw.get("matcher")
+        if isinstance(matcher, dict):
+            config = matcher
+            matcher = config.get("type")
+            if not matcher:
+                raise ValueError("matcher.type is required.")
+        else:
+            config = raw
+        regex = config.get("pattern", config.get("forbidden_regex", raw.get("forbidden_regex")))
         if regex is not None and not isinstance(regex, str):
             raise ValueError("forbidden_regex must be a string or null.")
         regex = regex or None
-        case_sensitive = raw.get("case_sensitive", True)
+        calls = _validate_calls(config.get("forbidden_calls", raw.get("forbidden_calls", [])))
+        if (matcher is None and not calls and regex and pitfall_id and raw.get("source") == "explicit"
+                and raw.get("case_sensitive", True) and not raw.get("match_comments")):
+            calls = _call_prefix(regex)
+        command = config.get("command", raw.get("command"))
+        if command is not None:
+            args = [command] if isinstance(command, str) else command
+            if (
+                not isinstance(args, list) or not args
+                or not all(isinstance(arg, str) and "\x00" not in arg for arg in args)
+                or not args[0].strip()
+            ):
+                raise ValueError("command must be a shell string or a non-empty argument list.")
+            for arg in args:
+                _reject_secret(arg, "command")
+        if matcher is None:
+            if calls:
+                matcher = "ast_call"
+            elif command:
+                matcher = "command"
+            elif regex:
+                matcher = "regex"
+        if matcher not in (None, "ast_call", "command", "regex"):
+            raise ValueError("matcher must be ast_call, command or regex.")
+        if (matcher == "ast_call") != bool(calls):
+            raise ValueError("ast_call requires non-empty forbidden_calls.")
+        if (matcher == "command") != bool(command) or (command and regex):
+            raise ValueError("command matcher requires a command and no other matcher.")
+        if matcher == "regex" and not regex:
+            raise ValueError("regex matcher requires forbidden_regex or pattern.")
+        match_comments = config.get("match_comments", raw.get("match_comments", False))
+        if not isinstance(match_comments, bool):
+            raise ValueError("match_comments must be a boolean.")  # noqa: TRY004 - invalid record data
+        case_sensitive = config.get("case_sensitive", raw.get("case_sensitive", True))
         if not isinstance(case_sensitive, bool):
-            raise ValueError("case_sensitive must be a boolean.")
+            raise ValueError("case_sensitive must be a boolean.")  # noqa: TRY004 - invalid record data
         if regex is not None:
             _compile_forbidden(regex, case_sensitive)
         globs = _validate_globs(_str_list(raw.get("scope_glob"), "scope_glob") or ["**"], "scope_glob")
@@ -1161,12 +1272,16 @@ def _validate_stored_guardrail(raw: object, where: str) -> Guardrail:
         "id": guardrail_id,
         "pitfall_id": pitfall_id,
         "title": title or guardrail_id,
+        "matcher": matcher,
+        "forbidden_calls": calls,
+        "command": command,
+        "match_comments": match_comments,
         "forbidden_regex": regex,
         "scope_glob": globs,
         "exclude_glob": excludes,
         "case_sensitive": case_sensitive,
         "message": message or title or guardrail_id,
-        "ci_check_snippet": snippet or _ci_snippet(guardrail_id, regex, globs, excludes),
+        "ci_check_snippet": snippet or _ci_snippet(guardrail_id, matcher, globs, excludes),
         "source": source,
     }
 
@@ -1183,7 +1298,7 @@ def _updated_stamp(record: Mapping[str, Any], moment: datetime) -> str:
     return _iso(max(moment, *(_timestamp(record[key]) for key in fields if key in record)))
 
 
-def _validate_common(root: Path, raw: dict, where: str, statuses: frozenset[str]) -> dict[str, Any]:
+def _validate_common(root: Path | None, raw: dict, where: str, statuses: frozenset[str]) -> dict[str, Any]:
     try:
         record_id = _validate_id(raw.get("id"), "id")  # type: ignore[arg-type]
         title = _require_text(raw.get("title"), "title")
@@ -1218,7 +1333,7 @@ def _validate_common(root: Path, raw: dict, where: str, statuses: frozenset[str]
     }
 
 
-def _validate_pitfall(root: Path, raw: object, where: str) -> PitfallRecord:
+def _validate_pitfall(root: Path | None, raw: object, where: str) -> PitfallRecord:
     if not isinstance(raw, dict):
         raise LivingKnowledgeError(f"{where}: record must be a JSON object.")
     common = _validate_common(root, raw, where, PITFALL_STATUSES)
@@ -1233,6 +1348,12 @@ def _validate_pitfall(root: Path, raw: object, where: str) -> PitfallRecord:
         raise LivingKnowledgeError(f"{where}: {exc}") from None
     guardrail_raw = raw.get("guardrail")
     guardrail = None if guardrail_raw is None else _validate_stored_guardrail(guardrail_raw, where)
+    # Old releases graduated prose with a null matcher. Normalize on read so
+    # neither the checker nor consumers of verified records claim coverage.
+    if guardrail and not guardrail["matcher"]:
+        guardrail = None
+    if common["status"] == "graduated_to_guardrail" and not guardrail:
+        common["status"] = "advisory_reminder"
     return {
         "schema_version": SCHEMA_VERSION,
         "recurrence_count": common["recurrence_count"],
@@ -1322,7 +1443,7 @@ def _invalid_constant(value: str) -> None:
     raise ValueError(f"Invalid JSON constant {value}.")
 
 
-def _read_store(root: Path, filename: str, *, diagnose: bool = False) -> _Store:
+def _read_store(root: Path, filename: str, *, diagnose: bool = False, staged: bool = False) -> _Store:
     """Use the same validation for strict reads, migration and per-line diagnostics."""
     store = _Store(control_root(root) / filename)
     seen: set[str] = set()
@@ -1381,7 +1502,6 @@ def _read_store(root: Path, filename: str, *, diagnose: bool = False) -> _Store:
                 issue(exc)
         return store
 
-    validator = _validate_pitfall if filename == PITFALLS_FILENAME else _validate_decision
     for lineno, line in enumerate(io.BytesIO(data), 1):
         if store.errors_truncated:
             break
@@ -1393,7 +1513,10 @@ def _read_store(root: Path, filename: str, *, diagnose: bool = False) -> _Store:
             if not isinstance(payload, dict):
                 raise LivingKnowledgeError(f"{where}: record must be a JSON object.")
             version = _schema(store, payload, where)
-            record = validator(root, payload, where)
+            if filename == PITFALLS_FILENAME:
+                record = _validate_pitfall(None if staged else root, payload, where)
+            else:
+                record = _validate_decision(root, payload, where)
             add(record, where)
             if version < SCHEMA_VERSION:
                 upgraded = {**payload, "schema_version": SCHEMA_VERSION,
@@ -1507,13 +1630,15 @@ def _save_records(root: Path, store: _Store, *, dry_run: bool = False) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _check_anchor(root: Path, anchor: Mapping[str, Any]) -> DriftDetail | None:
+def _check_anchor(
+    root: Path, anchor: Mapping[str, Any], index: StagedFiles | None = None,
+) -> DriftDetail | None:
     relative = str(anchor["file"])
-    candidate = (root / relative).resolve()
-    if not is_safe_path(root, candidate):
+    candidate = root / relative
+    if index is None and not is_safe_path(root, candidate.resolve()):
         raise LivingKnowledgeError(f"Anchor path escapes the workspace: {relative!r}")
     expected = str(anchor["sha256"])
-    if not candidate.is_file():
+    if index is None and not candidate.is_file():
         return {
             "file": relative,
             "reason": "missing",
@@ -1522,7 +1647,8 @@ def _check_anchor(root: Path, anchor: Mapping[str, Any]) -> DriftDetail | None:
             "detail": f"anchor missing: {relative} was deleted or moved",
         }
     try:
-        actual = file_sha256(candidate)
+        data = index.read(relative) if index else candidate.read_bytes()
+        actual = hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
     except OSError as exc:
         return {
             "file": relative,
@@ -1537,7 +1663,7 @@ def _check_anchor(root: Path, anchor: Mapping[str, Any]) -> DriftDetail | None:
     quote, symbol = anchor.get("quote") or "", anchor.get("symbol") or ""
     if quote or symbol:
         region = _region(
-            candidate.read_text(encoding="utf-8", errors="replace"),
+            data.decode("utf-8", errors="replace"),
             anchor.get("line"),
             anchor.get("end_line"),
         )
@@ -1596,6 +1722,8 @@ def _confidence(view: Mapping[str, Any], now: datetime, half_life_days: float) -
         reason = "insufficient recurrence"
     elif confidence < PROMOTION_CONFIDENCE:
         reason = "low confidence"
+    elif view["base_status"] == "advisory_reminder" and not view.get("guardrail"):
+        reason = "no executable matcher"
     else:
         eligible, reason = True, "recurrence and confidence thresholds met"
     return {
@@ -1612,6 +1740,7 @@ def verify_record_freshness(
     *,
     half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
     now: datetime | None = None,
+    index: StagedFiles | None = None,
 ) -> dict[str, Any]:
     """Return a verified copy of a pitfall/decision record.
 
@@ -1624,7 +1753,10 @@ def verify_record_freshness(
     moment = _utc_now(now)
     view = dict(record)
     base_status = str(record.get("base_status") or record.get("status") or "active")
-    drift = [d for d in (_check_anchor(root, a) for a in record.get("anchors") or []) if d]
+    anchors = record.get("anchors") or []
+    if index:
+        anchors = [anchor for anchor in anchors if anchor["file"] in index.paths]
+    drift = [d for d in (_check_anchor(root, a, index) for a in anchors) if d]
     reasons = [d["detail"] for d in drift]
     if base_status == "needs_review":
         reasons.append("marked needs_review in the store")
@@ -1750,7 +1882,7 @@ def load_legacy_decisions_md(workspace: Path | str) -> list[dict[str, Any]]:
         fields = {parts[i].casefold(): parts[i + 1].strip() for i in range(1, len(parts) - 1, 2)}
         decision = fields.get("decision") or body.strip() or heading
         rationale = fields.get("rationale", "")
-        digest = hashlib.sha256(f"{heading}\n{decision}\n{rationale}".encode("utf-8")).hexdigest()[:10]
+        digest = hashlib.sha256(f"{heading}\n{decision}\n{rationale}".encode()).hexdigest()[:10]
         first_line = decision.strip().splitlines()[0] if decision.strip() else heading
         entries.append(
             {
@@ -1795,7 +1927,7 @@ def _regex_warning(guardrail: Guardrail) -> str | None:
     """Conservative lint only. Never run a user pattern against sample input."""
     pattern = guardrail["forbidden_regex"]
     if not pattern:
-        return "missing forbidden_regex"
+        return None if guardrail["matcher"] else "missing forbidden_regex or other executable matcher"
     compiled = _compile_forbidden(pattern, guardrail["case_sensitive"])
     parsed = regex_parser.parse(pattern, compiled.flags)
     if issue := _pattern_risk(parsed, lint_flags=compiled.flags):
@@ -1831,8 +1963,9 @@ def diagnose_living_knowledge(
     moment = _utc_now(now)
     pitfalls, decisions, guardrails = stores
     clock_skew = []
-    freshness = dict(active=0, needs_review=0, expired=0, graduated=0)
-    anchor_counts = dict(current=0, changed=0, missing=0, unreadable=0)
+    freshness = {"active": 0, "needs_review": 0, "expired": 0, "graduated": 0}
+    advisories = _advisory_warnings(pitfalls.records)
+    anchor_counts = {"current": 0, "changed": 0, "missing": 0, "unreadable": 0}
     anchor_issues = []
     low_confidence, decayed = [], []
     for store in (pitfalls, decisions):
@@ -1855,7 +1988,8 @@ def diagnose_living_knowledge(
             if future:
                 clock_skew.append({"file": store.path.name, "id": _redact(record["id"]), "fields": future})
             status = view["status"]
-            freshness["graduated" if status == "graduated_to_guardrail" else status] += 1
+            key = "graduated" if status == "graduated_to_guardrail" else status
+            freshness[key] = freshness.get(key, 0) + 1
             summary = {"file": store.path.name, "id": _redact(record["id"]),
                        "confidence": view["confidence"], "decay_factor": view["decay_factor"]}
             if view["confidence"] < LOW_CONFIDENCE:
@@ -1894,7 +2028,7 @@ def diagnose_living_knowledge(
     }
     migration_needed = any(1 in store.versions for store in stores)
     errors = any(info["errors"] for info in files.values())
-    warning = (freshness["expired"] or freshness["needs_review"] or anchor_issues
+    warning = (advisories or freshness["expired"] or freshness["needs_review"] or anchor_issues
                or migration_needed or truncated or clock_skew or low_confidence or decayed or duplicates
                or any(item["warning"] for item in regex_checks)
                or alignment["legacy_only"] or alignment["structured_only"]
@@ -1907,7 +2041,7 @@ def diagnose_living_knowledge(
         "files": files, "freshness": freshness, "low_confidence": low_confidence,
         "decayed": decayed, "near_duplicates": duplicates,
         "duplicate_checks_truncated": truncated, "clock_skew": clock_skew,
-        "guardrail_regex_checks": regex_checks, "legacy": alignment,
+        "guardrail_regex_checks": regex_checks, "advisory_warnings": advisories, "legacy": alignment,
     }
 
 
@@ -1949,6 +2083,7 @@ def record_pitfall(
     expires_at: str | date | datetime | None = None,
     pitfall_id: str | None = None,
     forbidden_regex: str | None = None,
+    forbidden_calls: Sequence[str] | None = None,
     scope_glob: Sequence[str] | str | None = None,
     exclude_glob: Sequence[str] | str | None = None,
     case_sensitive: bool = True,
@@ -1966,9 +2101,9 @@ def record_pitfall(
     On a match: ``recurrence_count += 1``; scope/terms/anchors are merged
     (changed sources require rebaselining); empty text fields are filled;
     ``expires_at`` is replaced when given.  At ``recurrence_count >= 2`` the
-    pitfall graduates if fresh and sufficiently confident.
-    Supplying ``forbidden_regex``/``scope_glob``/``exclude_glob`` is an explicit
-    guardrail and graduates immediately if fresh.  ``guardrails.json`` is re-synced.
+    pitfall graduates if fresh, sufficiently confident and executable.
+    Otherwise recurring prose becomes an advisory reminder. An explicit
+    matcher graduates immediately if fresh. ``guardrails.json`` is re-synced.
 
     Returns:
         The verified pitfall view (see :func:`verify_record_freshness`) plus
@@ -1996,7 +2131,10 @@ def record_pitfall(
     explicit_globs = _str_list(scope_glob, "scope_glob") or None
     explicit_excludes = _str_list(exclude_glob, "exclude_glob")
     explicit_regex = (forbidden_regex or "").strip() or None
-    explicit_guardrail = bool(explicit_regex or explicit_globs or explicit_excludes)
+    explicit_calls = _validate_calls(_str_list(forbidden_calls, "forbidden_calls"))
+    for name in explicit_calls:
+        _reject_secret(name, "forbidden_calls")
+    explicit_guardrail = bool(explicit_regex or explicit_calls or explicit_globs or explicit_excludes)
     if explicit_regex is not None:
         _reject_secret(explicit_regex, "forbidden_regex")
         _compile_forbidden(explicit_regex, case_sensitive)
@@ -2068,16 +2206,16 @@ def record_pitfall(
                 root,
                 record,
                 forbidden_regex=explicit_regex,
+                forbidden_calls=explicit_calls,
                 scope_glob=explicit_globs,
                 exclude_glob=explicit_excludes,
                 case_sensitive=case_sensitive,
                 message=guardrail_message,
                 source="explicit",
-            )
-        view = verify_record_freshness(
-            root, {**record, "guardrail": proposed}, now=moment, half_life_days=half_life_days,
-        )
-        if view["promotion_eligible"] and (not proposed or proposed["source"] == "derived"):
+            ) or proposed
+        if record["recurrence_count"] >= GUARDRAIL_RECURRENCE_THRESHOLD and (
+            not proposed or proposed["source"] == "derived"
+        ):
             proposed = _build_guardrail(
                 root,
                 record,
@@ -2088,11 +2226,17 @@ def record_pitfall(
                 message=guardrail_message,
                 source="derived",
             )
-        if view["promotion_eligible"]:
+            if not proposed and record["status"] == "active":
+                record["status"] = "advisory_reminder"
+
+        view = verify_record_freshness(
+            root, {**record, "guardrail": proposed}, now=moment, half_life_days=half_life_days,
+        )
+        if view["promotion_eligible"] and proposed:
             record["guardrail"] = proposed
             record["status"] = "graduated_to_guardrail"
             view.update(status=record["status"], base_status=record["status"], was_graduated=True)
-
+        view["warnings"] = _advisory_warnings([record])
         view["guardrail"] = record["guardrail"]
         _save_records(root, store, dry_run=dry_run)
 
@@ -2357,9 +2501,21 @@ def _iter_scan_files(root: Path, target_paths: Sequence[str | Path] | None) -> l
     return sorted(found.items())
 
 
+def _advisory_warnings(records: Sequence[Mapping[str, Any]]) -> list[str]:
+    return [
+        _redact(f"pitfall {p['id']}: advisory_reminder has no guardrail spec and no automated enforcement. "
+                "Supply --forbidden-regex or quote a forbidden call.")
+        for p in records if p["status"] == "advisory_reminder"
+    ]
+
+
 def _guardrail_core(guardrail: Mapping[str, Any]) -> tuple[Any, ...]:
     return (
         guardrail.get("pitfall_id"),
+        guardrail.get("matcher"),
+        guardrail.get("forbidden_calls"),
+        guardrail.get("command"),
+        guardrail.get("match_comments"),
         guardrail.get("forbidden_regex"),
         tuple(guardrail.get("scope_glob") or ()),
         tuple(guardrail.get("exclude_glob") or ()),
@@ -2398,6 +2554,8 @@ def _guardrail_specs(pitfalls: dict[str, dict], guardrails: list[Guardrail]) -> 
                     "using pitfalls.jsonl."
                 )
             continue
+        if source is not None and source["status"] == "advisory_reminder" and not guardrail["matcher"]:
+            continue  # Older stores mirrored the same advisory in both files.
         if source is not None and source["status"] != "graduated_to_guardrail":
             warnings.append(
                 f"guardrail {guardrail['id']}: source pitfall {source['id']} is not graduated "
@@ -2411,20 +2569,57 @@ def _guardrail_specs(pitfalls: dict[str, dict], guardrails: list[Guardrail]) -> 
     return specs, warnings
 
 
+def _run_guardrail_command(root: Path, guardrail: Guardrail) -> int:
+    command = guardrail["command"]
+    assert command
+    try:
+        result = subprocess.run(
+            command, shell=isinstance(command, str), cwd=root, timeout=60, check=False,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LivingKnowledgeError(_redact(f"guardrail {guardrail['id']}: command failed: {exc}")) from exc
+    return result.returncode
+
+
+def _matching_lines(
+    source: Source, rule: Guardrail, pattern: timed_regex.Pattern | None,
+) -> Iterable[int]:
+    if rule["matcher"] == "ast_call" and source.suffix in PYTHON_SUFFIXES:
+        return source.call_lines(rule["forbidden_calls"])
+    assert pattern is not None
+    lines = source.lines if rule["match_comments"] else source.code_lines
+    hits = []
+    for lineno, line in enumerate(lines, 1):
+        try:
+            if pattern.search(line, timeout=REGEX_TIMEOUT_SECONDS):
+                hits.append(lineno)
+        except TimeoutError as exc:
+            raise LivingKnowledgeError(_redact(
+                f"guardrail {rule['id']}: forbidden_regex timed out at {source.path}:{lineno}"
+            )) from exc
+    return hits
+
+
 def check_guardrails(
     workspace: Path | str,
     target_paths: Sequence[str | Path] | None = None,
     include_drifted: bool = True,
     *,
     now: datetime | None = None,
+    staged: bool = False,
+    require_rules: bool = False,
+    run_commands: bool = False,
 ) -> GuardrailCheckResult:
     """Scan the workspace for guardrail violations (CI gate).
 
     Guardrails come from graduated pitfalls in ``pitfalls.jsonl`` (authoritative)
     plus manual entries in ``guardrails.json``.  Guardrails whose source pitfall
-    is expired are not enforced; drifted ones are enforced only when
-    ``include_drifted`` is true.  Both cases, missing regexes and out-of-sync
-    files are reported in ``warnings``.  Skips ``SKIP_DIRS`` (``.git``,
+    is expired are not enforced. Drifted ones are enforced only when
+    ``include_drifted`` is true. Staged checks read Git index blobs exclusively.
+    Commands require an explicit opt-in and a working-tree check.
+    Zero executable rules yields ``no_executable_guardrails`` and fails
+    if ``require_rules`` is set.  Skips ``SKIP_DIRS`` (``.git``,
     ``.repobrain``, ``node_modules``, ``__pycache__``, ...), symlinks, binary
     files (NUL byte) and files above ``MAX_SCAN_BYTES`` (with a warning).
 
@@ -2435,15 +2630,18 @@ def check_guardrails(
     """
     root = _workspace_root(workspace)
     records, guardrails = _read_snapshot(
-        root, lambda: (load_pitfalls(root, verify=False), load_guardrails(root))
+        root, lambda: (_read_store(root, PITFALLS_FILENAME, staged=staged).records, load_guardrails(root))
     )
     raw = {p["id"]: p for p in records}
     specs, warnings = _guardrail_specs(raw, guardrails)
-    pitfalls = {key: verify_record_freshness(root, p, now=now) for key, p in raw.items()}
-    active: list[tuple[Guardrail, timed_regex.Pattern, dict | None]] = []
+    warnings.extend(_advisory_warnings(records))
+    index = StagedFiles(root, target_paths) if staged and specs else None
+    active: list[tuple[Guardrail, timed_regex.Pattern | None]] = []
+    commands: list[Guardrail] = []
     for guardrail_id in sorted(specs):
         guardrail = specs[guardrail_id]
-        source = pitfalls.get(guardrail.get("pitfall_id") or "")
+        record = raw.get(guardrail.get("pitfall_id") or "")
+        source = verify_record_freshness(root, record, now=now, index=index) if record else None
         if source is not None and source["is_expired"]:
             warnings.append(
                 f"guardrail {guardrail_id}: source pitfall {source['id']} expired "
@@ -2462,65 +2660,89 @@ def check_guardrails(
                 f"guardrail {guardrail_id}: source pitfall {source['id']} needs review ({reasons}); "
                 "still enforced."
             )
-        regex = guardrail.get("forbidden_regex")
-        if not regex:
-            warnings.append(f"guardrail {guardrail_id}: no forbidden_regex; nothing to enforce.")
+        if not guardrail["matcher"]:
+            warnings.append(f"guardrail {guardrail_id}: no forbidden_regex or other executable matcher.")
             continue
+        if guardrail["matcher"] == "command":
+            if not run_commands:
+                warnings.append(f"guardrail {guardrail_id}: command skipped. Use --run-commands in a trusted workspace.")
+                continue
+            if staged:
+                raise ValueError("--run-commands cannot run workspace commands against a staged snapshot.")
+            commands.append(guardrail)
+            continue
+        regex = guardrail["forbidden_regex"]
+        # A pre-AST derived rule still contains its source text. Upgrade only
+        # an exact generated pattern, leaving user-authored regexes intact.
+        if record and guardrail["source"] == "derived" and guardrail["matcher"] == "regex":
+            calls = _derived_calls(record)
+            if calls and regex == derive_forbidden_regex(record["prevention_rule"], record["symptom"]):
+                guardrail = {**guardrail, "matcher": "ast_call", "forbidden_calls": calls}
         try:
-            compiled = _executable_pattern(regex, guardrail.get("case_sensitive", True))
+            pattern = _executable_pattern(regex, guardrail["case_sensitive"]) if regex else None
         except ValueError as exc:
             raise LivingKnowledgeError(_redact(f"guardrail {guardrail_id}: {exc}")) from None
-        active.append((guardrail, compiled, source))
+        active.append((guardrail, pattern))
 
     violations: list[GuardrailViolation] = []
+
+    def report(rule: Guardrail, file: str, line: int, snippet: str) -> None:
+        pitfall = raw.get(rule["pitfall_id"] or "")
+        violations.append({
+            "guardrail_id": rule["id"],
+            "pitfall_id": rule["pitfall_id"],
+            "title": rule["title"],
+            "matcher": rule["matcher"],
+            "file": file,
+            "line": line,
+            "snippet": redact_secrets(snippet.strip())[:240],
+            "forbidden_regex": rule["forbidden_regex"],
+            "prevention_rule": pitfall["prevention_rule"] if pitfall else "",
+            "message": rule["message"],
+        })
+
     checked_files = 0
     if active:
-        for relative, path in _iter_scan_files(root, target_paths):
+        paths = sorted(index.paths) if index else [name for name, _ in _iter_scan_files(root, target_paths)]
+        for relative in paths:
+            python = PurePosixPath(relative).suffix.lower() in PYTHON_SUFFIXES
             applicable = [
-                item
-                for item in active
-                if any(glob_match(relative, g) for g in item[0]["scope_glob"])
-                and not any(glob_match(relative, g) for g in item[0]["exclude_glob"])
+                (rule, pattern) for rule, pattern in active
+                if (python or pattern is not None)
+                and any(glob_match(relative, g) for g in rule["scope_glob"])
+                and not any(glob_match(relative, g) for g in rule["exclude_glob"])
             ]
             if not applicable:
                 continue
-            size = path.stat().st_size
+            size = index.size(relative) if index else (root / relative).stat().st_size
             if size > MAX_SCAN_BYTES:
                 warnings.append(f"skipped {relative}: {size} bytes exceeds MAX_SCAN_BYTES={MAX_SCAN_BYTES}.")
                 continue
-            data = path.read_bytes()
+            data = index.read(relative) if index else (root / relative).read_bytes()
             if b"\x00" in data[:8192]:
-                continue  # Binary file.
+                continue
             checked_files += 1
-            for lineno, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
-                for guardrail, compiled, source in applicable:
-                    try:
-                        if compiled.search(line, timeout=REGEX_TIMEOUT_SECONDS) is None:
-                            continue
-                    except TimeoutError as exc:
-                        raise LivingKnowledgeError(_redact(
-                            f"guardrail {guardrail['id']}: forbidden_regex timed out at {relative}:{lineno}"
-                        )) from exc
-                    violations.append(
-                        {
-                            "guardrail_id": guardrail["id"],
-                            "pitfall_id": guardrail.get("pitfall_id"),
-                            "title": guardrail["title"],
-                            "file": relative,
-                            "line": lineno,
-                            "snippet": redact_secrets(line.strip())[:240],
-                            "forbidden_regex": compiled.pattern,
-                            "prevention_rule": source["prevention_rule"] if source else "",
-                            "message": guardrail["message"],
-                        }
-                    )
+            try:
+                source_file = Source(relative, data)
+                for rule, pattern in applicable:
+                    for lineno in _matching_lines(source_file, rule, pattern):
+                        report(rule, relative, lineno, source_file.lines[lineno - 1])
+            except (SyntaxError, tokenize.TokenError, RecursionError, UnicodeError) as exc:
+                raise LivingKnowledgeError(_redact(f"Cannot analyze {relative}: {exc}")) from exc
+
+    for rule in commands:
+        code = _run_guardrail_command(root, rule)
+        if code:
+            report(rule, ".repobrain/guardrails.json", 0, f"Command exited with status {code}")
+
     violations.sort(key=lambda v: (v["file"], v["line"], v["guardrail_id"]))
-    passed = not violations
+    checked = len(active) + len(commands)
+    status = "no_executable_guardrails" if not checked else "FAIL" if violations else "PASS"
     return _redact_output({
-        "status": "PASS" if passed else "FAIL",
-        "passed": passed,
-        "exit_code": 0 if passed else 1,
-        "checked_guardrails": len(active),
+        "status": status,
+        "passed": status == "PASS",
+        "exit_code": int(bool(violations) or (require_rules and not checked)),
+        "checked_guardrails": checked,
         "checked_files": checked_files,
         "violations": violations,
         "warnings": warnings,
@@ -2619,6 +2841,25 @@ def _stale_warning(kind: str, record: Mapping[str, Any]) -> str | None:
     return None
 
 
+def has_authorized_guardrail(pitfall: Mapping[str, Any]) -> bool:
+    """Whether someone wrote the pitfall's guardrail, rather than recurrence deriving it."""
+    guardrail = pitfall.get("guardrail")
+    return bool(pitfall["was_graduated"] and guardrail and guardrail["source"] != "derived")
+
+
+def select_recurring_pitfalls(ranked: Sequence[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """Keep every authorized guardrail and the first ``limit`` recurring pitfalls, in order."""
+    selected: list[dict[str, Any]] = []
+    remaining = max(0, limit)
+    for pitfall in ranked:
+        if has_authorized_guardrail(pitfall):
+            selected.append(pitfall)
+        elif remaining and pitfall["recurrence_count"] >= GUARDRAIL_RECURRENCE_THRESHOLD:
+            selected.append(pitfall)
+            remaining -= 1
+    return selected
+
+
 def query_living_knowledge(
     workspace: Path | str,
     query: str = "",
@@ -2631,6 +2872,7 @@ def query_living_knowledge(
     max_rules_chars: int = DEFAULT_MAX_RULES_CHARS,
     half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
     now: datetime | None = None,
+    recurring_only: bool = False,
 ) -> dict[str, Any]:
     """Retrieve the highest-priority living knowledge for a task.
 
@@ -2640,6 +2882,9 @@ def query_living_knowledge(
     record matches.  Ordering: fresh graduated guardrails, fresh active items,
     ``needs_review``, ``expired``; then score; then id.  Every matched stale
     item yields a warning even when it falls outside the ``max_*`` limits.
+    With ``recurring_only``, pitfalls seen once are left out before the limit is
+    applied, and pitfalls with an authorized guardrail (see
+    :func:`has_authorized_guardrail`) neither need to recur nor count towards it.
     Oversized wildcard paths are ignored with a warning. Malformed stores
     raise ``LivingKnowledgeError`` with the offending file and line.
 
@@ -2705,6 +2950,8 @@ def query_living_knowledge(
             warning = _stale_warning(kind, record)
             if warning:
                 warnings.append(warning)
+        if kind == "pitfall" and recurring_only:
+            return select_recurring_pitfalls(matched, limit), len(matched)
         return matched[: max(0, limit)], len(matched)
 
     top_pitfalls, pitfall_count = _rank("pitfall", pitfalls, max_pitfalls)
@@ -2720,7 +2967,7 @@ def query_living_knowledge(
             seen_guardrails.add(pitfall["guardrail"]["id"])
     pitfall_ids = {p["id"] for p in pitfalls}
     for guardrail in stored_guardrails:
-        if guardrail["id"] in seen_guardrails or (guardrail.get("pitfall_id") in pitfall_ids):
+        if not guardrail["matcher"] or guardrail["id"] in seen_guardrails or guardrail.get("pitfall_id") in pitfall_ids:
             continue
         matched_guardrail = match_all
         if not matched_guardrail and path_list:

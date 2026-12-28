@@ -52,12 +52,12 @@ Simulates recurring engineering mistakes and CI guardrail gating:
 ### Suite E — Polyglot Git drafts and scoped reminders
 
 A 17-commit history mixes fixes in Python, TypeScript, Go, Java and Rust
-with test-only fixes and unrelated changes. The benchmark matches draft
-subjects and production anchors exactly, checks that scopes exclude tests
-and verifies that previewing creates no store.
+with test-only fixes and unrelated changes. Each fix replaces a production expression. The benchmark matches commit
+IDs and anchors exactly, replays the draft regex against both versions,
+checks that scopes exclude tests and verifies that previewing creates no store.
 
 A separate retrieval check adds 50 similarly worded distractions and five
-twice-observed lessons to the same checkout. Seven file queries check the
+twice-observed prose lessons to the same checkout. They must remain advisory. Seven file queries check the
 6,000-character response budget and the source of each reminder. For #427,
 the new workspace command receives one home-expansion reminder. The
 covered command and an unrelated edit receive none. This measures

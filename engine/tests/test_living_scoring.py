@@ -2,18 +2,16 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import pytest
-
 from repobrain_engine.hub import living_knowledge as lk
 from repobrain_engine.hub.storage import atomic_write_text
 
-
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
-REPORT = dict(title="Retry overcharges", symptom="Retried payments charge customers twice",
-              root_cause="Retries skip the idempotency key check",
-              prevention_rule="Always validate idempotency keys")
-PARAPHRASE = dict(title="Duplicate billing", symptom="Double charges after retry",
-                  root_cause="Missing checks for idempotency keys on retry",
-                  prevention_rule="Check the request key before charging")
+REPORT = {"title": "Retry overcharges", "symptom": "Retried payments charge customers twice",
+              "root_cause": "Retries skip the idempotency key check",
+              "prevention_rule": "Always validate idempotency keys"}
+PARAPHRASE = {"title": "Duplicate billing", "symptom": "Double charges after retry",
+                  "root_cause": "Missing checks for idempotency keys on retry",
+                  "prevention_rule": "Check the request key before charging"}
 
 
 def test_compatible_symbols_and_paraphrases(tmp_path):
@@ -21,7 +19,7 @@ def test_compatible_symbols_and_paraphrases(tmp_path):
     atomic_write_text(tmp_path / "other.py", "refund")
 
     def log(file, symbol, report):
-        return lk.record_pitfall(tmp_path, scope=["billing"], anchors=[dict(file=file, symbol=symbol)],
+        return lk.record_pitfall(tmp_path, scope=["billing"], anchors=[{"file": file, "symbol": symbol}],
                                  **report)
 
     first = log("pay.py", "refund", REPORT)
@@ -35,26 +33,27 @@ def test_compatible_symbols_and_paraphrases(tmp_path):
         other = log(file, symbol, REPORT)
         assert other["id"] != first["id"] and other["recurrence_count"] == 1
         assert log(file, symbol, REPORT)["id"] == other["id"]
-    unrelated = log("pay.py", "refund", dict(title="Worker timeout", symptom="Socket hangs",
-                                               prevention_rule="Set read timeout"))
+    unrelated = log("pay.py", "refund", {"title": "Worker timeout", "symptom": "Socket hangs",
+                                               "prevention_rule": "Set read timeout"})
     assert unrelated["recurrence_count"] == 1
     assert len(lk.load_pitfalls(tmp_path)) == 4
 
 
 def test_cjk_and_english_stemming(tmp_path):
     atomic_write_text(tmp_path / "pay.py", "refund")
-    anchors = [dict(file="pay.py", symbol="refund")]
+    anchors = [{"file": "pay.py", "symbol": "refund"}]
     lk.record_pitfall(tmp_path, title="重复退款", symptom="请求超时后多次退款",
                       root_cause="重试没有检查 idempotency keys", prevention_rule="校验幂等键", anchors=anchors)
     merged = lk.record_pitfall(tmp_path, title="Duplicate refunds", symptom="退款被重复处理",
                                 root_cause="重试时未检查 idempotency key", prevention_rule="先检查幂等键",
                                 anchors=anchors)
     assert merged["recording"]["match"] == "similarity"
-    assert merged["promotion_eligible"] and merged["recording"]["escalated"]
+    assert merged["status"] == "advisory_reminder"
+    assert not merged["promotion_eligible"] and not merged["recording"]["escalated"]
 
 
 def test_half_life_and_recurrence_for_decisions_and_pitfalls(tmp_path):
-    decision = dict(decision="Use queues", rationale="Backpressure")
+    decision = {"decision": "Use queues", "rationale": "Backpressure"}
     first = lk.record_decision(tmp_path, **decision, now=NOW)
     repeat = lk.record_decision(tmp_path, **decision, now=NOW)
     assert repeat["confidence"] > first["confidence"] > 0
@@ -86,7 +85,9 @@ def test_drift_requires_review_even_when_same_anchor_resubmitted(tmp_path):
     assert blocked["guardrail"] is None and not blocked["promotion_eligible"]
     assert not lk.load_guardrails(tmp_path)
     lk.rebaseline_anchors(tmp_path, first["id"], kind="pitfall", now=NOW)
-    assert lk.record_pitfall(tmp_path, **REPORT, anchors=["pay.py"], now=NOW)["was_graduated"]
+    restored = lk.record_pitfall(tmp_path, **REPORT, anchors=["pay.py"], now=NOW)
+    assert restored["is_fresh"] and restored["status"] == "advisory_reminder"
+    assert not restored["was_graduated"]
 
 
 def test_expiry_blocks_promotion(tmp_path):
@@ -120,8 +121,8 @@ def test_concurrent_occurrences_and_guardrail_checks(tmp_path):
 ])
 def test_shared_generic_cause_at_same_symbol_does_not_graduate(tmp_path, rule1, rule2):
     atomic_write_text(tmp_path / "pay.py", "def refund(): pass")
-    common = dict(root_cause="Missing input validation on request payload",
-                  anchors=[dict(file="pay.py", symbol="refund")])
+    common = {"root_cause": "Missing input validation on request payload",
+                  "anchors": [{"file": "pay.py", "symbol": "refund"}]}
     first = lk.record_pitfall(tmp_path, title="Null currency crash", symptom="Missing currency crashes",
                               prevention_rule=rule1, **common)
     second = lk.record_pitfall(tmp_path, title="Negative amount accepted", symptom="Accepts negative amounts",
@@ -164,7 +165,7 @@ def test_glob_affinity_acronyms_and_inflections(tmp_path):
 
 
 def test_raw_confidence_validation_and_utc_suffix(tmp_path):
-    raw = dict(updated_at="2026-01-01T00:00:00z", recurrence_count=1)
+    raw = {"updated_at": "2026-01-01T00:00:00z", "recurrence_count": 1}
     assert lk.verify_record_freshness(tmp_path, raw, now=NOW)["confidence"] == 0.65
     for invalid in (0, -1, True, 1.5):
         with pytest.raises(ValueError, match="recurrence_count"):
@@ -190,7 +191,7 @@ def test_blocked_explicit_guardrail_never_attached(tmp_path, expired):
 def test_rebaseline_refreshes_decay_and_backwards_clock_is_visible(tmp_path, kind):
     atomic_write_text(tmp_path / "pay.py", "before")
     record, args = ((lk.record_pitfall, REPORT) if kind == "pitfall"
-                    else (lk.record_decision, dict(decision="Use queue", rationale="FIFO")))
+                    else (lk.record_decision, {"decision": "Use queue", "rationale": "FIFO"}))
     first = record(tmp_path, **args, now=NOW, anchors=["pay.py"])
     atomic_write_text(tmp_path / "pay.py", "after")
     later = NOW + timedelta(days=90)
