@@ -486,8 +486,9 @@ def _http(
     elif name == "HandleFunc" and " " in url:
         role = "server"
         method, url = url.split(" ", 1)
-    elif name == "axios" and ext in _JS_EXTS:
-        # axios(config) and axios(url[, config]) default only an absent method.
+    elif ext in _JS_EXTS and (name == "axios" or name == "request" and owner == "axios" and not url):
+        # axios(config), axios.request(config) and axios(url[, config]) default only
+        # an absent method.
         if url and len(args) == 1:
             method = "GET"
         else:

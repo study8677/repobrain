@@ -436,6 +436,8 @@ def test_flask_route_rejects_dynamic_or_conflicting_rules(route):
         ("client.go", 'http.NewRequest("POST", "https://example.org/orders", nil)', "POST"),
         ("client.js", "axios({url:'https://example.org/orders'})", "GET"),
         ("client.js", "axios('https://example.org/orders')", "GET"),
+        ("client.js", "axios.request({url:'https://example.org/orders'})", "GET"),
+        ("client.ts", "axios.request({url:'https://example.org/orders', method: 'put'})", "PUT"),
         ("client.ts", "axios('https://example.org/orders', {params: {method: 'PUT'}})", "GET"),
         ("client.ts", "axios('https://example.org/orders', {method: 'patch'})", "PATCH"),
         ("client.ts", "axios({url:'https://example.org/orders', ['method']: 'DELETE'})", "DELETE"),
@@ -462,6 +464,11 @@ def test_http_constructor_defaults_and_explicit_verbs(path, call, method):
         ("client.ts", "axios({url: '/orders', [key]: 'POST'})"),
         ("client.ts", "axios({url: '/orders', get method() { return 'POST' }})"),
         ("client.ts", "axios({url: '/orders'} || {})"),
+        ("client.ts", "axios.request(options)"),
+        ("client.ts", "axios.request({url: '/orders', method: verb})"),
+        ("client.ts", "axios.request({url: '/orders', ...options})"),
+        ("client.ts", "axios.request({url: '/orders'} && options || {})"),
+        ("client.ts", "client.request({url: '/orders'})"),
     ],
 )
 def test_http_constructor_never_guesses_dynamic_options(path, call):
