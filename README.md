@@ -137,6 +137,22 @@ The first build can take several minutes or longer on large repositories and
 uses your configured model. Commit or stash local changes before refreshing.
 IDE rules and new-project scaffolding are optional; see [the usage reference](docs/en/USAGE.md).
 
+### Living rules and pitfalls
+
+`rb-refresh` excludes test files from model-generated module docs and facts.
+Tests remain searchable with `rb-context` and visible in the local structure
+and dependency graph. RepoBrain recognizes directories such as `tests/` and
+filenames such as `test_cart.py`, `cart_test.go` and `cart.spec.ts`.
+Production files such as `latest.py` and `contest.ts` keep their normal ranking.
+The first refresh after this grouping change rebuilds older generations so
+their test documents do not carry over.
+
+Keep test-only failures and fixture changes out of the knowledge base. When a
+test exposes a production defect, use `rb log-pitfall` with the affected
+production source as the anchor. Both `rb log-pitfall` and `rb log-decision`
+ignore test anchors in mixed selections and reject test-only selections.
+See the [CLI examples](cli/README.md#living-rules-and-pitfalls).
+
 ## Support Matrix
 
 | Use | Environments | How to connect |

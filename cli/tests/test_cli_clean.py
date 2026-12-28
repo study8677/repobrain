@@ -36,7 +36,7 @@ def test_clean_reports_failed_directory_removal(tmp_path: Path, monkeypatch) -> 
 
 def test_clean_reports_failed_file_removal(tmp_path: Path, monkeypatch) -> None:
     """A file that cannot be unlinked is not counted as cleaned."""
-    memory = tmp_path / ".repobrain" / "memory"
+    memory = tmp_path / "artifacts" / "logs"
     memory.mkdir(parents=True)
     blocked = memory / "blocked.txt"
     blocked.write_text("keep me", encoding="utf-8")
@@ -101,13 +101,13 @@ def test_clean_reports_mixed_success_and_failures(tmp_path: Path, monkeypatch) -
     result = runner.invoke(app, ["clean", "--workspace", str(tmp_path), "--force"])
 
     assert result.exit_code == 1
-    assert "Cleaned 3" in result.output
+    assert "Cleaned 2" in result.output
     assert "Incomplete cleanup: 2" in result.output
     assert str(stuck_file) in result.output
     assert str(stuck_dir) in result.output
     assert not good_file.exists()
     assert not good_dir.exists()
-    assert not good_memory_file.exists()
+    assert good_memory_file.exists()
     assert stuck_file.exists()
     assert stuck_dir.exists()
     assert gitkeep.exists()
@@ -144,3 +144,16 @@ def test_clean_aborts_without_confirmation(tmp_path: Path) -> None:
 
     assert "Aborted" in result.output
     assert leftover.exists()
+
+
+def test_clean_preserves_persisted_memory(tmp_path: Path) -> None:
+    """rb clean must never delete .repobrain/memory/."""
+    memory = tmp_path / ".repobrain" / "memory"
+    memory.mkdir(parents=True)
+    kept = memory / "reports.md"
+    kept.write_text("persist", encoding="utf-8")
+
+    result = runner.invoke(app, ["clean", "--workspace", str(tmp_path), "--force"])
+
+    assert result.exit_code == 0
+    assert kept.read_text(encoding="utf-8") == "persist"

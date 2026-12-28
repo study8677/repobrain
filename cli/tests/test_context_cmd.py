@@ -225,6 +225,23 @@ def test_context_help_explains_default_schemas_and_override():
     assert "--task" in text and "--schema" in text
 
 
+def test_context_help_explains_evidence_selection_offline():
+    with patch("rb_cli.cli._run_hub") as run:
+        result = CliRunner().invoke(app, ["context", "--help"])
+    assert result.exit_code == 0
+    run.assert_not_called()
+    clean = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    text = " ".join(clean.replace("│", " ").split())
+    for flag, description in (
+        ("--anchor", "Literal symbol, route, event or error (repeatable)"),
+        ("--file", "Seed file, repo:path for a project (repeatable)"),
+        ("--expand", "Expand a current evidence ref (repeatable)"),
+        ("--impact", "Trace potential contract consumers"),
+        ("--budget", "Total JSON character budget (512–100000)"),
+    ):
+        assert description in text.split(flag, 1)[1].split("--", 1)[0]
+
+
 def test_context_wrapper_forwards_explicit_schema_overrides(tmp_path):
     runner = CliRunner()
     common = ["--workspace", str(tmp_path)]

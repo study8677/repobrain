@@ -23,6 +23,8 @@ def test_format_scan_report_basic() -> None:
         has_ci=True,
         has_docker=False,
         readme_snippet="# My Project",
+        entry_points={"src/contest.ts": "load()", "src/test_api.py": "test_only()"},
+        scanned_file_samples=["src/latest.py", "tests/suite.py"],
     )
     result = _format_scan_report(report)
     assert "Python: 10" in result
@@ -30,6 +32,8 @@ def test_format_scan_report_basic() -> None:
     assert "pyproject.toml" in result
     assert "src, tests" in result
     assert "My Project" in result
+    assert "load()" in result and "src/latest.py" in result
+    assert "test_only()" not in result and "tests/suite.py" not in result
 
 
 def test_format_scan_report_empty() -> None:
@@ -169,8 +173,10 @@ async def test_refresh_scan_only_can_be_enabled_from_env_file(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("has_production", [True, False])
 async def test_generic_host_runner_full_refresh_promotes_generation(
     tmp_path: Path,
+    has_production,
     monkeypatch,
     commit_workspace,
 ) -> None:
@@ -181,7 +187,7 @@ async def test_generic_host_runner_full_refresh_promotes_generation(
     runner = tmp_path.parent / f"{tmp_path.name}-generic-runner.py"
     runner.write_text(
         "import sys\n"
-        "sys.stdin.read()\n"
+        "assert 'TEST_ONLY_BODY' not in sys.stdin.read()\n"
         "print('# Generated\\n\\nHost runner output.')\n",
         encoding="utf-8",
     )
@@ -195,7 +201,11 @@ async def test_generic_host_runner_full_refresh_promotes_generation(
     monkeypatch.setenv("RB_HOST_COMMAND", f"{shlex.quote(sys.executable)} {shlex.quote(str(runner))}")
     monkeypatch.setenv("RB_HOST_OUTPUT_MODE", "stdout")
 
-    (tmp_path / "main.py").write_text("value = 1\n", encoding="utf-8")
+    if has_production:
+        (tmp_path / "latest.py").write_text("value = 1\n", encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/helpers.py").write_text("TEST_ONLY_BODY = 1\n", encoding="utf-8")
+    (tmp_path / "test_main.py").write_text("TEST_ONLY_BODY = 2\n", encoding="utf-8")
     commit_workspace(tmp_path)
 
     from repobrain_engine.config import reset_settings
@@ -211,10 +221,15 @@ async def test_generic_host_runner_full_refresh_promotes_generation(
     assert status.overall_status == "success"
     assert status.exit_code == 0
     assert not status.warnings
-    assert status.token_usage.attempts == status.token_usage.unmetered_attempts == 2
+    # One conventions call, plus a module call only for production code.
+    assert status.token_usage.attempts == status.token_usage.unmetered_attempts == (2 if has_production else 1)
+    assert status.stages["module_docs"] == ("success" if has_production else "skipped")
     assert "module_registry" in status.stage_durations_seconds
     assert generation_root is not None
-    assert "Generated" in (generation_root / "map.md").read_text(encoding="utf-8")
+    module_map = (generation_root / "map.md").read_text(encoding="utf-8")
+    assert ("Generated" in module_map) == has_production
+    assert ("latest.py" in module_map) == has_production
+    assert "test_main.py" not in module_map and "helpers.py" not in module_map
     assert (generation_root / "map_entries.json").is_file()
     assert (generation_root / "modules" / "_git_insights.md").exists()
 
@@ -463,6 +478,78 @@ def test_build_ask_context_includes_root_and_memory_docs(tmp_path: Path) -> None
     assert "AGENTS.md" in context
     assert ".repobrain/memory/reports.md" in context
     assert "Auth module needs cleanup" in context
+
+
+def test_build_ask_context_keeps_small_docs_next_to_an_oversized_structure(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """structure.md may be larger than the whole budget; the other docs must stay."""
+    monkeypatch.setenv("RB_ASK_CONTEXT_MAX_CHARS", "2000")
+    memory_dir = tmp_path / ".repobrain" / "memory"
+    memory_dir.mkdir(parents=True)
+    (tmp_path / ".repobrain" / "structure.md").write_text(
+        "FIRST ROW\n" + "x" * 5000 + "\nLAST ROW", encoding="utf-8"
+    )
+    (tmp_path / "AGENTS.md").write_text("Use the service layer", encoding="utf-8")
+    (memory_dir / "a.md").write_text("y" * 5000, encoding="utf-8")
+    (memory_dir / "b.md").write_text("Auth module needs cleanup", encoding="utf-8")
+
+    with caplog.at_level("WARNING"):
+        context = _build_ask_context(tmp_path)
+
+    assert "Use the service layer" in context
+    assert "Auth module needs cleanup" in context
+    # The leftover budget goes to the source with the highest priority.
+    assert "FIRST ROW" in context
+    assert "LAST ROW" not in context
+    assert "[truncated by RB_ASK_CONTEXT_MAX_CHARS]" in context
+    assert context.index("FIRST ROW") < context.index("Use the service layer")
+    assert "yyy" not in context
+    assert len(context) <= 2000 + len("\n\n") * 2
+    assert ".repobrain/structure.md" in caplog.text
+    assert ".repobrain/memory/a.md" in caplog.text
+
+
+def test_build_ask_context_preserves_living_knowledge_before_oversized_sources(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("RB_ASK_CONTEXT_MAX_CHARS", "2000")
+    rb_dir = tmp_path / ".repobrain"
+    rb_dir.mkdir()
+    (rb_dir / "rules.md").write_text("RULE-SENTINEL", encoding="utf-8")
+    (rb_dir / "structure.md").write_text("FIRST ROW\n" + "x" * 5000, encoding="utf-8")
+    (tmp_path / "AGENTS.md").write_text("SMALL DOC", encoding="utf-8")
+
+    context = _build_ask_context(tmp_path, "structure")
+
+    assert context.startswith("## RepoBrain Living Knowledge")
+    assert context.index("RULE-SENTINEL") < context.index("FIRST ROW") < context.index("SMALL DOC")
+    assert "[truncated by RB_ASK_CONTEXT_MAX_CHARS]" in context
+    assert len(context) <= 2000 + len("\n\n") * 2
+
+
+def test_build_ask_context_reads_a_source_that_is_not_utf8(tmp_path: Path) -> None:
+    (tmp_path / "AGENTS.md").write_bytes("Règle: use the service layer".encode("latin-1"))
+
+    context = _build_ask_context(tmp_path)
+
+    assert "gle: use the service layer" in context
+
+
+def test_build_ask_context_is_complete_and_quiet_within_budget(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    (tmp_path / "CONTEXT.md").write_text("Use the service layer", encoding="utf-8")
+    (tmp_path / "AGENTS.md").write_text("Read the docs first", encoding="utf-8")
+    expected = (
+        "--- CONTEXT.md ---\nUse the service layer\n\n--- AGENTS.md ---\nRead the docs first"
+    )
+    # The separator between two sources is not part of the budget.
+    monkeypatch.setenv("RB_ASK_CONTEXT_MAX_CHARS", str(len(expected) - len("\n\n")))
+
+    with caplog.at_level("WARNING"):
+        assert _build_ask_context(tmp_path) == expected
+    assert not caplog.records
 
 
 def test_load_project_context_includes_conventions_and_registry(tmp_path: Path) -> None:

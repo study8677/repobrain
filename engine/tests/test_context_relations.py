@@ -399,6 +399,82 @@ def test_url_keyword_is_never_guessed(path, text):
     assert extract_relations(path, text) == []
 
 
+@pytest.mark.parametrize("route", ["'/orders'", "path='/orders'", "rule='/orders'"])
+def test_flask_literal_route_links_to_client(route):
+    records = [
+        *_rows("web", "orders.ts", "axios.post('/orders', data)"),
+        *_rows("api", "orders.py", f"@app.route({route}, methods=['POST'])\ndef create(): pass"),
+    ]
+    assert (records[1]["key"], records[1]["symbol"]) == ("POST /orders", "create")
+    [edge] = link_relations(records)
+    assert (edge["source"], edge["target"]) == (0, 1)
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        "rule=endpoint",
+        "rule='/orders' + suffix",
+        "rule=['/orders']",
+        "'/orders', rule='/other'",
+        "endpoint, rule='/orders'",
+        "rule='/orders', path='/other'",
+        "rule=endpoint, path='/other'",
+        "rule='/orders', rule='/other'",
+        "rule='/orders', **options",
+    ],
+)
+def test_flask_route_rejects_dynamic_or_conflicting_rules(route):
+    assert extract_relations("app.py", f"@app.route({route})\ndef create(): pass") == []
+
+
+@pytest.mark.parametrize(
+    ("path", "call", "method"),
+    [
+        ("client.go", 'http.NewRequest("", "https://example.org/orders", nil)', "GET"),
+        ("client.go", 'http.NewRequestWithContext(ctx, "", "https://example.org/orders", nil)', "GET"),
+        ("client.go", 'http.NewRequest("POST", "https://example.org/orders", nil)', "POST"),
+        ("client.js", "axios({url:'https://example.org/orders'})", "GET"),
+        ("client.js", "axios('https://example.org/orders')", "GET"),
+        ("client.js", "axios.request({url:'https://example.org/orders'})", "GET"),
+        ("client.ts", "axios.request({url:'https://example.org/orders', method: 'put'})", "PUT"),
+        ("client.ts", "axios('https://example.org/orders', {params: {method: 'PUT'}})", "GET"),
+        ("client.ts", "axios('https://example.org/orders', {method: 'patch'})", "PATCH"),
+        ("client.ts", "axios({url:'https://example.org/orders', ['method']: 'DELETE'})", "DELETE"),
+    ],
+)
+def test_http_constructor_defaults_and_explicit_verbs(path, call, method):
+    [row] = extract_relations(path, call)
+    assert (row["role"], row["key"], row["scope"]) == ("client", f"{method} /orders", "example.org")
+
+
+@pytest.mark.parametrize(
+    ("path", "call"),
+    [
+        ("client.go", 'http.NewRequest(method, "/orders", nil)'),
+        ("client.go", 'http.NewRequestWithContext(ctx, "" + verb, "/orders", nil)'),
+        ("client.go", 'http.NewRequest("", "/orders" + suffix, nil)'),
+        ("client.ts", "axios(url)"),
+        ("client.ts", "axios('/orders', options)"),
+        ("client.ts", "axios('/orders', {url: '/other'})"),
+        ("client.ts", "axios({url: '/orders', method})"),
+        ("client.ts", "axios({url: '/orders', method: verb})"),
+        ("client.ts", "axios({url: '/orders', method: 'POST', method: 'GET'})"),
+        ("client.ts", "axios({url: '/orders', ...options})"),
+        ("client.ts", "axios({url: '/orders', [key]: 'POST'})"),
+        ("client.ts", "axios({url: '/orders', get method() { return 'POST' }})"),
+        ("client.ts", "axios({url: '/orders'} || {})"),
+        ("client.ts", "axios.request(options)"),
+        ("client.ts", "axios.request({url: '/orders', method: verb})"),
+        ("client.ts", "axios.request({url: '/orders', ...options})"),
+        ("client.ts", "axios.request({url: '/orders'} && options || {})"),
+        ("client.ts", "client.request({url: '/orders'})"),
+    ],
+)
+def test_http_constructor_never_guesses_dynamic_options(path, call):
+    assert extract_relations(path, call) == []
+
+
 @pytest.mark.parametrize("field_name", ["parcel", "package"])
 def test_proto_message_field_named_package_preserves_rpc_relations(field_name):
     proto = f"""syntax = "proto3";
@@ -446,6 +522,65 @@ service Shipping {
     assert [(r["kind"], r["role"], r["key"], r["symbol"]) for r in extracted] == [
         ("rpc", "server", "Shipping/Track", "Shipping.Track"),
     ]
+
+
+@pytest.mark.parametrize("package_first", [True, False])
+def test_rpc_file_package_applies_to_services_in_either_order(package_first):
+    package = "package shipping.v1;"
+    body = """message Request { string package = 1; }
+service Shipping { rpc Track(Request) returns (Response); }
+message Response {}"""
+    proto = f"{package}\n{body}" if package_first else f"{body}\n{package}"
+    records = [
+        *_rows("api", "shipping.proto", proto),
+        *_rows("v1", "client.py", "channel.unary_unary('/shipping.v1.Shipping/Track')"),
+        *_rows("v2", "client.py", "channel.unary_unary('/shipping.v2.Shipping/Track')"),
+    ]
+    assert records[0]["key"] == "shipping.v1.Shipping/Track"
+    assert records[0]["symbol"] == "shipping.v1.Shipping.Track"
+    [link], limited = scoped_links(records, [0])
+    assert not limited
+    assert (link["source"], link["target"], link["confidence"]) == (1, 0, "matched")
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        "",
+        ": pb.ShippingStub",
+        ': "pb.ShippingStub"',
+        ": Optional[pb.ShippingStub]",
+        ": pb.ShippingStub | None",
+    ],
+)
+def test_python_stub_binding_uses_constructor_and_respects_scope(annotation):
+    source = f"""def ship():
+    client{annotation} = pb.ShippingStub(channel)
+    client.Track(request)
+    client{annotation} = other
+    client.AfterReassignment(request)
+
+def unrelated(client):
+    client.Track(request)
+"""
+    records = [
+        *_rows("cli", "client.py", source),
+        *_rows("api", "shipping.proto", "service Shipping { rpc Track(A) returns (B); }"),
+    ]
+    client, _ = records
+    assert (client["role"], client["key"], client["line"]) == ("client", "Shipping/Track", 3)
+    [link] = link_relations(records)
+    assert (link["source"], link["target"], link["confidence"]) == (0, 1, "candidate")
+
+
+def test_python_stub_annotation_alone_never_binds_a_client():
+    source = """client: pb.ShippingStub = other
+client.Track(request)
+client = pb.ShippingStub(channel)
+client: "Other" = other
+client.Track(request)
+"""
+    assert extract_relations("client.py", source) == []
 
 
 def test_rpc_qualified_paths_prevent_collisions_and_disclose_declarations():
@@ -696,6 +831,150 @@ def handler(): pass
             [],
         ),
         (
+            "api.py",
+            """router = APIRouter()
+@router.get('/shop')
+def handler(): pass
+""",
+            ["GET /shop"],
+        ),
+        (
+            "api.py",
+            """router = APIRouter(prefix='')
+@router.get('/shop')
+def handler(): pass
+""",
+            ["GET /shop"],
+        ),
+        (
+            "api.py",
+            """router = APIRouter(prefix="", tags=['shop'])
+@router.get('/shop')
+def handler(): pass
+""",
+            ["GET /shop"],
+        ),
+        (
+            "api.py",
+            """router = APIRouter(prefix='/v1')
+@router.get('/shop')
+def handler(): pass
+""",
+            ["GET /v1/shop"],
+        ),
+        (
+            "api.py",
+            """router = APIRouter(prefix='', **options)
+@router.get('/shop')
+def handler(): pass
+""",
+            [],
+        ),
+        (
+            "api.py",
+            """router = APIRouter(prefix='' or service_prefix)
+@router.get('/shop')
+def handler(): pass
+""",
+            [],
+        ),
+        (
+            "api.py",
+            """router = APIRouter(prefix=None)
+@router.get('/shop')
+def handler(): pass
+""",
+            [],
+        ),
+        (
+            "api.py",
+            """router = APIRouter(prefix='/v1', meta=dict(prefix=''))
+@router.get('/shop')
+def handler(): pass
+""",
+            ["GET /v1/shop"],
+        ),
+        (
+            "api.py",
+            """router = APIRouter(prefix='', prefix='/v1')
+@router.get('/shop')
+def handler(): pass
+""",
+            [],
+        ),
+        (
+            "api.py",
+            """bp = Blueprint('shop', __name__, url_prefix='/v1')
+@bp.route('/shop', methods=['POST'])
+def handler(): pass
+""",
+            ["POST /v1/shop"],
+        ),
+        (
+            "api.py",
+            """bp = flask.Blueprint('shop', __name__, url_prefix='/v1/')
+@bp.get('/shop')
+def handler(): pass
+""",
+            ["GET /v1/shop"],
+        ),
+        (
+            "api.py",
+            """bp = Blueprint('shop', __name__)
+@bp.route('/shop')
+def handler(): pass
+""",
+            ["GET /shop"],
+        ),
+        (
+            "api.py",
+            """bp = Blueprint('shop', __name__, url_prefix=service_prefix)
+@bp.route('/shop')
+def handler(): pass
+""",
+            [],
+        ),
+        (
+            "api.py",
+            """bp = Blueprint('shop', __name__, url_prefix='')
+@bp.route('/shop')
+def handler(): pass
+""",
+            ["GET /shop"],
+        ),
+        (
+            "api.py",
+            """bp = Blueprint('shop', __name__, url_prefix="", template_folder='t')
+@bp.route('/shop')
+def handler(): pass
+""",
+            ["GET /shop"],
+        ),
+        (
+            "api.py",
+            """bp = Blueprint('shop', __name__, url_prefix=None)
+@bp.route('/shop')
+def handler(): pass
+""",
+            ["GET /shop"],
+        ),
+        (
+            "api.py",
+            """bp = Blueprint('shop', __name__, url_prefix=None or service_prefix)
+@bp.route('/shop')
+def handler(): pass
+""",
+            [],
+        ),
+        (
+            "api.py",
+            """bp = Blueprint('shop', __name__, url_prefix='', **options)
+@bp.route('/shop')
+def handler(): pass
+""",
+            [],
+        ),
+        (
             "api.java",
             """@RequestMapping("/v2")
 class ShopController {
@@ -884,6 +1163,79 @@ def test_literal_contract_selecting_both_endpoints_still_reports_consumers():
     assert [
         (r["via"], r["index"]) for r in impact_relations(records, links, [0, 1, 2, 3])
     ] == [(1, 0), (2, 3)]
+
+
+@pytest.mark.parametrize(
+    ("publisher", "compatible", "conflict"),
+    [
+        ("broker='blue'", "broker='blue'", "broker='green'"),
+        ("namespace='orders'", "namespace='orders'", "namespace='other'"),
+        (
+            "broker='blue', namespace='orders'",
+            "namespace='orders', broker='blue'",
+            "namespace='orders', broker='green'",
+        ),
+        (
+            "namespace='orders', broker='blue'",
+            "broker='blue', namespace='orders'",
+            "namespace='other', broker='blue'",
+        ),
+        (
+            "cluster='prod', broker='blue'",
+            "broker='blue', cluster='prod'",
+            "cluster='demo', broker='blue'",
+        ),
+    ],
+)
+def test_event_scope_excludes_conflicts_in_both_directions(publisher, compatible, conflict):
+    records = [
+        *_rows("api", "send.py", f"publish('orders.new', item, {publisher})"),
+        *_rows("jobs", "save.py", f"@bus.subscribe('orders.new', {compatible})"),
+        *_rows("other", "save.py", f"@bus.subscribe('orders.new', {conflict})"),
+    ]
+    for seed in (0, 1):
+        [edge], limited = scoped_links(records, [seed], max_hops=1)
+        assert not limited
+        assert (edge["source"], edge["target"], edge["confidence"]) == (0, 1, "matched")
+    assert scoped_links(records, [2], max_hops=1) == ([], False)
+
+
+@pytest.mark.parametrize(
+    ("publisher", "consumer"),
+    [
+        ("broker='blue', namespace='orders'", "broker='blue'"),
+        ("namespace='orders'", "namespace='orders', broker='blue'"),
+        ("namespace='orders', broker=host", "namespace='orders', broker=host"),
+        ("broker='blue'", "namespace='blue'"),
+    ],
+)
+def test_partial_or_unknown_event_scope_is_only_a_candidate(publisher, consumer):
+    records = [
+        *_rows("api", "send.py", f"publish('orders.new', item, {publisher})"),
+        *_rows("jobs", "save.py", f"@bus.subscribe('orders.new', {consumer})"),
+    ]
+    for seed in (0, 1):
+        [edge], _ = scoped_links(records, [seed], max_hops=1)
+        assert edge["confidence"] == "candidate"
+
+
+def test_event_ambiguity_counts_distinguish_equal_values_in_different_fields():
+    records = [
+        *_rows("one", "send.py", "publish('orders.new', item, broker='blue')"),
+        *_rows("two", "send.py", "publish('orders.new', item, namespace='blue')"),
+        *_rows("jobs", "save.py", "subscribe('orders.new', broker='blue')"),
+        *_rows("other", "save.py", "subscribe('orders.new', broker='green')"),
+    ]
+    edges, _ = scoped_links(records, [2], max_hops=1)
+    assert [(e["source"], e["confidence"]) for e in edges] == [(0, "matched"), (1, "ambiguous")]
+
+
+def test_combined_event_scope_preserves_broker_url_hygiene():
+    call = "publish('orders.new', item, namespace='orders', broker='amqp://{host}/v1?debug=true')"
+    assert extract_relations("send.py", call.format(host="user:password@broker")) == []
+    [row] = extract_relations("send.py", call.format(host="BLUE"))
+    assert "amqp://blue/v1" in row["scope"]
+    assert "debug" not in json.dumps(row)
 
 
 def test_conflicting_brokers_never_create_a_cross_domain_link():
@@ -1548,3 +1900,24 @@ def test_vue_script_is_excluded_before_lexing_unlike_equivalent_typescript(monke
 )
 def test_vue_and_typescript_template_text_and_comments_produce_no_relations(path, source):
     assert extract_relations(path, source) == []
+
+
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_context_index_reextracts_empty_apirouter_prefix_from_v15(tmp_path, quote):
+    from repobrain_engine.hub import context_index
+
+    source = (
+        f"router = APIRouter(prefix={quote}{quote})\n"
+        "@router.get('/shop')\n"
+        "def handler(): pass\n"
+    )
+    (tmp_path / "api.py").write_text(source, encoding="utf-8")
+    hashes = {"api.py": "unchanged"}
+    previous = {
+        "file_hashes": hashes,
+        "context_index": {"version": 15, "records": {"api.py": []}},
+    }
+    rebuilt = context_index.build_context_index(tmp_path, hashes, previous)
+    assert rebuilt["version"] > 15
+    assert [r["key"] for r in rebuilt["records"]["api.py"]] == ["GET /shop"]
+    assert rebuilt == context_index.build_context_index(tmp_path, hashes, None)

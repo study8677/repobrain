@@ -11,3 +11,5 @@ When tracing behavior or assessing a change with unclear scope, prefer
 Use `--anchor` for exact symbols. Check coverage, limitations and current
 files before relying on model interpretations. Local edits in known files can proceed
 without a query. See `AGENTS.md` for project scope and optional model Q&A.
+
+Never generate KB docs for test files. Do not log test-only failures or fixture changes as pitfalls, rules, or decisions.

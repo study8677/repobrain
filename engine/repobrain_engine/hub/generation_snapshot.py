@@ -19,7 +19,7 @@ from ._utils import redact_secrets, run_git
 from .storage import active_generation_root, atomic_write_json
 
 SNAPSHOT_SCHEMA_VERSION = 1
-GROUPING_VERSION = "functional-groups-v2"
+GROUPING_VERSION = "functional-groups-v3"
 
 
 class IncrementalRefreshError(RuntimeError):

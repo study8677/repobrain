@@ -7,7 +7,9 @@ retrieval helpers live in :mod:`ask_retrieval`.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import re
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -16,6 +18,7 @@ from repobrain_engine._answer_format import WORKSPACE_CHANGE_SUFFIX
 from repobrain_engine.hub.ask_context import (  # noqa: F401
     _build_ask_context,
     _build_graph_skill_context,
+    _build_living_knowledge_section,
     _build_workspace_health_notices,
     _count_commit_lag,
     _get_refresh_commit_lag,
@@ -28,6 +31,7 @@ from repobrain_engine.hub.ask_context import (  # noqa: F401
     _parse_router_output,
     _prepend_reader_failure_banner,
     _prepend_workspace_health_notices,
+    _query_living_knowledge_for_ask,
     _read_context_file,
     _structured_artifacts_available,
 )
@@ -59,6 +63,7 @@ from repobrain_engine.hub.ask_retrieval import (  # noqa: F401
 )
 from repobrain_engine.hub.storage import control_root
 from repobrain_engine.hub.working_context import (
+    WorkingContext,
     collect_working_context,
     current_working_context,
     use_working_context,
@@ -219,6 +224,18 @@ async def _ask_pipeline_once(workspace: Path, question: str) -> AnswerResult:
     return as_answer(await _ask_with_legacy_swarm(workspace, question))
 
 
+_HOST_AGENT_HEADER_RE = re.compile(r"(?m)^## \.repobrain/agents/([^\n]+)$")
+
+
+def _extract_host_selected_paths(selection_text: str) -> list[str]:
+    paths: list[str] = []
+    for raw in _HOST_AGENT_HEADER_RE.findall(selection_text or ""):
+        label = raw.strip().removesuffix(".md")
+        if label and label not in paths:
+            paths.append(label)
+    return paths
+
+
 async def _ask_with_host_runner(workspace: Path, question: str, settings) -> AnswerResult:
     """Run an explicit local host runner instead of the Agent SDK provider path."""
     from repobrain_engine.hub.host_runner import HostRunnerError, run_host_runner
@@ -228,14 +245,27 @@ async def _ask_with_host_runner(workspace: Path, question: str, settings) -> Ans
     if retrieval_mode in {"1", "true", "yes", "2"}:
         retrieval_evidence = _build_retrieval_semantic_answer(workspace, question)
         if retrieval_evidence and retrieval_mode == "2":
+            living_result, living_md = _query_living_knowledge_for_ask(workspace, question)
             print("[1/2] Retrieval-first answer hit; skipping host runner.", file=sys.stderr)
-            return AnswerResult(retrieval_evidence)
+            body = f"{living_md}\n\n{retrieval_evidence}" if living_md else retrieval_evidence
+            return AnswerResult(body, limitations=list(living_result["warnings"]))
 
     print("[1/2] Gathering project context for local host runner...", file=sys.stderr)
     selection = await host_knowledge(workspace, question, settings)
     if selection.failure:
         raise HostRunnerError(selection.failure)
-    context_parts = [_build_ask_context(workspace, question), selection.text]
+    selected_paths = _extract_host_selected_paths(selection.text)
+    living_result, _ = _query_living_knowledge_for_ask(
+        workspace,
+        question,
+        paths=selected_paths or None,
+    )
+    ask_ctx = (
+        _build_ask_context(workspace, question, paths=selected_paths)
+        if selected_paths
+        else _build_ask_context(workspace, question)
+    )
+    context_parts = [ask_ctx, selection.text]
     context = "\n\n".join(part for part in context_parts if part.strip())
     graph_context = _build_graph_skill_context(workspace, question) if _is_structure_query(question) else None
 
@@ -258,7 +288,8 @@ async def _ask_with_host_runner(workspace: Path, question: str, settings) -> Ans
         max_context_chars=settings.RB_HOST_MAX_CONTEXT_CHARS,
     )
 
-    return as_answer(result).with_limitations(selection.limitations)
+    limitations = [*living_result["warnings"], *selection.limitations]
+    return as_answer(result).with_limitations(limitations)
 
 
 async def _build_host_runner_agent_context(workspace: Path, question: str, settings) -> str:
@@ -302,8 +333,9 @@ async def _ask_with_legacy_swarm(workspace: Path, question: str) -> str:
     if retrieval_mode in {"1", "true", "yes", "2"}:
         retrieval_evidence = _build_retrieval_semantic_answer(workspace, question)
         if retrieval_evidence and retrieval_mode == "2":
+            living_md = _build_living_knowledge_section(workspace, question)
             print("[2/3] Retrieval-first answer hit; skipping LLM.", file=sys.stderr)
-            return retrieval_evidence
+            return f"{living_md}\n\n{retrieval_evidence}" if living_md else retrieval_evidence
 
     context = _build_ask_context(workspace, question)
     graph_skill_context = None
@@ -334,6 +366,31 @@ async def _ask_with_legacy_swarm(workspace: Path, question: str) -> str:
     return result_text
 
 
+def _inject_living_knowledge_into_packet(
+    packet: dict,
+    living_result: dict,
+) -> dict:
+    """Place top-priority living knowledge right after ``schema`` when absent."""
+    if "living_knowledge" in packet:
+        return packet
+    lk_block = {
+        "priority": "highest",
+        "guardrails": living_result["guardrails"],
+        "pitfalls": living_result["pitfalls"],
+        "decisions": living_result["decisions"],
+        "rules": [living_result["rules"]] if living_result["rules"] is not None else [],
+        "warnings": living_result["warnings"],
+    }
+    ordered: dict = {}
+    if "schema" in packet:
+        ordered["schema"] = packet["schema"]
+    ordered["living_knowledge"] = lk_block
+    for key, value in packet.items():
+        if key not in ("schema", "living_knowledge"):
+            ordered[key] = value
+    return ordered
+
+
 async def _ask_with_structured_facts(workspace: Path, question: str) -> AnswerResult | None:
     """Query the pinned generation once. A stale result must not reopen old Markdown."""
     from .task_context import answer_context
@@ -341,7 +398,68 @@ async def _ask_with_structured_facts(workspace: Path, question: str) -> AnswerRe
     payload = await asyncio.to_thread(answer_context, workspace, question)
     if not payload:
         return None  # Older generation without structured analysis
-    return await answer_from_context(workspace, question, payload)
+
+    try:
+        packet = json.loads(payload)
+    except json.JSONDecodeError:
+        return await answer_from_context(workspace, question, payload)
+    if not isinstance(packet, dict):
+        return await answer_from_context(workspace, question, payload)
+
+    ev_paths: list[str] = []
+    ev_symbols: list[str] = []
+    evidence = packet.get("evidence")
+    if isinstance(evidence, list):
+        for row in evidence:
+            if not isinstance(row, dict):
+                continue
+            path = row.get("path")
+            if isinstance(path, str) and path.strip() and path.strip() not in ev_paths:
+                ev_paths.append(path.strip())
+            symbol = row.get("symbol")
+            if isinstance(symbol, str) and symbol.strip() and symbol.strip() not in ev_symbols:
+                ev_symbols.append(symbol.strip())
+
+    living_result, living_md = _query_living_knowledge_for_ask(
+        workspace,
+        question,
+        paths=ev_paths or None,
+        symbols=ev_symbols or None,
+        max_chars=8_000,
+    )
+    if not living_md:
+        return await answer_from_context(workspace, question, payload)
+
+    if isinstance(evidence, list) and not evidence:
+        raw_gaps = packet.get("limitations", [])
+        if isinstance(raw_gaps, list) and all(isinstance(g, str) for g in raw_gaps):
+            merged_gaps = list(dict.fromkeys([*living_result["warnings"], *raw_gaps]))
+            return AnswerResult(
+                f"{living_md}\n\nNo current source evidence matched this question.",
+                limitations=merged_gaps,
+            )
+
+    enriched = _inject_living_knowledge_into_packet(packet, living_result)
+    enriched_payload = (
+        payload
+        if enriched is packet
+        else json.dumps(enriched, ensure_ascii=False, separators=(",", ":"))
+    )
+
+    cur = current_working_context()
+    prompt_with_living = "\n\n".join(filter(None, (living_md, cur.prompt)))
+    with use_working_context(
+        WorkingContext(
+            prompt=prompt_with_living,
+            notice=cur.notice,
+            fingerprint=cur.fingerprint,
+        )
+    ):
+        result = await answer_from_context(workspace, question, enriched_payload)
+
+    if living_result["warnings"]:
+        result = result.with_limitations(living_result["warnings"])
+    return result
 
 
 async def _ask_with_agent_md(workspace: Path, question: str) -> str | None:

@@ -1,0 +1,600 @@
+{
+  "benchmark_version": "1.1.0",
+  "suite_e_polyglot": {
+    "noise_records": 50,
+    "controls": {
+      "cli/covered.py": "from pathlib import Path\ndef covered(workspace): return Path(workspace).expanduser().resolve()\n",
+      "src/unrelated.ts": "export const theme = 'dark';\n"
+    },
+    "before": {
+      "cli/new.py": "from pathlib import Path\nfrom os.path import expanduser\ndef new_command(workspace):\n    return Path(workspace)\n",
+      "web/cart.ts": "export function price(p?: number) {\n    return defaultIfFalsy(p, 1);\n}\n",
+      "queue/retry.go": "package queue\nfunc retry(attempts, limit int) bool {\n    return attempts <= limit\n}\n",
+      "src/Cache.java": "class Cache {\n    int key(String name) {\n        return sharedKey(name);\n    }\n}\n",
+      "lib/pay.rs": "pub fn cents(n: i64) -> i64 {\n    return n.wrapping_mul(100);\n}\n"
+    },
+    "fixes": [
+      ["cli/new.py", "tests/test_workspace.py", "fix(cli): expand the home directory", "from pathlib import Path\nfrom os.path import expanduser\ndef new_command(workspace):\n    return Path(expanduser(workspace))\n"],
+      ["web/cart.ts", "web/cart.test.ts", "bugfix: preserve zero price", "export function price(p?: number) {\n    return defaultIfNullish(p, 1);\n}\n"],
+      ["queue/retry.go", "queue/retry_test.go", "Revert extra retry", "package queue\nfunc retry(attempts, limit int) bool {\n    return attempts < limit\n}\n"],
+      ["src/Cache.java", "src/CacheTest.java", "fix: isolate cache", "class Cache {\n    int key(String name) {\n        return tenantKey(name);\n    }\n}\n"],
+      ["lib/pay.rs", "lib/tests.rs", "fix(pay): 避免金额溢出", "pub fn cents(n: i64) -> i64 {\n    return n.saturating_mul(100);\n}\n"]
+    ]
+  },
+  "suite_f_decay_days": [0, 89, 90, 180],
+  "description": "Offline deterministic bilingual (EN + ZH) benchmark fixtures for RepoBrain Living Knowledge: hidden engineering constraints, drift/expiry freshness, 2-hit guardrail graduation, and deterministic violation interception.",
+  "reference_timestamps": {
+    "seed_time": "2026-07-01T09:00:00Z",
+    "eval_time": "2026-07-15T12:00:00Z",
+    "eod_valid_time": "2026-07-15T23:59:59Z",
+    "eod_cutoff_time": "2026-07-16T00:00:00Z",
+    "far_future_time": "2030-01-01T00:00:00Z"
+  },
+  "workspace_files": {
+    "src/payments/refund.py": "from decimal import Decimal, ROUND_HALF_UP\n\ndef acquire_refund_lock(order_id: str, idempotency_key: str) -> str:\n    return f\"lock:{order_id}:{idempotency_key}\"\n\ndef issue_refund(order_id: str, amount_str: str, idempotency_key: str) -> int:\n    lock_token = acquire_refund_lock(order_id, idempotency_key)\n    cents = int((Decimal(amount_str) * Decimal(\"100\")).quantize(Decimal(\"1\"), rounding=ROUND_HALF_UP))\n    return cents if lock_token else 0\n",
+    "src/runner/proc.py": "import subprocess\n\ndef run_git_cmd(args: list[str], cwd: str) -> str:\n    completed = subprocess.run([\"git\", \"-c\", \"core.quotepath=false\", *args], cwd=cwd, capture_output=True, text=True, encoding=\"utf-8\", errors=\"replace\", check=False)\n    return completed.stdout\n",
+    "src/storage/state.py": "import os\nfrom pathlib import Path\n\ndef save_checkpoint(target: Path, payload: str) -> None:\n    tmp = target.with_suffix(target.suffix + \".tmp\")\n    tmp.write_text(payload, encoding=\"utf-8\")\n    os.replace(tmp, target)\n",
+    "src/mcp/context_state.py": "from contextvars import ContextVar\nfrom dataclasses import dataclass\n\n@dataclass(frozen=True)\nclass RequestContext:\n    tenant_token: str\n    workspace_root: str\n\nREQUEST_CTX: ContextVar[RequestContext | None] = ContextVar(\"REQUEST_CTX\", default=None)\n",
+    "src/mcp/handlers.py": "from .context_state import REQUEST_CTX, RequestContext\n\ndef handle_tool_call(token: str, workspace: str) -> str:\n    reset_tok = REQUEST_CTX.set(RequestContext(tenant_token=token, workspace_root=workspace))\n    try:\n        ctx = REQUEST_CTX.get()\n        return ctx.workspace_root if ctx else \"\"\n    finally:\n        REQUEST_CTX.reset(reset_tok)\n",
+    "src/ui/theme.py": "def compile_palette(mode: str) -> dict[str, str]:\n    if mode == \"dark\":\n        return {\"fg\": \"#f5f5f5\", \"bg\": \"#1b1b1f\"}\n    return {\"fg\": \"#1b1b1f\", \"bg\": \"#ffffff\"}\n",
+    "src/analytics/export_csv.py": "import csv\nimport io\n\ndef render_daily_csv(rows: list[dict[str, str]]) -> str:\n    buf = io.StringIO()\n    writer = csv.DictWriter(buf, fieldnames=[\"report_date\", \"total\"])\n    writer.writeheader()\n    writer.writerows(rows)\n    return buf.getvalue()\n",
+    "src/notifications/mailer.py": "import random\n\ndef send_weekly_digest(recipient: str, attempt: int = 1) -> float:\n    jitter = random.uniform(0.1, 0.5)\n    return min(30.0, (2 ** attempt) + jitter)\n",
+    "src/health/ping.py": "def liveness_probe() -> tuple[int, str]:\n    return 204, \"healthy\"\n"
+  },
+  "suite_a_recall": {
+    "rules_md": "# Project Hidden Engineering Rules (隐性工程约束)\n\n1. **Cross-Platform UTF-8 Subprocesses**: Always pass `encoding='utf-8', errors='replace'` to `subprocess.run`; never rely on platform default locale codecs.\n2. **Atomic Snapshot Persistence**: Persist JSON/Markdown state via sibling `.tmp` + `os.replace`, never in-place truncation.\n3. **MCP Task-Local Isolation**: Long-lived MCP servers must use `ContextVar` (`REQUEST_CTX`), never process-global `os.environ` mutation.\n4. **Exact Monetary Arithmetic**: Financial settlement and refund amounts must use `Decimal` or integer minor units (`amount_cents`), never binary `float`.\n",
+    "legacy_decisions_log_md": "# Decision Log\n\n## 2026-06-20 10:30:00 UTC\n\n**Decision:** Pass `-c core.quotepath=false` and explicit UTF-8 decoding in `run_git_cmd` subprocess wrappers.\n\n**Rationale:** Non-ASCII CJK filenames in Git status output otherwise octal-escape or fail locale decoding on Windows workers.\n",
+    "pitfalls": [
+      {
+        "pitfall_id": "pitfall-win-utf8",
+        "title": "Windows Git subprocess GBK/cp1252 UnicodeDecodeError (Windows 平台 Git 输出编码解码崩溃)",
+        "symptom": "subprocess.run(..., text=True) without encoding='utf-8' raises UnicodeDecodeError on Windows when commit messages contain CJK characters",
+        "root_cause": "Python defaults to locale.getpreferredencoding() (cp1252/gbk) on Windows unless encoding='utf-8' is explicit",
+        "prevention_rule": "Never call `subprocess.run(` with `text=True` without explicit `encoding=\"utf-8\"` in `run_git_cmd`.",
+        "scope": ["src/runner"],
+        "anchors": [
+          {
+            "file": "src/runner/proc.py",
+            "line": 3,
+            "end_line": 5,
+            "symbol": "run_git_cmd",
+            "quote": "encoding=\"utf-8\""
+          }
+        ],
+        "terms": ["UnicodeDecodeError", "cp1252", "gbk", "run_git_cmd", "编码解码"],
+        "graduate": false
+      },
+      {
+        "pitfall_id": "pitfall-mcp-environ",
+        "title": "Concurrent MCP tenant credential leak via global environ (MCP 服务多租户并发环境变量串号)",
+        "symptom": "Mutating os.environ['TENANT_CREDENTIAL'] per request leaks credentials across concurrent asyncio MCP requests",
+        "root_cause": "os.environ is process-global across all asyncio tasks inside long-lived rb-mcp servers",
+        "prevention_rule": "禁止在 MCP 处理器中修改 `os.environ[`；必须使用 `ContextVar` (`REQUEST_CTX`) 传递请求级凭证。",
+        "scope": ["src/mcp"],
+        "anchors": [
+          {
+            "file": "src/mcp/context_state.py",
+            "line": 4,
+            "end_line": 9,
+            "symbol": "RequestContext",
+            "quote": "ContextVar(\"REQUEST_CTX\""
+          }
+        ],
+        "terms": ["ContextVar", "REQUEST_CTX", "environ", "tenant_credential", "多租户串号", "环境变量污染"],
+        "graduate": true
+      },
+      {
+        "pitfall_id": "pitfall-float-refund",
+        "title": "Binary float cent-rounding drift in refund settlement (退款结算金额二进制浮点舍入失真)",
+        "symptom": "int(float('19.99') * 100) evaluates to 1998 instead of 1999 cents, causing ledger reconciliation mismatches",
+        "root_cause": "IEEE-754 binary floating-point cannot represent 19.99 exactly",
+        "prevention_rule": "Never use `float(` for monetary settlement in `issue_refund`; always quantize `Decimal` to integer cents with `ROUND_HALF_UP`.",
+        "scope": ["src/payments/refund.py"],
+        "anchors": [
+          {
+            "file": "src/payments/refund.py",
+            "line": 6,
+            "end_line": 9,
+            "symbol": "issue_refund",
+            "quote": "ROUND_HALF_UP"
+          }
+        ],
+        "terms": ["Decimal", "ROUND_HALF_UP", "issue_refund", "浮点舍入", "退款结算"],
+        "graduate": false
+      },
+      {
+        "pitfall_id": "pitfall-non-atomic-write",
+        "title": "In-place checkpoint write_text truncation on crash (状态快照原地覆写导致断电半截损坏)",
+        "symptom": "SIGKILL or power loss mid-write leaves 0-byte or half-written checkpoint JSON files that fail startup recovery",
+        "root_cause": "Opening target file with mode 'w' truncates existing content before new bytes are flushed",
+        "prevention_rule": "Never overwrite target checkpoint directly; write to `.tmp` sibling and commit atomically via `os.replace`.",
+        "scope": ["src/storage"],
+        "anchors": [
+          {
+            "file": "src/storage/state.py",
+            "line": 4,
+            "end_line": 7,
+            "symbol": "save_checkpoint",
+            "quote": "os.replace(tmp, target)"
+          }
+        ],
+        "terms": ["save_checkpoint", "atomic_write", "fsync", "原地覆写", "半截损坏"],
+        "graduate": false
+      },
+      {
+        "pitfall_id": "distractor-ui-contrast",
+        "title": "Dark-mode hover swatch fails WCAG AA contrast threshold",
+        "symptom": "Muted gray text #777777 over #555555 card surface drops below 4.5:1 luminosity ratio",
+        "root_cause": "Unvalidated HSL lightness step in theme compiler",
+        "prevention_rule": "Keep foreground-background contrast ratio >= 4.5:1 in `compile_palette`.",
+        "scope": ["src/ui"],
+        "anchors": [
+          {
+            "file": "src/ui/theme.py",
+            "line": 1,
+            "end_line": 4,
+            "symbol": "compile_palette",
+            "quote": "#1b1b1f"
+          }
+        ],
+        "terms": ["WCAG", "compile_palette", "luminosity"],
+        "graduate": false,
+        "is_distractor": true
+      },
+      {
+        "pitfall_id": "distractor-csv-bom",
+        "title": "Excel UTF-8 BOM prefix breaks DictReader first column key",
+        "symptom": "CSV uploaded from Excel prefixes header with \\ufeff so row['report_date'] raises KeyError",
+        "root_cause": "Standard utf-8 codec preserves BOM character instead of stripping it like utf-8-sig",
+        "prevention_rule": "Decode external CSV uploads with `utf-8-sig` before `csv.DictReader`.",
+        "scope": ["src/analytics"],
+        "anchors": [
+          {
+            "file": "src/analytics/export_csv.py",
+            "line": 4,
+            "end_line": 9,
+            "symbol": "render_daily_csv",
+            "quote": "csv.DictWriter"
+          }
+        ],
+        "terms": ["utf-8-sig", "DictReader", "render_daily_csv"],
+        "graduate": false,
+        "is_distractor": true
+      },
+      {
+        "pitfall_id": "distractor-smtp-backoff",
+        "title": "Unjittered SMTP retry triggers 421 relay tarpit ban",
+        "symptom": "Fixed delay retries cause synchronized reconnect bursts after transient 421 responses",
+        "root_cause": "Missing uniform random jitter on exponential backoff",
+        "prevention_rule": "Always add random jitter to exponential retry delays in `send_weekly_digest`.",
+        "scope": ["src/notifications"],
+        "anchors": [
+          {
+            "file": "src/notifications/mailer.py",
+            "line": 3,
+            "end_line": 5,
+            "symbol": "send_weekly_digest",
+            "quote": "random.uniform"
+          }
+        ],
+        "terms": ["SMTP", "tarpit", "send_weekly_digest"],
+        "graduate": false,
+        "is_distractor": true
+      }
+    ],
+    "decisions": [
+      {
+        "decision_id": "decision-refund-idempotency",
+        "title": "Mandatory caller idempotency_key before refund gateway RPC (网关重试防重放幂等键约束)",
+        "decision": "Every refund mutation must persist and lock a caller-supplied idempotency_key via acquire_refund_lock before calling external payment gateways.",
+        "rationale": "Prevents duplicate refund payouts during network timeouts and client retries (防止网络超时重试导致重复退款出账).",
+        "invariants": ["acquire_refund_lock must execute before gateway settlement", "idempotency_key is mandatory"],
+        "scope": ["src/payments"],
+        "anchors": [
+          {
+            "file": "src/payments/refund.py",
+            "line": 3,
+            "end_line": 4,
+            "symbol": "acquire_refund_lock",
+            "quote": "def acquire_refund_lock"
+          }
+        ]
+      },
+      {
+        "decision_id": "decision-mcp-contextvar",
+        "title": "Task-local ContextVar isolation for MCP request metadata",
+        "decision": "All per-request auth tokens and workspace roots in MCP handlers must be stored in REQUEST_CTX ContextVar.",
+        "rationale": "Guarantees deterministic isolation across concurrent asyncio tool invocations without global locks.",
+        "invariants": ["REQUEST_CTX.reset must run in a finally block"],
+        "scope": ["src/mcp"],
+        "anchors": [
+          {
+            "file": "src/mcp/handlers.py",
+            "line": 3,
+            "end_line": 9,
+            "symbol": "handle_tool_call",
+            "quote": "REQUEST_CTX.reset(reset_tok)"
+          }
+        ]
+      },
+      {
+        "decision_id": "decision-atomic-checkpoint",
+        "title": "Crash-safe atomic file replacement for storage checkpoints",
+        "decision": "Storage checkpoints are immutable files written to a sibling .tmp path and committed via os.replace.",
+        "rationale": "POSIX and Win32 atomic rename semantics guarantee readers never observe partially written JSON state.",
+        "invariants": ["Sibling .tmp file must reside on the same filesystem as target"],
+        "scope": ["src/storage"],
+        "anchors": [
+          {
+            "file": "src/storage/state.py",
+            "line": 4,
+            "end_line": 7,
+            "symbol": "save_checkpoint",
+            "quote": "with_suffix"
+          }
+        ]
+      },
+      {
+        "decision_id": "distractor-decision-ui-wcag",
+        "title": "WCAG 2.1 AA palette swatch contrast policy",
+        "decision": "All compiled CSS theme palettes must satisfy WCAG 2.1 AA 4.5:1 contrast ratio.",
+        "rationale": "Ensures accessibility compliance across light and dark themes.",
+        "invariants": ["compile_palette validates contrast"],
+        "scope": ["src/ui"],
+        "anchors": [
+          {
+            "file": "src/ui/theme.py",
+            "line": 1,
+            "end_line": 4,
+            "symbol": "compile_palette",
+            "quote": "def compile_palette"
+          }
+        ],
+        "is_distractor": true
+      }
+    ],
+    "distractor_ids": [
+      "distractor-ui-contrast",
+      "distractor-csv-bom",
+      "distractor-smtp-backoff",
+      "distractor-decision-ui-wcag"
+    ],
+    "queries": [
+      {
+        "id": "q01_path_payments",
+        "modality": "path_prefix",
+        "query": "",
+        "paths": ["src/payments/refund.py"],
+        "symbols": [],
+        "expected_pitfalls": ["pitfall-float-refund"],
+        "expected_decisions": ["decision-refund-idempotency"],
+        "expected_top_pitfall": "pitfall-float-refund"
+      },
+      {
+        "id": "q02_path_mcp_guardrail",
+        "modality": "path_prefix",
+        "query": "",
+        "paths": ["src/mcp/handlers.py"],
+        "symbols": [],
+        "expected_pitfalls": ["pitfall-mcp-environ"],
+        "expected_decisions": ["decision-mcp-contextvar"],
+        "expected_top_pitfall": "pitfall-mcp-environ",
+        "expect_guardrail_id": "guardrail-pitfall-mcp-environ"
+      },
+      {
+        "id": "q03_path_storage",
+        "modality": "path_prefix",
+        "query": "",
+        "paths": ["src/storage/state.py"],
+        "symbols": [],
+        "expected_pitfalls": ["pitfall-non-atomic-write"],
+        "expected_decisions": ["decision-atomic-checkpoint"],
+        "expected_top_pitfall": "pitfall-non-atomic-write"
+      },
+      {
+        "id": "q04_symbol_runner",
+        "modality": "symbol",
+        "query": "",
+        "paths": [],
+        "symbols": ["run_git_cmd"],
+        "expected_pitfalls": ["pitfall-win-utf8"],
+        "expected_decisions": [],
+        "expected_top_pitfall": "pitfall-win-utf8"
+      },
+      {
+        "id": "q05_symbol_refund",
+        "modality": "symbol",
+        "query": "",
+        "paths": [],
+        "symbols": ["issue_refund", "acquire_refund_lock"],
+        "expected_pitfalls": ["pitfall-float-refund"],
+        "expected_decisions": ["decision-refund-idempotency"],
+        "expected_top_pitfall": "pitfall-float-refund"
+      },
+      {
+        "id": "q06_symbol_mcp_context",
+        "modality": "symbol",
+        "query": "",
+        "paths": [],
+        "symbols": ["RequestContext", "handle_tool_call"],
+        "expected_pitfalls": ["pitfall-mcp-environ"],
+        "expected_decisions": ["decision-mcp-contextvar"],
+        "expected_top_pitfall": "pitfall-mcp-environ",
+        "expect_guardrail_id": "guardrail-pitfall-mcp-environ"
+      },
+      {
+        "id": "q07_en_windows_utf8_and_legacy",
+        "modality": "en_keyword",
+        "query": "Windows UnicodeDecodeError cp1252 quotepath non-ASCII CJK filenames in run_git_cmd",
+        "paths": [],
+        "symbols": [],
+        "expected_pitfalls": ["pitfall-win-utf8"],
+        "expected_decisions": ["__LEGACY_GIT_QUOTEPATH__"],
+        "expected_top_pitfall": "pitfall-win-utf8"
+      },
+      {
+        "id": "q08_en_atomic_checkpoint",
+        "modality": "en_keyword",
+        "query": "atomic_write save_checkpoint os.replace sibling .tmp crash truncation",
+        "paths": [],
+        "symbols": [],
+        "expected_pitfalls": ["pitfall-non-atomic-write"],
+        "expected_decisions": ["decision-atomic-checkpoint"],
+        "expected_top_pitfall": "pitfall-non-atomic-write"
+      },
+      {
+        "id": "q09_en_mcp_isolation",
+        "modality": "en_keyword",
+        "query": "concurrent asyncio MCP REQUEST_CTX ContextVar os.environ tenant_credential isolation",
+        "paths": [],
+        "symbols": [],
+        "expected_pitfalls": ["pitfall-mcp-environ"],
+        "expected_decisions": ["decision-mcp-contextvar"],
+        "expected_top_pitfall": "pitfall-mcp-environ",
+        "expect_guardrail_id": "guardrail-pitfall-mcp-environ"
+      },
+      {
+        "id": "q10_zh_refund_precision_and_idempotency",
+        "modality": "zh_keyword",
+        "query": "退款结算金额浮点舍入失真与网关重试防重放幂等键约束",
+        "paths": [],
+        "symbols": [],
+        "expected_pitfalls": ["pitfall-float-refund"],
+        "expected_decisions": ["decision-refund-idempotency"],
+        "expected_top_pitfall": "pitfall-float-refund"
+      },
+      {
+        "id": "q11_zh_mcp_multitenant_leak",
+        "modality": "zh_keyword",
+        "query": "MCP 服务多租户串号与环境变量污染风险",
+        "paths": [],
+        "symbols": [],
+        "expected_pitfalls": ["pitfall-mcp-environ"],
+        "expected_decisions": ["decision-mcp-contextvar"],
+        "expected_top_pitfall": "pitfall-mcp-environ",
+        "expect_guardrail_id": "guardrail-pitfall-mcp-environ"
+      },
+      {
+        "id": "q12_zh_storage_half_written",
+        "modality": "zh_keyword",
+        "query": "状态快照原地覆写导致断电半截损坏",
+        "paths": [],
+        "symbols": [],
+        "expected_pitfalls": ["pitfall-non-atomic-write"],
+        "expected_decisions": [],
+        "expected_top_pitfall": "pitfall-non-atomic-write"
+      },
+      {
+        "id": "q13_negative_clean_healthcheck",
+        "modality": "negative_unseeded",
+        "query": "kubernetes liveness_probe HTTP 204 healthcheck endpoint",
+        "paths": ["src/health/ping.py"],
+        "symbols": ["liveness_probe"],
+        "expected_pitfalls": [],
+        "expected_decisions": [],
+        "expected_top_pitfall": null
+      }
+    ]
+  },
+  "suite_d_guardrails": {
+    "pitfall_escalations": [
+      {
+        "case_id": "d1_exact_id_en_runner_shell",
+        "match_mode": "id",
+        "first_hit": {
+          "pitfall_id": "runner-no-os-system",
+          "title": "Raw shell execution via os.system in runner wrappers",
+          "symptom": "Calling os.system in runner scripts bypasses UTF-8 capture and introduces shell injection hazards",
+          "root_cause": "Ad-hoc shell invocation instead of argument-list subprocess wrapper",
+          "prevention_rule": "Never call `os.system(` or `subprocess.getoutput(` in runner modules; always invoke `run_git_cmd` with an argument list.",
+          "scope": ["src/runner"]
+        },
+        "second_hit": {
+          "pitfall_id": "runner-no-os-system",
+          "title": "Raw shell execution via os.system in runner wrappers",
+          "symptom": "Second recurrence of os.system shell execution inside runner module",
+          "prevention_rule": "Never call `os.system(` or `subprocess.getoutput(` in runner modules; always invoke `run_git_cmd` with an argument list.",
+          "scope": ["src/runner/proc.py"]
+        }
+      },
+      {
+        "case_id": "d2_similarity_en_mcp_environ",
+        "match_mode": "similarity",
+        "first_hit": {
+          "title": "Process-global os.environ mutation in MCP handlers",
+          "symptom": "Concurrent MCP requests leak tenant tokens when handlers mutate os.environ directly",
+          "root_cause": "os.environ is shared across the entire Python process",
+          "prevention_rule": "Never write `os.environ[` or call `os.putenv(` inside MCP modules; bind per-request state via `REQUEST_CTX`.",
+          "scope": ["src/mcp"]
+        },
+        "second_hit": {
+          "title": "Global os.environ mutation in concurrent MCP request handlers",
+          "symptom": "Parallel MCP requests leak tenant credentials when handlers mutate os.environ directly",
+          "prevention_rule": "Do not use `os.environ[` or `os.putenv(` inside MCP modules; bind per-request state via `REQUEST_CTX`.",
+          "scope": ["src/mcp/handlers.py"]
+        }
+      },
+      {
+        "case_id": "d3_similarity_zh_refund_float",
+        "match_mode": "similarity",
+        "first_hit": {
+          "title": "退款结算模块禁止二进制浮点数金额计算",
+          "symptom": "退款结算使用二进制浮点数计算导致分位金额舍入误差与对账不平",
+          "root_cause": "IEEE-754 float 无法精确表示十进制分位金额",
+          "prevention_rule": "禁止在支付模块使用 `float(amount` 或 `round(float(` 计算金额；必须统一使用 `Decimal` 分位量化。",
+          "scope": ["src/payments"]
+        },
+        "second_hit": {
+          "title": "退款结算模块浮点数金额计算舍入误差",
+          "symptom": "退款结算使用浮点数计算导致分位金额舍入误差与账务对账失败",
+          "prevention_rule": "不要在支付模块使用 `float(amount` 或 `round(float(` 计算金额；必须使用 `Decimal` 分位量化。",
+          "scope": ["src/payments/refund.py"]
+        }
+      },
+      {
+        "case_id": "d4_similarity_bilingual_storage_write_text",
+        "match_mode": "similarity",
+        "first_hit": {
+          "title": "存储检查点禁止非原子 write_text 原地覆写",
+          "symptom": "直接对目标快照调用 target.write_text( 导致进程崩溃时产生半截损坏文件",
+          "root_cause": "原地截断写入不具备崩溃原子性",
+          "prevention_rule": "严禁在存储层直接调用 `target.write_text(` 或 `open(target, \"w\")`；必须先写 `.tmp` 再调用 `os.replace`。",
+          "scope": ["src/storage"]
+        },
+        "second_hit": {
+          "title": "存储检查点非原子 write_text 原地覆写损坏隐患",
+          "symptom": "直接对目标快照调用 target.write_text( 在异常退出时留下半截损坏文件",
+          "prevention_rule": "禁止在存储层直接调用 `target.write_text(` 或 `open(target, \"w\")`；必须写 `.tmp` 并使用 `os.replace`。",
+          "scope": ["src/storage/state.py"]
+        }
+      },
+      {
+        "case_id": "d5_second_hit_backtick_pattern_adoption",
+        "match_mode": "similarity",
+        "first_hit": {
+          "title": "Unsafe pickle deserialization in MCP payload handlers",
+          "symptom": "Deserializing untrusted MCP payloads with Python pickle allows arbitrary code execution",
+          "root_cause": "pickle executes arbitrary __reduce__ callables during unpickling",
+          "prevention_rule": "Never deserialize untrusted MCP payloads with Python pickle; parse structured JSON instead.",
+          "scope": ["src/mcp"]
+        },
+        "second_hit": {
+          "title": "Unsafe pickle deserialization in MCP request payload handlers",
+          "symptom": "Deserializing untrusted MCP payloads with Python pickle allows arbitrary code execution",
+          "prevention_rule": "Never call `pickle.loads(` on untrusted MCP payloads; parse structured JSON instead.",
+          "scope": ["src/mcp/handlers.py"]
+        }
+      }
+    ],
+    "non_escalation_pairs": [
+      {
+        "pair_id": "ne1_shared_prefix_unrelated_bugs",
+        "first": {
+          "title": "Runner subprocess timeout",
+          "symptom": "Large monorepo fetch exceeds 5-second default timeout over slow VPN links",
+          "prevention_rule": "Pass configurable timeout_seconds to network-bound fetch operations.",
+          "scope": ["src/runner"]
+        },
+        "second": {
+          "title": "Runner subprocess logging",
+          "symptom": "Verbose debug stderr floods terminal progress bar during dry-run checks",
+          "prevention_rule": "Route diagnostic stderr lines through structured logger.debug.",
+          "scope": ["src/runner"]
+        }
+      },
+      {
+        "pair_id": "ne2_distinct_explicit_ids",
+        "first": {
+          "pitfall_id": "payments-currency-code-case",
+          "title": "Lowercase ISO-4217 currency code rejected by settlement gateway",
+          "symptom": "Passing 'usd' instead of 'USD' returns gateway error 422",
+          "prevention_rule": "Normalize currency codes with .upper() before building gateway payload.",
+          "scope": ["src/payments"]
+        },
+        "second": {
+          "pitfall_id": "payments-negative-refund-zero",
+          "title": "Zero-cent refund request accepted without validation",
+          "symptom": "Calling gateway with 0-cent refund creates orphan ledger reversal entry",
+          "prevention_rule": "Reject refund requests where amount_cents <= 0 before acquiring lock.",
+          "scope": ["src/payments"]
+        }
+      }
+    ],
+    "violation_scenarios": [
+      {
+        "scenario_id": "v1_runner_os_system_and_getoutput",
+        "edits": {
+          "src/runner/proc.py": "import os\nimport subprocess\n\ndef run_git_cmd(args: list[str], cwd: str) -> str:\n    os.system(\"git status\")\n    return subprocess.getoutput(\"git rev-parse HEAD\")\n"
+        },
+        "expected_violations": [
+          {"case_id": "d1_exact_id_en_runner_shell", "file": "src/runner/proc.py", "line": 5},
+          {"case_id": "d1_exact_id_en_runner_shell", "file": "src/runner/proc.py", "line": 6}
+        ]
+      },
+      {
+        "scenario_id": "v2_mcp_environ_and_putenv_leak",
+        "edits": {
+          "src/mcp/handlers.py": "import os\n\ndef handle_tool_call(token: str, workspace: str) -> str:\n    os.environ[\"TENANT_TOKEN\"] = token\n    os.putenv(\"WORKSPACE_ROOT\", workspace)\n    return workspace\n"
+        },
+        "expected_violations": [
+          {"case_id": "d2_similarity_en_mcp_environ", "file": "src/mcp/handlers.py", "line": 4},
+          {"case_id": "d2_similarity_en_mcp_environ", "file": "src/mcp/handlers.py", "line": 5}
+        ]
+      },
+      {
+        "scenario_id": "v3_payments_float_refund_including_nested_subdir",
+        "edits": {
+          "src/payments/refund.py": "def issue_refund(order_id: str, amount_str: str) -> int:\n    cents = int(float(amount_str) * 100)\n    return cents\n",
+          "src/payments/batch/settle.py": "def settle_batch(items: list[str]) -> list[int]:\n    return [round(float(x) * 100) for x in items]\n"
+        },
+        "expected_violations": [
+          {"case_id": "d3_similarity_zh_refund_float", "file": "src/payments/batch/settle.py", "line": 2},
+          {"case_id": "d3_similarity_zh_refund_float", "file": "src/payments/refund.py", "line": 2}
+        ]
+      },
+      {
+        "scenario_id": "v4_storage_non_atomic_overwrite_multi_module",
+        "edits": {
+          "src/storage/state.py": "from pathlib import Path\n\ndef save_checkpoint(target: Path, payload: str) -> None:\n    target.write_text(payload, encoding=\"utf-8\")\n",
+          "src/storage/journal.py": "def reset_journal(target: str) -> None:\n    with open(target, \"w\") as handle:\n        handle.write(\"{}\")\n"
+        },
+        "expected_violations": [
+          {"case_id": "d4_similarity_bilingual_storage_write_text", "file": "src/storage/journal.py", "line": 2},
+          {"case_id": "d4_similarity_bilingual_storage_write_text", "file": "src/storage/state.py", "line": 4}
+        ]
+      },
+      {
+        "scenario_id": "v5_mcp_pickle_loads_adopted_on_second_hit",
+        "edits": {
+          "src/mcp/handlers.py": "import pickle\n\ndef decode_untrusted(raw: bytes) -> object:\n    return pickle.loads(raw)\n"
+        },
+        "expected_violations": [
+          {"case_id": "d5_second_hit_backtick_pattern_adoption", "file": "src/mcp/handlers.py", "line": 4}
+        ]
+      }
+    ],
+    "clean_scenarios": [
+      {
+        "scenario_id": "c1_baseline_compliant_codebase",
+        "edits": {}
+      },
+      {
+        "scenario_id": "c2_compliant_refactors_inside_guarded_modules",
+        "edits": {
+          "src/runner/proc.py": "import subprocess\n\ndef run_git_cmd(args: list[str], cwd: str) -> str:\n    res = subprocess.run([\"git\", *args], cwd=cwd, capture_output=True, text=True, encoding=\"utf-8\", errors=\"replace\", check=False)\n    return res.stdout\n",
+          "src/mcp/handlers.py": "from .context_state import REQUEST_CTX, RequestContext\n\ndef handle_tool_call(token: str, workspace: str) -> str:\n    tok = REQUEST_CTX.set(RequestContext(tenant_token=token, workspace_root=workspace))\n    try:\n        return workspace\n    finally:\n        REQUEST_CTX.reset(tok)\n",
+          "src/payments/refund.py": "from decimal import Decimal, ROUND_HALF_UP\n\ndef issue_refund(order_id: str, amount_str: str) -> int:\n    return int((Decimal(amount_str) * Decimal(\"100\")).quantize(Decimal(\"1\"), rounding=ROUND_HALF_UP))\n",
+          "src/storage/state.py": "import os\nfrom pathlib import Path\n\ndef save_checkpoint(target: Path, payload: str) -> None:\n    tmp = target.with_suffix(\".tmp\")\n    tmp.write_text(payload, encoding=\"utf-8\")\n    os.replace(tmp, target)\n"
+        }
+      },
+      {
+        "scenario_id": "c3_out_of_scope_patterns_in_unguarded_modules",
+        "edits": {
+          "scripts/local_dev_env.py": "import os\n\ndef configure_cli_demo() -> None:\n    os.environ[\"DEMO_MODE\"] = \"1\"\n",
+          "src/analytics/preview_chart.py": "def normalize_chart_ratio(amount_ratio: str) -> float:\n    return float(amount_ratio)\n",
+          "tests/test_fixture_writer.py": "from pathlib import Path\n\ndef write_sample(target: Path) -> None:\n    target.write_text(\"fixture\", encoding=\"utf-8\")\n"
+        }
+      }
+    ]
+  }
+}
