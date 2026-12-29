@@ -222,3 +222,24 @@ def test_decision_upsert_keeps_one_current_result_without_rewriting_history(tmp_
         report = lk.diagnose_living_knowledge(tmp_path, now=NOW)
         assert report["status"] == "ok" and report["legacy"]["matched"] == 1
         assert path.read_bytes() == before
+
+
+def test_symbol_bonus_counts_each_distinct_symbol_once(tmp_path):
+    from repobrain_engine.hub.ask_context import _extract_question_symbols
+
+    lk.record_pitfall(tmp_path, scope=["Parser", "Lexer"], now=NOW, **REPORT)
+    for symbols in (["Parser"], ["Parser", "Parser"], ["Parser", "parser", "PARSER"]):
+        result = lk.query_living_knowledge(tmp_path, symbols=symbols, now=NOW)
+        pitfall, = result["pitfalls"]
+        assert result["symbols"] == ["Parser"]
+        assert pitfall["score"] == 30
+        assert pitfall["match_reasons"] == ["symbol:Parser"]
+
+    distinct = lk.query_living_knowledge(tmp_path, symbols=["Parser", "lexer"], now=NOW)
+    assert distinct["pitfalls"][0]["score"] == 60
+    assert distinct["pitfalls"][0]["match_reasons"] == ["symbol:Parser", "symbol:lexer"]
+
+    extracted = _extract_question_symbols("Why do Parser, parser and PARSER disagree?")
+    assert extracted == ["Why", "Parser", "disagree"]
+    result = lk.query_living_knowledge(tmp_path, symbols=extracted, now=NOW)
+    assert result["pitfalls"][0]["score"] == 30

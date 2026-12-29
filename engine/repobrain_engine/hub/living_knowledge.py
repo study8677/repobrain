@@ -2910,7 +2910,15 @@ def query_living_knowledge(
             relative = text.removeprefix("./").rstrip("/")  # Non-path module names.
         if relative and relative not in path_list:
             path_list.append(relative)
-    symbol_list = _str_list(list(symbols or []), "symbols")
+    # Symbol matching is case-insensitive, so capitalization variants of one
+    # query symbol count once; the first spelling is kept for display.
+    symbol_list = []
+    seen_symbols: set[str] = set()
+    for symbol in _str_list(list(symbols or []), "symbols"):
+        folded = symbol.casefold()
+        if folded not in seen_symbols:
+            seen_symbols.add(folded)
+            symbol_list.append(symbol)
     query_text = (query or "").strip()
     query_cf = query_text.casefold()
     query_tokens = text_features(query_cf)
