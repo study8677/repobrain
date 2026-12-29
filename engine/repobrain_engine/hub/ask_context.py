@@ -11,7 +11,7 @@ from typing import Any, Sequence
 
 import regex
 
-from repobrain_engine.hub._utils import redact_secrets
+from repobrain_engine.hub._utils import is_safe_path, redact_secrets
 from repobrain_engine.hub.living_knowledge import (
     DEFAULT_MAX_RULES_CHARS,
     query_living_knowledge,
@@ -251,6 +251,10 @@ _PATH_HINT_RE = regex.compile(
     r"(?<![:\p{L}\p{N}\p{M}_/-])(?:\./)?(?:[\p{L}\p{N}\p{M}_.-]+/)+[\p{L}\p{N}\p{M}_.-]*"
     r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)?"
 )
+_ASCII_PATH_HINT_RE = re.compile(
+    r"(?<![:A-Za-z0-9_/-])(?:\./)?(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]*"
+    r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)?"
+)
 _GENERIC_PATH_ROOTS = frozenset(
     {"src", "lib", "pkg", "app", "apps", "packages", "engine", "cli", "tests", "test"}
 )
@@ -280,56 +284,159 @@ def _resolve_workspace_from_rb_dir(rb_dir: Path) -> Path:
     return resolved.parent
 
 
-def _extract_question_paths(question: str) -> list[str]:
+def _normalize_path_hint(raw: str) -> str | None:
+    """Strip punctuation, line suffixes, and ``./``; return None for unsupported paths."""
+    cleaned = raw.strip().rstrip(".,;:!?)'\"")
+    cleaned = re.sub(r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$", "", cleaned)
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.rstrip("/")
+    if not cleaned or ".." in cleaned.split("/") or "://" in cleaned or "//" in cleaned:
+        return None
+    return cleaned
+
+
+def _workspace_entry_exists(
+    workspace: Path,
+    rel: str,
+    *,
+    require_file: bool = False,
+    require_dir: bool = False,
+) -> bool:
+    """Return whether *rel* exists inside *workspace* without escaping via symlinks."""
+    if not rel or ".." in rel.split("/") or rel.startswith("/"):
+        return False
+    try:
+        root = workspace.resolve()
+        candidate = root / rel
+        if not is_safe_path(root, candidate):
+            return False
+        if require_file:
+            return candidate.is_file()
+        if require_dir:
+            return candidate.is_dir()
+        return candidate.exists()
+    except (OSError, RuntimeError):
+        return False
+
+
+def _resolve_question_path_span(
+    match: regex.Match[str],
+    workspace: Path | None = None,
+) -> tuple[int, int, str] | None:
+    """Return ``(start, end, path)``, narrowing CJK-adjacent ASCII hints to known entries."""
+    raw = match.group(0)
+    full_path = _normalize_path_hint(raw)
+    if full_path is None:
+        return None
+    if workspace is not None:
+        ascii_match = _ASCII_PATH_HINT_RE.search(raw)
+        if ascii_match and (ascii_match.start() > 0 or ascii_match.end() < len(raw)):
+            ascii_raw = ascii_match.group(0)
+            ascii_path = _normalize_path_hint(ascii_raw)
+            tail = raw[ascii_match.end():]
+            if ascii_path is not None and not _workspace_entry_exists(workspace, full_path):
+                is_dir_hint = ascii_raw.strip().rstrip(".,;:!?)'\"").endswith("/")
+                if not tail:
+                    matched = (
+                        _workspace_entry_exists(workspace, ascii_path, require_dir=True)
+                        if is_dir_hint
+                        else _workspace_entry_exists(workspace, ascii_path, require_file=True)
+                    )
+                else:
+                    # Only strip trailing non-ASCII prose after a known module file extension,
+                    # and never across '.', ':', '/', or a combining mark (keeps Unicode filenames intact).
+                    matched = (
+                        not is_dir_hint
+                        and ascii_path.endswith(_MODULE_SUFFIXES)
+                        and not any(ch in tail for ch in ".:/")
+                        and not regex.match(r"[\p{M}]", tail)
+                        and _workspace_entry_exists(workspace, ascii_path, require_file=True)
+                    )
+                if matched:
+                    return (
+                        match.start() + ascii_match.start(),
+                        match.start() + ascii_match.end(),
+                        ascii_path,
+                    )
+    return (match.start(), match.end(), full_path)
+
+
+def _extract_question_paths(
+    question: str,
+    *,
+    workspace: Path | None = None,
+) -> list[str]:
     """Extract workspace-relative path or module prefixes mentioned in a question."""
     if not question:
         return []
     hints: list[str] = []
     for match in _PATH_HINT_RE.finditer(question):
-        raw = match.group(0).strip().rstrip(".,;:!?)'\"")
-        raw = re.sub(r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$", "", raw)
-        while raw.startswith("./"):
-            raw = raw[2:]
-        raw = raw.rstrip("/")
-        if not raw or ".." in raw.split("/") or "://" in raw or "//" in raw:
+        resolved = _resolve_question_path_span(match, workspace)
+        if resolved is None:
             continue
+        raw = resolved[2]
         if raw not in hints:
             hints.append(raw)
     return hints
 
 
-def _sanitize_query_paths(question: str) -> str:
+def _replace_path_match(raw: str) -> str:
+    cleaned = raw.strip().rstrip(".,;:!?)'\"")
+    cleaned = re.sub(r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$", "", cleaned)
+    if "://" in cleaned or "//" in cleaned or ".." in cleaned.split("/"):
+        return raw
+    parts = [p for p in cleaned.removeprefix("./").strip("/").split("/") if p]
+    useful: list[str] = []
+    for idx, part in enumerate(parts):
+        if idx == 0 and part.casefold() in _GENERIC_PATH_ROOTS:
+            continue
+        stem = part
+        for suffix in _MODULE_SUFFIXES:
+            if stem.endswith(suffix):
+                stem = stem[: -len(suffix)]
+                break
+        if stem and stem not in ("__init__", "index", "main"):
+            useful.append(stem)
+    return " ".join(useful)
+
+
+def _sanitize_query_paths(question: str, *, workspace: Path | None = None) -> str:
     """Replace inline paths with non-generic segments so ``src/`` never matches every ``src/*`` record."""
     if not question:
         return ""
-
-    def _replace(match: regex.Match[str]) -> str:
-        raw = match.group(0).strip().rstrip(".,;:!?)'\"")
-        raw = re.sub(r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$", "", raw)
-        if "://" in raw or "//" in raw or ".." in raw.split("/"):
-            return match.group(0)
-        parts = [p for p in raw.removeprefix("./").strip("/").split("/") if p]
-        useful: list[str] = []
-        for idx, part in enumerate(parts):
-            if idx == 0 and part.casefold() in _GENERIC_PATH_ROOTS:
-                continue
-            stem = part
-            for suffix in _MODULE_SUFFIXES:
-                if stem.endswith(suffix):
-                    stem = stem[: -len(suffix)]
-                    break
-            if stem and stem not in ("__init__", "index", "main"):
-                useful.append(stem)
-        return " ".join(useful)
-
-    return _PATH_HINT_RE.sub(_replace, question)
+    pieces: list[str] = []
+    cursor = 0
+    for match in _PATH_HINT_RE.finditer(question):
+        resolved = _resolve_question_path_span(match, workspace)
+        if resolved is None:
+            continue
+        start, end, _ = resolved
+        pieces.append(question[cursor:start])
+        pieces.append(_replace_path_match(question[start:end]))
+        cursor = end
+    pieces.append(question[cursor:])
+    return "".join(pieces)
 
 
-def _extract_question_symbols(question: str) -> list[str]:
+def _extract_question_symbols(
+    question: str,
+    *,
+    workspace: Path | None = None,
+) -> list[str]:
     """Extract identifier-like symbol hints from a question."""
     if not question:
         return []
-    without_paths = _PATH_HINT_RE.sub(" ", question)
+    pieces: list[str] = []
+    cursor = 0
+    for match in _PATH_HINT_RE.finditer(question):
+        resolved = _resolve_question_path_span(match, workspace)
+        start, end = (resolved[0], resolved[1]) if resolved is not None else (match.start(), match.end())
+        pieces.append(question[cursor:start])
+        pieces.append(" ")
+        cursor = end
+    pieces.append(question[cursor:])
+    without_paths = "".join(pieces)
     symbols: list[str] = []
     for token in _SYMBOL_HINT_RE.findall(without_paths):
         if token.casefold() in _QUERY_STOPWORDS:
@@ -391,13 +498,13 @@ def _query_living_knowledge_for_ask(
     :class:`LivingKnowledgeError` instead of being skipped silently.
     """
     merged_paths: list[str] = []
-    for raw in (*(paths or ()), *_extract_question_paths(question)):
+    for raw in (*(paths or ()), *_extract_question_paths(question, workspace=workspace)):
         cleaned = str(raw).strip().removeprefix("./").rstrip("/")
         if cleaned and cleaned not in merged_paths:
             merged_paths.append(cleaned)
 
     merged_symbols: list[str] = []
-    for raw in (*(symbols or ()), *_extract_question_symbols(question)):
+    for raw in (*(symbols or ()), *_extract_question_symbols(question, workspace=workspace)):
         cleaned = str(raw).strip()
         if cleaned and cleaned not in merged_symbols:
             merged_symbols.append(cleaned)
@@ -407,7 +514,7 @@ def _query_living_knowledge_for_ask(
     else:
         max_rules_chars = DEFAULT_MAX_RULES_CHARS
 
-    sanitized_query = _sanitize_query_paths(question)
+    sanitized_query = _sanitize_query_paths(question, workspace=workspace)
     result = query_living_knowledge(
         workspace,
         query=sanitized_query,

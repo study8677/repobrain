@@ -910,3 +910,255 @@ def test_intentional_directory_hints_distinguish_same_prefix_and_decomposed_dir(
     for item in nfd_by_id.values():
         assert "path:src/cafe\u0301" in item["match_reasons"]
         assert item["score"] >= 25
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    ["", ":42", ":42-50", "#L42", "#L42-L50", "#L42-50"],
+)
+def test_unspaced_cjk_prefix_preserves_existing_ascii_file_hint(
+    tmp_path: Path,
+    suffix: str,
+) -> None:
+    for rel, pid in (
+        ("src/core.py", "pitfall-core"),
+        ("src/other.py", "pitfall-other"),
+        ("请看src/real.py", "pitfall-unicode-dir"),
+    ):
+        _write(tmp_path, rel, "def run():\n    return 1\n")
+        record_pitfall(
+            tmp_path,
+            title=f"Retry handling in {pid}",
+            symptom="Duplicate retries happen on timeout",
+            prevention_rule="Bound retries explicitly",
+            anchors=[{"file": rel, "line": 1, "end_line": 2}],
+            pitfall_id=pid,
+        )
+
+    question = f"请看src/core.py{suffix}"
+    assert ask_context._extract_question_paths(question, workspace=tmp_path) == ["src/core.py"]
+    assert ask_context._sanitize_query_paths(question, workspace=tmp_path) == "请看core"
+    assert ask_context._extract_question_symbols(question, workspace=tmp_path) == []
+
+    # Same unspaced CJK prefix still resolves legitimate Unicode directory entries.
+    unicode_q = f"请看src/real.py{suffix}"
+    assert ask_context._extract_question_paths(unicode_q, workspace=tmp_path) == ["请看src/real.py"]
+    assert ask_context._sanitize_query_paths(unicode_q, workspace=tmp_path) == "请看src real"
+    assert ask_context._extract_question_symbols(unicode_q, workspace=tmp_path) == []
+
+    # Scoring check: exact match for src/core.py, no path bonus for unrelated siblings.
+    res, _ = ask_context._query_living_knowledge_for_ask(
+        tmp_path, f"请看src/core.py{suffix} handle retry timeout?"
+    )
+    assert res["paths"] == ["src/core.py"]
+    by_id = {item["id"]: item for item in res["pitfalls"]}
+    assert set(by_id) == {"pitfall-core", "pitfall-other", "pitfall-unicode-dir"}
+    assert "path:src/core.py" in by_id["pitfall-core"]["match_reasons"]
+    assert by_id["pitfall-core"]["score"] >= 40
+    for unrelated_id in ("pitfall-other", "pitfall-unicode-dir"):
+        assert not any(
+            reason.startswith("path:") for reason in by_id[unrelated_id]["match_reasons"]
+        )
+        assert by_id["pitfall-core"]["score"] > by_id[unrelated_id]["score"]
+
+    # Without prose overlap, only the requested ASCII file appears in context.
+    ctx = ask_context._build_ask_context(tmp_path, f"请看src/core.py{suffix}")
+    assert "pitfall-core" in ctx
+    assert "pitfall-other" not in ctx
+    assert "pitfall-unicode-dir" not in ctx
+
+    # Scoring check for the legitimate Unicode directory control.
+    unicode_res, _ = ask_context._query_living_knowledge_for_ask(
+        tmp_path, f"请看src/real.py{suffix}"
+    )
+    assert unicode_res["paths"] == ["请看src/real.py"]
+    u_by_id = {item["id"]: item for item in unicode_res["pitfalls"]}
+    assert "pitfall-unicode-dir" in u_by_id
+    assert "path:请看src/real.py" in u_by_id["pitfall-unicode-dir"]["match_reasons"]
+    assert u_by_id["pitfall-unicode-dir"]["score"] >= 40
+    assert "pitfall-core" not in u_by_id
+
+
+def test_unspaced_cjk_prefix_workspace_resolution_edge_cases(tmp_path: Path) -> None:
+    _write(tmp_path, "src/core.py", "def run():\n    return 1\n")
+    _write(tmp_path, "请看src/core.py", "def run():\n    return 2\n")
+    _write(tmp_path, "请看cafe\u0301/note.py", "def run():\n    return 3\n")
+    record_pitfall(
+        tmp_path,
+        title="ASCII core issue",
+        symptom="Example symptom",
+        prevention_rule="Example rule",
+        anchors=[{"file": "src/core.py", "line": 1, "end_line": 2}],
+        pitfall_id="pitfall-ascii-core",
+    )
+    record_pitfall(
+        tmp_path,
+        title="Unicode dir core issue",
+        symptom="Example symptom",
+        prevention_rule="Example rule",
+        anchors=[{"file": "请看src/core.py", "line": 1, "end_line": 2}],
+        pitfall_id="pitfall-unicode-core",
+    )
+
+    # When both exist, prefer the complete Unicode path supported by workspace evidence.
+    both_res, _ = ask_context._query_living_knowledge_for_ask(tmp_path, "请看src/core.py:42")
+    assert both_res["paths"] == ["请看src/core.py"]
+    both_by_id = {item["id"]: item for item in both_res["pitfalls"]}
+    assert set(both_by_id) == {"pitfall-unicode-core", "pitfall-ascii-core"}
+    assert "path:请看src/core.py" in both_by_id["pitfall-unicode-core"]["match_reasons"]
+    assert both_by_id["pitfall-unicode-core"]["score"] >= 40
+    # pitfall-ascii-core matches the prose token "core" only, with no path bonus.
+    assert not any(
+        reason.startswith("path:") for reason in both_by_id["pitfall-ascii-core"]["match_reasons"]
+    )
+    assert both_by_id["pitfall-unicode-core"]["score"] > both_by_id["pitfall-ascii-core"]["score"]
+
+    # When neither candidate exists, keep the full Unicode candidate (do not strip CJK).
+    assert ask_context._extract_question_paths(
+        "请看src/missing.py:42", workspace=tmp_path
+    ) == ["请看src/missing.py"]
+    assert ask_context._sanitize_query_paths(
+        "请看src/missing.py:42", workspace=tmp_path
+    ) == "请看src missing"
+
+    # Unspaced CJK prefix followed by trailing CJK after a line-number suffix still narrows.
+    _write(tmp_path, "src/only_ascii.py", "def run():\n    return 4\n")
+    assert ask_context._extract_question_paths(
+        "请看src/only_ascii.py:42的实现", workspace=tmp_path
+    ) == ["src/only_ascii.py"]
+    assert ask_context._sanitize_query_paths(
+        "请看src/only_ascii.py:42的实现", workspace=tmp_path
+    ) == "请看only_ascii的实现"
+    assert ask_context._extract_question_paths(
+        "请看./src/only_ascii.py:42", workspace=tmp_path
+    ) == ["src/only_ascii.py"]
+
+    # Directory-only ASCII candidate narrows when the real ASCII directory exists
+    # and no matching Unicode-prefixed directory exists (查看src/ does not exist).
+    assert ask_context._extract_question_paths(
+        "查看src/", workspace=tmp_path
+    ) == ["src"]
+    assert ask_context._sanitize_query_paths(
+        "查看src/", workspace=tmp_path
+    ) == "查看"
+
+    # Existing complete Unicode directory hint is preserved when it exists (请看src/ exists).
+    assert ask_context._extract_question_paths(
+        "请看src/", workspace=tmp_path
+    ) == ["请看src"]
+
+    # Trailing CJK prose after an existing ASCII module file (with or without leading CJK).
+    assert ask_context._extract_question_paths(
+        "请看src/only_ascii.py的实现", workspace=tmp_path
+    ) == ["src/only_ascii.py"]
+    assert ask_context._sanitize_query_paths(
+        "请看src/only_ascii.py的实现", workspace=tmp_path
+    ) == "请看only_ascii的实现"
+    assert ask_context._extract_question_paths(
+        "src/only_ascii.py的实现", workspace=tmp_path
+    ) == ["src/only_ascii.py"]
+    assert ask_context._sanitize_query_paths(
+        "src/only_ascii.py的实现", workspace=tmp_path
+    ) == "only_ascii的实现"
+    assert ask_context._extract_question_paths(
+        "请看./src/only_ascii.py的实现", workspace=tmp_path
+    ) == ["src/only_ascii.py"]
+
+    # Do not truncate a real Unicode filename sharing an ASCII module prefix.
+    _write(tmp_path, "src/core.py说明", "real unicode file\n")
+    assert ask_context._extract_question_paths(
+        "src/core.py说明", workspace=tmp_path
+    ) == ["src/core.py说明"]
+    assert ask_context._extract_question_paths(
+        "请看src/core.py说明", workspace=tmp_path
+    ) == ["src/core.py"]
+    _write(tmp_path, "请看src/core.py说明", "real prefixed unicode file\n")
+    assert ask_context._extract_question_paths(
+        "请看src/core.py说明", workspace=tmp_path
+    ) == ["请看src/core.py说明"]
+
+    # Do not truncate a missing Unicode/decomposed filename onto an unrelated ASCII file.
+    _write(tmp_path, "src/cafe", "not a dir\n")
+    assert ask_context._extract_question_paths(
+        "src/cafe\u0301.py:42", workspace=tmp_path
+    ) == ["src/cafe\u0301.py"]
+    assert ask_context._extract_question_paths(
+        "src/only_ascii.py说明.py", workspace=tmp_path
+    ) == ["src/only_ascii.py说明.py"]
+    assert ask_context._extract_question_paths(
+        "src/missing.py的实现", workspace=tmp_path
+    ) == ["src/missing.py的实现"]
+
+    # Legitimate decomposed Unicode directory with CJK prefix is preserved verbatim.
+    assert ask_context._extract_question_paths(
+        "请看cafe\u0301/note.py:42", workspace=tmp_path
+    ) == ["请看cafe\u0301/note.py"]
+
+    # Unsupported traversal paths remain rejected even with an unspaced CJK prefix.
+    assert ask_context._extract_question_paths(
+        "请看src/../secret.py", workspace=tmp_path
+    ) == []
+    assert ask_context._extract_question_paths(
+        "请看src/cafe\u0301/../secret.py", workspace=tmp_path
+    ) == []
+    assert ask_context._extract_question_paths(
+        "/abs/src/core.py", workspace=tmp_path
+    ) == []
+    assert ask_context._extract_question_paths(
+        "C:/src/core.py", workspace=tmp_path
+    ) == []
+    assert ask_context._extract_question_paths(
+        "foo:src/core.py", workspace=tmp_path
+    ) == []
+
+
+def test_maintainer_exact_controlled_workspace_without_unicode_dir(tmp_path: Path) -> None:
+    """Workspace has src/core.py and NO 请看src/ directory."""
+    _write(tmp_path, "src/core.py", "def run():\n    return 1\n")
+    _write(tmp_path, "src/other.py", "def other():\n    return 2\n")
+    assert not (tmp_path / "请看src").exists()
+    record_pitfall(
+        tmp_path,
+        title="Core invariant",
+        symptom="Bad retry",
+        prevention_rule="Check limit",
+        anchors=[{"file": "src/core.py", "line": 1, "end_line": 2}],
+        pitfall_id="pitfall-core-only",
+    )
+    record_pitfall(
+        tmp_path,
+        title="Other invariant",
+        symptom="Bad retry",
+        prevention_rule="Check limit",
+        anchors=[{"file": "src/other.py", "line": 1, "end_line": 2}],
+        pitfall_id="pitfall-other-only",
+    )
+
+    for question in ("请看src/core.py:42", "请看src/core.py", "请看src/core.py的实现", "src/core.py的实现"):
+        res, _ = ask_context._query_living_knowledge_for_ask(tmp_path, question)
+        assert res["paths"] == ["src/core.py"]
+        by_id = {item["id"]: item for item in res["pitfalls"]}
+        assert "pitfall-core-only" in by_id
+        assert "path:src/core.py" in by_id["pitfall-core-only"]["match_reasons"]
+        assert by_id["pitfall-core-only"]["score"] >= 40
+        assert "pitfall-other-only" not in by_id
+
+    assert ask_context._extract_question_paths("请看src/", workspace=tmp_path) == ["src"]
+
+
+def test_unspaced_cjk_prefix_rejects_escaping_symlink(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    outside = tmp_path.parent / f"{tmp_path.name}-outside.py"
+    outside.write_text("secret = True\n", encoding="utf-8")
+    escape_link = tmp_path / "src" / "escape.py"
+    try:
+        escape_link.symlink_to(outside)
+    except OSError:
+        outside.unlink(missing_ok=True)
+        pytest.skip("symlinks unavailable on this platform")
+    try:
+        assert ask_context._extract_question_paths(
+            "请看src/escape.py:1", workspace=tmp_path
+        ) == ["请看src/escape.py"]
+    finally:
+        outside.unlink(missing_ok=True)
