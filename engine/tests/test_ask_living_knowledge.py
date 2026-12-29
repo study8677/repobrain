@@ -616,3 +616,51 @@ def test_generic_src_path_prefix_in_question_does_not_pollute_sibling_src_module
     ctx = ask_context._build_ask_context(tmp_path, "How should I edit src/billing/refund.py:1-2?")
     assert "pitfall-src-billing" in ctx
     assert "pitfall-src-auth" not in ctx
+
+
+def test_ask_extracted_symbol_case_variants_score_once_per_distinct_symbol(
+    tmp_path: Path,
+) -> None:
+    record_pitfall(
+        tmp_path,
+        pitfall_id="parser-variants",
+        title="One symbol",
+        symptom="Alpha symptom",
+        prevention_rule="Keep valid",
+        scope=["Parser"],
+    )
+    record_pitfall(
+        tmp_path,
+        pitfall_id="parser-and-lexer",
+        title="Two symbols",
+        symptom="Beta symptom",
+        prevention_rule="Keep valid",
+        scope=["Parser", "Lexer"],
+    )
+
+    question = "Does Parser parser PARSER or Lexer matter?"
+    assert ask_context._extract_question_symbols(question) == ["Parser", "Lexer", "matter"]
+
+    single, _ = ask_context._query_living_knowledge_for_ask(tmp_path, "Parser")
+    variants, _ = ask_context._query_living_knowledge_for_ask(tmp_path, "Parser parser PARSER")
+    explicit_and_ask, _ = ask_context._query_living_knowledge_for_ask(
+        tmp_path,
+        "Inspect parser and PARSER",
+        symbols=["Parser"],
+    )
+    for res in (single, variants):
+        assert res["symbols"] == ["Parser"]
+        by_id = {p["id"]: p for p in res["pitfalls"]}
+        assert by_id["parser-variants"]["score"] == 33
+        assert by_id["parser-variants"]["match_reasons"] == ["symbol:Parser", "text:parser"]
+
+    assert explicit_and_ask["symbols"] == ["Parser", "Inspect"]
+    exp_by_id = {p["id"]: p for p in explicit_and_ask["pitfalls"]}
+    assert exp_by_id["parser-variants"]["score"] == 33
+    assert exp_by_id["parser-variants"]["match_reasons"] == ["symbol:Parser", "text:parser"]
+
+    ranked, _ = ask_context._query_living_knowledge_for_ask(tmp_path, question)
+    assert [p["id"] for p in ranked["pitfalls"]] == ["parser-and-lexer", "parser-variants"]
+    ranked_by_id = {p["id"]: p for p in ranked["pitfalls"]}
+    assert ranked_by_id["parser-and-lexer"]["score"] == 66
+    assert ranked_by_id["parser-variants"]["score"] == 33

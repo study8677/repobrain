@@ -475,7 +475,7 @@ def _optional_text(value: object, field: str) -> str:
     return value.strip()
 
 
-def _str_list(values: object, field: str) -> list[str]:
+def _str_list(values: object, field: str, *, case_insensitive: bool = False) -> list[str]:
     """Normalise ``None | str | Iterable[str]`` to a de-duplicated list."""
     if values is None:
         return []
@@ -484,11 +484,14 @@ def _str_list(values: object, field: str) -> list[str]:
     if not isinstance(values, Iterable) or isinstance(values, Mapping):
         raise ValueError(f"{field} must be a string or a list of strings.")  # noqa: TRY004 - invalid record data
     result: list[str] = []
+    seen: set[str] = set()
     for item in values:
         if not isinstance(item, str):
             raise ValueError(f"{field} entries must be strings, got {type(item).__name__}.")  # noqa: TRY004 - invalid record data
         text = item.strip()
-        if text and text not in result:
+        key = text.casefold() if case_insensitive else text
+        if text and key not in seen:
+            seen.add(key)
             result.append(text)
     return result
 
@@ -2794,8 +2797,11 @@ def _score_record(
     names.update((a.get("symbol") or "").casefold() for a in record.get("anchors") or [])
     names.update(t.casefold() for t in record.get("terms") or [])
     names.discard("")
+    seen_symbols: set[str] = set()
     for symbol in symbols:
-        if symbol.casefold() in names:
+        symbol_cf = symbol.casefold()
+        if symbol_cf in names and symbol_cf not in seen_symbols:
+            seen_symbols.add(symbol_cf)
             score += 30
             reasons.append(f"symbol:{symbol}")
     for term in record.get("terms") or []:
@@ -2910,7 +2916,7 @@ def query_living_knowledge(
             relative = text.removeprefix("./").rstrip("/")  # Non-path module names.
         if relative and relative not in path_list:
             path_list.append(relative)
-    symbol_list = _str_list(list(symbols or []), "symbols")
+    symbol_list = _str_list(list(symbols or []), "symbols", case_insensitive=True)
     query_text = (query or "").strip()
     query_cf = query_text.casefold()
     query_tokens = text_features(query_cf)
