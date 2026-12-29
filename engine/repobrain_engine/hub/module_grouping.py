@@ -216,10 +216,12 @@ def _is_artifact(fpath: Path) -> bool:
             return True
 
     # Heuristic: hashed filenames (e.g. index-009ZE0m4.js, vendor-Dfg0lvlF.js)
-    # These are Vite/Webpack output with content hashes
-    stem = fpath.stem
-    if re.search(r"-[A-Za-z0-9_]{6,10}$", stem) and fpath.suffix in {".js", ".css"}:
-        return True
+    # These are Vite/Webpack output with content hashes. A last part that is a
+    # plain word (user-service.js, date-Formatter.js) is a source file name.
+    if fpath.suffix in {".js", ".css"}:
+        hashed = re.search(r"-([A-Za-z0-9_]{6,10})$", fpath.stem)
+        if hashed and not re.fullmatch(r"[A-Z]?[a-z_]+|[A-Z_]+", hashed[1]):
+            return True
 
     # Heuristic: vendor bundles
     if "vendor" in fname and fpath.suffix in {".js", ".css"}:
