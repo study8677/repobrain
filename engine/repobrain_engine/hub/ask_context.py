@@ -329,11 +329,13 @@ def _extract_question_symbols(question: str) -> list[str]:
         return []
     without_paths = _PATH_HINT_RE.sub(" ", question)
     symbols: list[str] = []
+    seen: set[str] = set()
     for token in _SYMBOL_HINT_RE.findall(without_paths):
-        if token.casefold() in _QUERY_STOPWORDS:
+        token_cf = token.casefold()
+        if token_cf in _QUERY_STOPWORDS or token_cf in seen:
             continue
-        if token not in symbols:
-            symbols.append(token)
+        seen.add(token_cf)
+        symbols.append(token)
     return symbols
 
 
@@ -395,9 +397,12 @@ def _query_living_knowledge_for_ask(
             merged_paths.append(cleaned)
 
     merged_symbols: list[str] = []
+    seen_symbols: set[str] = set()
     for raw in (*(symbols or ()), *_extract_question_symbols(question)):
         cleaned = str(raw).strip()
-        if cleaned and cleaned not in merged_symbols:
+        cleaned_cf = cleaned.casefold()
+        if cleaned and cleaned_cf not in seen_symbols:
+            seen_symbols.add(cleaned_cf)
             merged_symbols.append(cleaned)
 
     if max_chars is not None and max_chars > 0:
