@@ -81,3 +81,27 @@ def test_shell_scripts_without_an_extension_are_searched(tmp_path, shebang):
 def test_calls_are_not_reported_as_shell_functions(tmp_path):
     atomic_write_text(tmp_path / "func.sh", "sync_order\nfunction_name=sync_order\necho sync_order() text\n")
     assert ask_retrieval._find_shell_function_defs(tmp_path, ["sync_order", "function_name"]) == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "function publish { sync_order now; }",
+        "publish() { sync_order now; }",
+        "sync_order() { sync_order now; }",
+    ],
+    ids=["keyword", "parentheses", "recursive"],
+)
+def test_shell_calls_in_a_one_line_body_are_found(tmp_path, line):
+    atomic_write_text(tmp_path / "func.sh", f"#!/bin/bash\n{line}\n")
+    assert ask_retrieval._find_shell_call_sites(tmp_path, "sync_order") == [f"func.sh:2: {line}"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["sync_order() { true; }\n", "sync_order()\n{\n  true\n}\n", "publish() # not sync_order\n{\n  true\n}\n"],
+    ids=["one-line", "next-line", "comment"],
+)
+def test_shell_definition_headers_are_not_calls(tmp_path, source):
+    atomic_write_text(tmp_path / "func.sh", f"#!/bin/bash\n{source}")
+    assert ask_retrieval._find_shell_call_sites(tmp_path, "sync_order") == []

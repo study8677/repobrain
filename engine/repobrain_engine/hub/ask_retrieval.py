@@ -220,9 +220,14 @@ def _find_shell_call_sites(workspace: Path, func_name: str, limit: int = 12) -> 
         except (OSError, ValueError):
             continue
         for i, line in enumerate(lines, start=1):
-            if not call_pattern.search(line):
-                continue
+            start = 0
             if _match_shell_function_def(lines, i - 1):
+                # Skip only the header: a body on the same line can hold real calls.
+                header = _SHELL_FUNCTION_DEF.match(line)
+                if header.group(3) != "{":
+                    continue
+                start = header.end()
+            if not call_pattern.search(line, start):
                 continue
             stripped = line.strip()
             if not stripped or stripped.startswith("#"):
