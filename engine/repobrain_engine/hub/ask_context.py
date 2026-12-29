@@ -245,8 +245,11 @@ def _match_to_known_modules(
     return list(dict.fromkeys(selected)), missing
 
 
+# ``\w`` is Unicode-aware in Python's default regular-expression mode, so
+# path hints retain non-ASCII directory and file names instead of truncating
+# them at the first Unicode character.
 _PATH_HINT_RE = re.compile(
-    r"(?<![:A-Za-z0-9_/-])(?:\./)?(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]*"
+    r"(?<![:\w/-])(?:\./)?(?:[\w.-]+/)+[\w.-]*"
     r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)?"
 )
 _GENERIC_PATH_ROOTS = frozenset(
