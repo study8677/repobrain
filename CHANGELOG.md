@@ -4,7 +4,8 @@
 
 - Index JavaScript files with kebab-case names such as `user-service.js`
   and `auth-middleware.js`. A last word of 6 to 10 letters was taken for a
-  bundler content hash, so these files were left out of refresh.
+  bundler content hash, so these files were left out of refresh. Existing
+  generations are rebuilt on the next refresh, even at the same Git commit.
 - Keep `AGENTS.md`, `CONTEXT.md` and conventions in the `rb-ask` context when
   `structure.md` is larger than `RB_ASK_CONTEXT_MAX_CHARS`, and later memory files
   when an earlier one does not fit. Such a source used to end the selection. The

@@ -134,6 +134,47 @@ async def test_grouping_upgrade_rebuilds_after_readme_change(project, full_worke
         assert (knowledge_root(project) / path).read_text(encoding="utf-8").strip()
 
 
+@pytest.mark.asyncio
+async def test_grouping_upgrade_recovers_kebab_case_source_at_same_head(project, full_worker, monkeypatch):
+    from repobrain_engine.hub import incremental, module_grouping
+
+    source = "src/user-service.js"
+    bundle = "src/index-009ZE0m4.js"
+    for path in (source, bundle):
+        (project / path).write_text("export function run() { return 1; }\n", encoding="utf-8")
+    subprocess.run(["git", "add", "src"], cwd=project, check=True)
+    subprocess.run(["git", "commit", "-qm", "JavaScript source and bundle"], cwd=project, check=True)
+    head = incremental.get_head_sha(project)
+
+    # Model the old v3 filter on the same committed tree. Only the model worker
+    # is stubbed; generation selection, inventory and persistence are real.
+    is_artifact = module_grouping._is_artifact
+    with monkeypatch.context() as old:
+        old.setattr(incremental, "GROUPING_VERSION", "functional-groups-v3")
+        old.setattr(module_grouping, "_is_artifact", lambda path: path.name == "user-service.js" or is_artifact(path))
+        assert (await refresh_pipeline(project)).mode == "full"
+        old_pointer, old_snapshot = load_baseline(project, generation_config(grouping_version="functional-groups-v3"))
+        assert source not in old_snapshot["file_to_group"]
+        assert bundle not in old_snapshot["file_to_group"]
+
+    upgraded = await refresh_pipeline(project)
+    assert upgraded.mode == "full" and upgraded.overall_status == "success"
+    upgraded_pointer, upgraded_snapshot = load_baseline(project, generation_config())
+    assert upgraded_pointer != old_pointer
+    assert upgraded_pointer["head_sha"] == head == old_pointer["head_sha"]
+    assert source in upgraded_snapshot["file_to_group"]
+    assert bundle not in upgraded_snapshot["file_to_group"]
+    assert (await refresh_pipeline(project)).mode == "noop"
+    assert read_current_pointer(project) == upgraded_pointer
+    assert len(full_worker) == 2
+
+    assert (await refresh_pipeline(project, full=True)).mode == "full"
+    _, cold_snapshot = load_baseline(project, generation_config())
+    assert cold_snapshot["file_to_group"] == upgraded_snapshot["file_to_group"]
+    assert cold_snapshot["group_hashes"] == upgraded_snapshot["group_hashes"]
+    assert len(full_worker) == 3
+
+
 @pytest.fixture
 def no_semantic_impact(monkeypatch):
     from types import SimpleNamespace
