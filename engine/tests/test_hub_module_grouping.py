@@ -78,6 +78,27 @@ def test_load_module_files_ignores_artifact_names_above_checkout(tmp_path, paren
     ]
 
 
+def test_load_module_files_keeps_kebab_case_sources_next_to_hashed_bundles(tmp_path):
+    sources = [
+        "src/auth-middleware.js",
+        "src/date-Formatter.js",
+        "src/format-date_time.js",
+        "src/user-service.js",
+    ]
+    bundles = [
+        "src/index-009ZE0m4.js",
+        "src/index-DxYzAbCd.js",
+        "src/main-a1b2c3d4.js",
+        "src/vendor-Dfg0lvlF.js",
+    ]
+    for path in sources + bundles:
+        _write_text(tmp_path / path, "run();\n")
+
+    loaded = [f.rel_path for f in load_module_files(tmp_path / "src", tmp_path)]
+
+    assert sorted(loaded) == sources
+
+
 @pytest.mark.parametrize("parent", ["projects", "tests", "test"])
 def test_load_module_files_ignores_test_names_above_checkout(
     tmp_path: Path,
