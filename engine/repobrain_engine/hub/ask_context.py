@@ -9,6 +9,8 @@ import re
 from pathlib import Path
 from typing import Any, Sequence
 
+import regex
+
 from repobrain_engine.hub._utils import redact_secrets
 from repobrain_engine.hub.living_knowledge import (
     DEFAULT_MAX_RULES_CHARS,
@@ -245,8 +247,8 @@ def _match_to_known_modules(
     return list(dict.fromkeys(selected)), missing
 
 
-_PATH_HINT_RE = re.compile(
-    r"(?<![:\w/-])(?:\./)?(?:[\w.-]+/)+[\w.-]*"
+_PATH_HINT_RE = regex.compile(
+    r"(?<![:\p{L}\p{N}\p{M}_/-])(?:\./)?(?:[\p{L}\p{N}\p{M}_.-]+/)+[\p{L}\p{N}\p{M}_.-]*"
     r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)?"
 )
 _GENERIC_PATH_ROOTS = frozenset(
@@ -301,7 +303,7 @@ def _sanitize_query_paths(question: str) -> str:
     if not question:
         return ""
 
-    def _replace(match: re.Match[str]) -> str:
+    def _replace(match: regex.Match[str]) -> str:
         raw = match.group(0).strip().rstrip(".,;:!?)'\"")
         raw = re.sub(r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$", "", raw)
         if "://" in raw or "//" in raw or ".." in raw.split("/"):

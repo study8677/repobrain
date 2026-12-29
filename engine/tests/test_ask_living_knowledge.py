@@ -752,3 +752,161 @@ def test_intentional_directory_hint_matches_children(tmp_path: Path) -> None:
     for item in by_id.values():
         assert "path:src" in item["match_reasons"]
         assert item["score"] >= 25
+
+
+@pytest.mark.parametrize(
+    ("question", "expected_paths", "expected_sanitized", "expected_symbols"),
+    [
+        # NFD-decomposed Latin filenames and line-number suffixes (preserve exact NFD form)
+        ("How does src/cafe\u0301.py work?", ["src/cafe\u0301.py"], "How does cafe\u0301 work?", ["work"]),
+        ("How does src/cafe\u0301.py:42 work?", ["src/cafe\u0301.py"], "How does cafe\u0301 work?", ["work"]),
+        ("How does src/cafe\u0301.py:42-50 work?", ["src/cafe\u0301.py"], "How does cafe\u0301 work?", ["work"]),
+        ("How does src/cafe\u0301.py#L42 work?", ["src/cafe\u0301.py"], "How does cafe\u0301 work?", ["work"]),
+        ("How does src/cafe\u0301.py#L42-L50 work?", ["src/cafe\u0301.py"], "How does cafe\u0301 work?", ["work"]),
+        ("How does src/cafe\u0301.py#L42-50 work?", ["src/cafe\u0301.py"], "How does cafe\u0301 work?", ["work"]),
+        # Decomposed Unicode directory names and intentional directory hints
+        ("Check src/cafe\u0301/note.py:12", ["src/cafe\u0301/note.py"], "Check cafe\u0301 note", ["Check"]),
+        (
+            "Check re\u0301sume\u0301/cafe\u0301.py#L7",
+            ["re\u0301sume\u0301/cafe\u0301.py"],
+            "Check re\u0301sume\u0301 cafe\u0301",
+            ["Check"],
+        ),
+        ("Check ./src/cafe\u0301/note.py", ["src/cafe\u0301/note.py"], "Check cafe\u0301 note", ["Check"]),
+        ("What lives in src/cafe\u0301/?", ["src/cafe\u0301"], "What lives in cafe\u0301?", ["lives"]),
+        # Devanagari, Tamil, Arabic, and decomposed Japanese combining marks
+        ("Check src/फाइल.py:10", ["src/फाइल.py"], "Check फाइल", ["Check"]),
+        ("Check src/निर्देश/फाइल.py#L3", ["src/निर्देश/फाइल.py"], "Check निर्देश फाइल", ["Check"]),
+        ("Check src/हिंदी/फ़ाइल.py#L3", ["src/हिंदी/फ़ाइल.py"], "Check हिंदी फ़ाइल", ["Check"]),
+        ("Check src/தமிழ்/கோப்பு.py", ["src/தமிழ்/கோப்பு.py"], "Check தமிழ் கோப்பு", ["Check"]),
+        ("Check src/مِلَفّ.py:5", ["src/مِلَفّ.py"], "Check مِلَفّ", ["Check"]),
+        ("Check src/ハ\u309aス.py:7", ["src/ハ\u309aス.py"], "Check ハ\u309aス", ["Check"]),
+        # Unsupported path restrictions with decomposed Unicode components
+        ("Ignore src/cafe\u0301/../secret.py", [], "Ignore src/cafe\u0301/../secret.py", ["Ignore"]),
+        (
+            "Ignore /abs/src/cafe\u0301.py",
+            [],
+            "Ignore /abs/src/cafe\u0301.py",
+            ["Ignore", "abs", "src", "cafe"],
+        ),
+        (
+            "Ignore foo:src/cafe\u0301.py",
+            [],
+            "Ignore foo:src/cafe\u0301.py",
+            ["Ignore", "foo", "src", "cafe"],
+        ),
+        (
+            "Ignore C:/src/cafe\u0301.py",
+            [],
+            "Ignore C:/src/cafe\u0301.py",
+            ["Ignore", "src", "cafe"],
+        ),
+        # Compatibility with stdlib \w: Unicode "No" digits remain supported,
+        # while ZWJ/ZWNJ and non-ASCII connector punctuation stay excluded.
+        ("Check src/file².py:42", ["src/file².py"], "Check file²", ["Check"]),
+        ("Check src/step①.py#L10", ["src/step①.py"], "Check step①", ["Check"]),
+        ("Check src/rate½.py", ["src/rate½.py"], "Check rate½", ["Check"]),
+        ("Check src/a_b.py", ["src/a_b.py"], "Check a_b", ["Check"]),
+        ("Check src/a\u200db.py", ["src/a"], "Check a\u200db.py", ["Check"]),
+        ("Check src/a\u200cb.py", ["src/a"], "Check a\u200cb.py", ["Check"]),
+        ("Check src/a\u203fb.py", ["src/a"], "Check a\u203fb.py", ["Check"]),
+        ("Check src/a\uff3fb.py", ["src/a"], "Check a\uff3fb.py", ["Check"]),
+    ],
+)
+def test_ask_path_hint_preserves_combining_marks(
+    question: str,
+    expected_paths: list[str],
+    expected_sanitized: str,
+    expected_symbols: list[str],
+) -> None:
+    assert ask_context._extract_question_paths(question) == expected_paths
+    assert ask_context._sanitize_query_paths(question) == expected_sanitized
+    assert ask_context._extract_question_symbols(question) == expected_symbols
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    ["", ":42", ":42-50", "#L42", "#L42-L50", "#L42-50"],
+)
+def test_decomposed_file_hint_does_not_boost_same_prefix_directory(
+    tmp_path: Path,
+    suffix: str,
+) -> None:
+    nfd_file = "src/cafe\u0301.py"
+    for rel, pid in (
+        (nfd_file, "pitfall-nfd"),
+        ("src/cafe/helper.py", "pitfall-same-prefix-dir"),
+        ("src/other.py", "pitfall-other"),
+    ):
+        _write(tmp_path, rel, "def run():\n    return 1\n")
+        record_pitfall(
+            tmp_path,
+            title=f"Retry handling in {pid}",
+            symptom="Duplicate retries happen on timeout",
+            prevention_rule="Bound retries explicitly",
+            anchors=[{"file": rel, "line": 1, "end_line": 2}],
+            pitfall_id=pid,
+        )
+
+    result, _ = ask_context._query_living_knowledge_for_ask(
+        tmp_path, f"How does {nfd_file}{suffix} handle retry timeout?"
+    )
+    assert result["paths"] == [nfd_file]
+
+    by_id = {item["id"]: item for item in result["pitfalls"]}
+    assert set(by_id) == {"pitfall-nfd", "pitfall-same-prefix-dir", "pitfall-other"}
+    assert f"path:{nfd_file}" in by_id["pitfall-nfd"]["match_reasons"]
+    assert by_id["pitfall-nfd"]["score"] >= 40
+    # Unrelated records under src/cafe/ and src/ match prose only, with no path bonus.
+    for unrelated_id in ("pitfall-same-prefix-dir", "pitfall-other"):
+        assert not any(
+            reason.startswith("path:") for reason in by_id[unrelated_id]["match_reasons"]
+        )
+        assert by_id["pitfall-nfd"]["score"] > by_id[unrelated_id]["score"]
+
+    ctx = ask_context._build_ask_context(tmp_path, f"How does {nfd_file}{suffix} work?")
+    assert "pitfall-nfd" in ctx
+    assert "pitfall-same-prefix-dir" not in ctx
+    assert "pitfall-other" not in ctx
+
+
+def test_intentional_directory_hints_distinguish_same_prefix_and_decomposed_dir(
+    tmp_path: Path,
+) -> None:
+    for rel, pid in (
+        ("src/cafe\u0301/note.py", "pitfall-nfd-dir"),
+        ("src/cafe/helper.py", "pitfall-ascii-dir"),
+        ("src/cafe\u0301.py", "pitfall-nfd-file"),
+    ):
+        _write(tmp_path, rel, "def run():\n    return 1\n")
+        record_pitfall(
+            tmp_path,
+            title=f"Issue in {pid}",
+            symptom="Example symptom",
+            prevention_rule="Example rule",
+            anchors=[{"file": rel, "line": 1, "end_line": 2}],
+            pitfall_id=pid,
+        )
+
+    ascii_dir_res, _ = ask_context._query_living_knowledge_for_ask(
+        tmp_path, "What lives in src/cafe/?"
+    )
+    assert ascii_dir_res["paths"] == ["src/cafe"]
+    ascii_by_id = {item["id"]: item for item in ascii_dir_res["pitfalls"]}
+    assert set(ascii_by_id) == {"pitfall-ascii-dir"}
+    assert "path:src/cafe" in ascii_by_id["pitfall-ascii-dir"]["match_reasons"]
+    assert ascii_by_id["pitfall-ascii-dir"]["score"] >= 25
+
+    nfd_dir_res, _ = ask_context._query_living_knowledge_for_ask(
+        tmp_path, "What lives in src/cafe\u0301/?"
+    )
+    assert nfd_dir_res["paths"] == ["src/cafe\u0301"]
+    nfd_by_id = {item["id"]: item for item in nfd_dir_res["pitfalls"]}
+    # Existing _keys_overlap matches both '/' and '.' separators, so prefix
+    # 'src/cafe\u0301' matches 'src/cafe\u0301/note.py' and 'src/cafe\u0301.py',
+    # while never matching unrelated 'src/cafe/helper.py'.
+    assert set(nfd_by_id) == {"pitfall-nfd-dir", "pitfall-nfd-file"}
+    assert "pitfall-ascii-dir" not in nfd_by_id
+    for item in nfd_by_id.values():
+        assert "path:src/cafe\u0301" in item["match_reasons"]
+        assert item["score"] >= 25
