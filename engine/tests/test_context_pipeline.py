@@ -1335,3 +1335,98 @@ def test_vue_is_indexed_as_text_only_evidence_without_api_relations(tmp_path, co
     ts_doc = query_context([web, api], anchors=["/items"], files=["web:src/items.ts"])
     assert not ts_doc["partial"]
     assert _links(ts_doc) == {("web", "api", "http")}
+
+
+def _response_field_changes(before, after, path, method="get"):
+    """Test-local prototype: inline 200 JSON properties only, not an OpenAPI parser."""
+    fields = []
+    for spec in (before, after):
+        response = spec["paths"][path][method]["responses"]["200"]
+        schema = response["content"]["application/json"]["schema"]
+        if "$ref" in schema:
+            return {"unsupported": schema["$ref"]}
+        fields.append(set(schema["properties"]))
+    removed, added = fields[0] - fields[1], fields[1] - fields[0]
+    return {
+        "removed": sorted(removed),
+        "added": sorted(added),
+        # A hint for the reviewer: one name out and one in proves no compatibility.
+        "possible_rename": len(removed) == len(added) == 1,
+    }
+
+
+def _json_body(*fields):
+    schema = {"type": "object", "properties": {name: {"type": "string"} for name in fields}}
+    return {"content": {"application/json": {"schema": schema}}}
+
+
+def _users_api(user_id):
+    """GET /users returns the field, POST /users only accepts it, GET /accounts keeps user_id."""
+    return {
+        "openapi": "3.0.3",
+        "info": {"title": "users", "version": "1"},
+        "paths": {
+            "/users": {
+                "get": {"responses": {"200": _json_body(user_id, "name")}},
+                "post": {
+                    "requestBody": _json_body(user_id),
+                    "responses": {"200": _json_body("status")},
+                },
+            },
+            "/accounts": {"get": {"responses": {"200": _json_body("user_id", "plan")}}},
+        },
+    }
+
+
+def test_openapi_response_field_rename_is_separate_from_code_hits(tmp_path, commit_workspace):
+    api, web = tmp_path / "api", tmp_path / "web"
+    atomic_write_json(api / "openapi.before.json", _users_api("user_id"))
+    atomic_write_json(api / "openapi.after.json", _users_api("userId"))
+    for name in ("users", "accounts"):
+        atomic_write_text(
+            web / f"{name}.ts",
+            "export async function load() {\n"
+            f"  const row = await (await fetch('/{name}')).json();\n"
+            "  return row.user_id;\n}\n",
+        )
+    commit_workspace(api)
+    commit_workspace(web)
+
+    before, after = (
+        json.loads((api / f"openapi.{name}.json").read_text(encoding="utf-8"))
+        for name in ("before", "after")
+    )
+    unchanged = {"removed": [], "added": [], "possible_rename": False}
+    assert _response_field_changes(before, after, "/users") == {
+        "removed": ["user_id"], "added": ["userId"], "possible_rename": True,
+    }
+    assert _response_field_changes(before, after, "/accounts") == unchanged
+    # Only the request body of POST /users changed.
+    assert _response_field_changes(before, after, "/users", "post") == unchanged
+
+    # The field name alone also finds the endpoint that keeps it, and both schemas.
+    hits = query_context([api, web], anchors=["user_id"])
+    assert not hits["partial"]
+    readers = {(row["repo"], row["path"]) for row in hits["evidence"]}
+    assert readers == {
+        ("api", "openapi.before.json"), ("api", "openapi.after.json"),
+        ("web", "accounts.ts"), ("web", "users.ts"),
+    }
+    # Only a reader that also calls the changed endpoint needs a look.
+    calls = query_context([api, web], anchors=["/users"])
+    assert not calls["partial"]
+    clients = {
+        (row["repo"], row["path"])
+        for row in calls["evidence"]
+        if row.get("contract") == "GET /users"
+    }
+    assert readers & clients == {("web", "users.ts")}
+
+
+@pytest.mark.parametrize("changed", ["before", "after"])
+def test_openapi_unresolved_ref_is_unsupported_not_an_empty_schema(changed):
+    specs = {"before": _users_api("user_id"), "after": _users_api("userId")}
+    ref = "#/components/schemas/User"
+    response = specs[changed]["paths"]["/users"]["get"]["responses"]["200"]
+    response["content"]["application/json"]["schema"] = {"$ref": ref}
+    assert _response_field_changes(specs["before"], specs["after"], "/users") == {"unsupported": ref}
