@@ -6,12 +6,15 @@ import hashlib
 import json
 import re
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from .context_index import Checkout, read_source
 from .context_evidence import EvidenceSet
-from .context_packing import _size
+from .context_knowledge import living_knowledge_fingerprint_parts
+from .context_packing import _size, pack_living_knowledge
 from .fact_extraction import is_test_source
 
 
@@ -21,6 +24,7 @@ class Page:
     kind: str = "evidence"
     depth: int = 2
     start: int = 0
+    is_continuation: bool = False
 
     def token(self, kind: str, start: int, *, depth: int | None = None) -> str:
         key = f"{kind}.{depth or self.depth}.{start}"
@@ -34,6 +38,8 @@ class Page:
         checkouts: dict[str, Checkout],
         args: tuple,
         cursor: str | None,
+        *,
+        living_roots: Sequence[Path] = (),
     ) -> Page:
         """Bind a cursor to the original scope, source versions and selection."""
         digest = hashlib.sha256(json.dumps(args, ensure_ascii=False).encode())
@@ -51,12 +57,15 @@ class Page:
                 for path in sorted(repo.changed):
                     text = read_source(root, path)
                     digest.update(json.dumps((path, text), ensure_ascii=False).encode())
+        lk_parts = living_knowledge_fingerprint_parts(living_roots)
+        if lk_parts:
+            digest.update(json.dumps(lk_parts, ensure_ascii=False).encode())
         fingerprint = digest.hexdigest()
         if not cursor:
             return cls(fingerprint)
         match = re.fullmatch(r"(repos|evidence|depth)\.([1-8])\.(\d{1,10})\.[a-f0-9]{24}", cursor)
         if match:
-            page = cls(fingerprint, match[1], int(match[2]), int(match[3]))
+            page = cls(fingerprint, match[1], int(match[2]), int(match[3]), is_continuation=True)
             if page.token(page.kind, page.start) == cursor:
                 return page
         raise ValueError("Stale or mismatched continuation. Rerun the original query.")
@@ -173,12 +182,34 @@ def _details(out: dict, page: Page, states: list[dict], budget: int) -> dict:
     return out
 
 
+def _freshness_limitation(living: dict[str, Any]) -> str | None:
+    warnings = living.get("warnings") or []
+    if not warnings:
+        return None
+    has_drifted = any("[NEEDS_REVIEW]" in w for w in warnings)
+    has_expired = any("[EXPIRED]" in w for w in warnings)
+    if has_drifted and has_expired:
+        return (
+            "Living knowledge contains drifted (needs_review) and expired items; "
+            "verify before relying on them."
+        )
+    if has_drifted:
+        return (
+            "Living knowledge contains drifted (needs_review) items whose source anchors changed; "
+            "verify before relying on them."
+        )
+    if has_expired:
+        return "Living knowledge contains expired items; do not treat them as active."
+    return "Living knowledge reported freshness warnings."
+
+
 def pack_task(
     states: list[dict],
     result: EvidenceSet,
     *,
     budget: int,
     page: Page,
+    living_knowledge: dict[str, Any] | None = None,
 ) -> dict:
     """Commit rows only if their evidence, member revisions and diagnostics all fit."""
     items, links, effects, claims = result.items, result.links, result.effects, result.claims
@@ -187,6 +218,15 @@ def pack_task(
     coverage["test_locations"] = sum(
         item["kind"] == "test" or is_test_source(item["path"], item.get("symbol", "")) for item in items
     )
+    include_living = (
+        living_knowledge is not None
+        and page.kind != "repos"
+        and not (page.kind == "evidence" and page.is_continuation)
+    )
+    if include_living:
+        freshness_gap = _freshness_limitation(living_knowledge)
+        if freshness_gap:
+            gaps.append(freshness_gap)
     out = dict(
         schema="context.v2",
         partial=coverage["inspected"] != len(states),
@@ -236,6 +276,10 @@ def pack_task(
     if length:
         cursors["evidence"] = page.token("evidence", length)
         gaps.append("Evidence page is incomplete. Use the continuation or increase --budget.")
+    if include_living:
+        out = pack_living_knowledge(out, living_knowledge, budget, has_evidence=bool(length))
+        cursors = out["continuations"]
+        gaps = out["limitations"]
     for offset in range(page.start, length):
         if offset < len(units):
             field, row, keys = units[offset]
@@ -263,6 +307,9 @@ def pack_task(
                 visible.remove(name)
                 out["repos"].pop()
             if not out["evidence"]:
+                if include_living:
+                    cursors["evidence"] = page.token("evidence", offset)
+                    break
                 raise ValueError(
                     "Budget too small for the next complete evidence row. Increase --budget."
                 )

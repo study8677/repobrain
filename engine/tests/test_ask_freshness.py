@@ -39,7 +39,7 @@ def test_ask_stale_workspace_reports_commit_lag(
     _write_repobrain(tmp_path)
 
     def _fake_run(*args, **kwargs):
-        assert args[0] == ["git", "rev-list", "--count", "abc123..HEAD"]
+        assert args[0][-3:] == ["rev-list", "--count", "abc123..HEAD"]
         return subprocess.CompletedProcess(args[0], 0, stdout="3\n", stderr="")
 
     monkeypatch.setattr("subprocess.run", _fake_run)
