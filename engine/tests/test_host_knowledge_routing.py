@@ -198,3 +198,53 @@ async def test_host_router_error_propagates_without_exposing_diagnostics(knowled
     with pytest.raises(HostRunnerError, match="routing") as exc:
         await _ask_with_host_runner(knowledge, "Where?", settings)
     assert marker not in str(exc.value) + caplog.text
+
+
+def _inline_knowledge(tmp_path, *texts):
+    """Knowledge documents of known on-disk sizes (UTF-8, no trailing newline)."""
+    docs = tmp_path / '.repobrain' / 'agents'
+    docs.mkdir(parents=True)
+    (tmp_path / '.repobrain' / 'map.md').write_text('map')
+    for index, text in enumerate(texts):
+        (docs / f'doc{index}.md').write_bytes(text.encode('utf-8'))
+    return tmp_path
+
+
+async def _routed(workspace, settings, monkeypatch, limit):
+    calls = []
+
+    def route(**kwargs):
+        calls.append(kwargs)
+        return json.dumps({'answer': 'Selection', 'sources': [], 'limitations': []})
+
+    monkeypatch.setenv('RB_HOST_INLINE_MAX_CHARS', str(limit))
+    monkeypatch.setattr('repobrain_engine.hub.host_runner.run_host_text_generation', route)
+    await _build_host_runner_agent_context(workspace, 'question', settings)
+    return bool(calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('texts', 'limit', 'routed'), [
+    (('a', 'b'), 3, False),
+    (('a', 'b'), 2, False),
+    (('a', 'b'), 1, True),
+    (('中', '文'), 7, False),
+    (('中', '文'), 6, False),
+    (('中', '文'), 5, True),
+    (('中', '文'), 2, True),
+], ids=['ascii-below', 'ascii-exact', 'ascii-above',
+        'multibyte-below', 'multibyte-exact', 'multibyte-above', 'multibyte-at-character-count'])
+async def test_inline_threshold_is_a_byte_budget(tmp_path, settings, monkeypatch, texts, limit, routed):
+    # 'a' and 'b' are 1 byte each on disk, '中' and '文' are 3 bytes each in UTF-8.
+    workspace = _inline_knowledge(tmp_path, *texts)
+    assert await _routed(workspace, settings, monkeypatch, limit) is routed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('texts', 'routed'), [(('a', 'b'), True), (('', ''), True), (('a',), False)],
+                         ids=['several-documents', 'empty-documents', 'single-document'])
+async def test_zero_disables_inline_selection_but_not_the_single_document_shortcut(
+        tmp_path, settings, monkeypatch, texts, routed):
+    workspace = _inline_knowledge(tmp_path, *texts)
+    assert await _routed(workspace, settings, monkeypatch, 0) is routed
+

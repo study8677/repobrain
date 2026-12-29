@@ -106,6 +106,15 @@ The generic runner never picks a model for you (`RB_HOST_MODEL` is ignored). To
 pin a model, add the CLI's own model flag directly to `RB_HOST_COMMAND`
 (e.g. `trae-cli exec --model <name> ...`).
 
+Before answering with a host runner, RepoBrain asks the host which knowledge
+documents are relevant. `RB_HOST_INLINE_MAX_CHARS` skips that routing call and
+passes every document when their combined size is at most its value. Despite the
+name, the value is a budget in on-disk bytes, not decoded characters: in UTF-8 a
+CJK character often takes three bytes, so two one-character Chinese documents
+need `RB_HOST_INLINE_MAX_CHARS=6`, while two one-character ASCII documents fit in
+`2`. The default, `0`, turns this shortcut off; a project with a single knowledge
+document skips routing either way.
+
 **User-level defaults** — set your personal runner once, for every checkout,
 instead of adding a `.env` to each project:
 
