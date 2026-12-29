@@ -616,3 +616,139 @@ def test_generic_src_path_prefix_in_question_does_not_pollute_sibling_src_module
     ctx = ask_context._build_ask_context(tmp_path, "How should I edit src/billing/refund.py:1-2?")
     assert "pitfall-src-billing" in ctx
     assert "pitfall-src-auth" not in ctx
+
+
+@pytest.mark.parametrize(
+    ("question", "expected_paths", "expected_sanitized", "expected_symbols"),
+    [
+        # Unicode filenames and line-number suffixes
+        ("How does src/说明.py work?", ["src/说明.py"], "How does 说明 work?", ["work"]),
+        ("How does src/说明.py:42 work?", ["src/说明.py"], "How does 说明 work?", ["work"]),
+        ("How does src/说明.py:42-50 work?", ["src/说明.py"], "How does 说明 work?", ["work"]),
+        ("How does src/说明.py#L42 work?", ["src/说明.py"], "How does 说明 work?", ["work"]),
+        ("How does src/说明.py#L42-L50 work?", ["src/说明.py"], "How does 说明 work?", ["work"]),
+        ("How does src/说明.py#L42-50 work?", ["src/说明.py"], "How does 说明 work?", ["work"]),
+        ("请解释 src/说明.py:42 的实现", ["src/说明.py"], "请解释 说明 的实现", []),
+        ("（src/说明.py#L42-L50）。", ["src/说明.py"], "（说明）。", []),
+        ("Check src/说明-v2.py#L12.", ["src/说明-v2.py"], "Check 说明-v2.", ["Check"]),
+        # Unicode directory names
+        ("Check src/说明/core.py", ["src/说明/core.py"], "Check 说明 core", ["Check"]),
+        ("Check 目录/说明.py", ["目录/说明.py"], "Check 目录 说明", ["Check"]),
+        (
+            "Check 目录/子目录/说明.py:12-34",
+            ["目录/子目录/说明.py"],
+            "Check 目录 子目录 说明",
+            ["Check"],
+        ),
+        ("Check ./目录/说明.py#L7", ["目录/说明.py"], "Check 目录 说明", ["Check"]),
+        (
+            "Check src/café/résumé.py:10",
+            ["src/café/résumé.py"],
+            "Check café résumé",
+            ["Check"],
+        ),
+        # Existing ASCII path behavior
+        ("How does src/core.py:42 work?", ["src/core.py"], "How does core work?", ["work"]),
+        ("Check ./src/core.py#L10-L20", ["src/core.py"], "Check core", ["Check"]),
+        # Intentional directory hints
+        ("What lives in src/?", ["src"], "What lives in ?", ["lives"]),
+        ("What lives in src/说明/?", ["src/说明"], "What lives in 说明?", ["lives"]),
+        # Existing unsupported path restrictions
+        ("Ignore src/../secret.py", [], "Ignore src/../secret.py", ["Ignore"]),
+        ("Ignore ../src/说明.py", [], "Ignore ../src/说明.py", ["Ignore"]),
+        ("Ignore /abs/src/说明.py", [], "Ignore /abs/src/说明.py", ["Ignore", "abs", "src"]),
+        ("Ignore C:/src/说明.py", [], "Ignore C:/src/说明.py", ["Ignore", "src"]),
+        ("Ignore foo:src/说明.py", [], "Ignore foo:src/说明.py", ["Ignore", "foo", "src"]),
+        (
+            "Ignore http://localhost:8000/src/说明.py",
+            [],
+            "Ignore http://localhost:8000/src/说明.py",
+            ["Ignore", "http", "localhost", "src"],
+        ),
+    ],
+)
+def test_ask_path_hint_extraction_sanitization_and_symbols(
+    question: str,
+    expected_paths: list[str],
+    expected_sanitized: str,
+    expected_symbols: list[str],
+) -> None:
+    assert ask_context._extract_question_paths(question) == expected_paths
+    assert ask_context._sanitize_query_paths(question) == expected_sanitized
+    assert ask_context._extract_question_symbols(question) == expected_symbols
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "How does src/说明.py handle retry timeout?",
+        "How does src/说明.py:42 handle retry timeout?",
+        "How does src/说明.py:42-50 handle retry timeout?",
+        "How does src/说明.py#L42 handle retry timeout?",
+        "How does src/说明.py#L42-L50 handle retry timeout?",
+    ],
+)
+def test_unicode_file_hint_matches_exact_file_without_sibling_path_bonus(
+    tmp_path: Path,
+    question: str,
+) -> None:
+    for rel, pid in (
+        ("src/说明.py", "pitfall-target"),
+        ("src/other.py", "pitfall-other"),
+        ("src/core.py", "pitfall-core"),
+    ):
+        _write(tmp_path, rel, "def run():\n    return 1\n")
+        record_pitfall(
+            tmp_path,
+            title=f"Retry handling in {rel}",
+            symptom="Duplicate retries happen on timeout",
+            prevention_rule="Bound retries explicitly",
+            anchors=[{"file": rel, "line": 1, "end_line": 2}],
+            pitfall_id=pid,
+        )
+
+    result, _ = ask_context._query_living_knowledge_for_ask(tmp_path, question)
+    assert result["paths"] == ["src/说明.py"]
+
+    by_id = {item["id"]: item for item in result["pitfalls"]}
+    assert set(by_id) == {"pitfall-target", "pitfall-other", "pitfall-core"}
+    assert "path:src/说明.py" in by_id["pitfall-target"]["match_reasons"]
+    assert by_id["pitfall-target"]["score"] >= 40
+    # Unrelated siblings match prose ("retry"/"timeout") but must get no path bonus.
+    for sibling_id in ("pitfall-other", "pitfall-core"):
+        assert not any(
+            reason.startswith("path:") for reason in by_id[sibling_id]["match_reasons"]
+        )
+        assert by_id["pitfall-target"]["score"] > by_id[sibling_id]["score"]
+
+    ctx = ask_context._build_ask_context(
+        tmp_path, question.replace("handle retry timeout", "work")
+    )
+    assert "pitfall-target" in ctx
+    assert "pitfall-other" not in ctx
+    assert "pitfall-core" not in ctx
+
+
+def test_intentional_directory_hint_matches_children(tmp_path: Path) -> None:
+    for rel, pid in (
+        ("src/说明.py", "pitfall-target"),
+        ("src/other.py", "pitfall-other"),
+        ("src/core.py", "pitfall-core"),
+    ):
+        _write(tmp_path, rel, "def run():\n    return 1\n")
+        record_pitfall(
+            tmp_path,
+            title=f"Issue in {rel}",
+            symptom="Example symptom",
+            prevention_rule="Example rule",
+            anchors=[{"file": rel, "line": 1, "end_line": 2}],
+            pitfall_id=pid,
+        )
+
+    result, _ = ask_context._query_living_knowledge_for_ask(tmp_path, "What lives in src/?")
+    assert result["paths"] == ["src"]
+    by_id = {item["id"]: item for item in result["pitfalls"]}
+    assert set(by_id) == {"pitfall-target", "pitfall-other", "pitfall-core"}
+    for item in by_id.values():
+        assert "path:src" in item["match_reasons"]
+        assert item["score"] >= 25

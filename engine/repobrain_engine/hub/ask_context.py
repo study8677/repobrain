@@ -246,7 +246,7 @@ def _match_to_known_modules(
 
 
 _PATH_HINT_RE = re.compile(
-    r"(?<![:A-Za-z0-9_/-])(?:\./)?(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]*"
+    r"(?<![:\w/-])(?:\./)?(?:[\w.-]+/)+[\w.-]*"
     r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)?"
 )
 _GENERIC_PATH_ROOTS = frozenset(
