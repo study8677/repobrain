@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Document `RB_HOST_INLINE_MAX_CHARS` as a budget in on-disk bytes, not
+  characters: in UTF-8 a CJK character often takes three bytes. The default `0`
+  turns off the inline shortcut for several knowledge documents, while a single
+  document still skips routing. The behavior is unchanged (#377).
 - Index JavaScript files with kebab-case names such as `user-service.js`
   and `auth-middleware.js`. A last word of 6 to 10 letters was taken for a
   bundler content hash, so these files were left out of refresh. Existing
