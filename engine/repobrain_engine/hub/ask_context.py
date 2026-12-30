@@ -281,17 +281,29 @@ def _resolve_workspace_from_rb_dir(rb_dir: Path) -> Path:
     return resolved.parent
 
 
+def _normalize_question_path(raw: str) -> str:
+    """Normalize a path hint and separate CJK prose attached to a common root."""
+    raw = raw.strip().rstrip(".,;:!?)'\"")
+    raw = re.sub(r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$", "", raw)
+    while raw.startswith("./"):
+        raw = raw[2:]
+
+    first, separator, remainder = raw.partition("/")
+    if separator and any("\u4e00" <= char <= "\u9fff" for char in first):
+        for root in sorted(_GENERIC_PATH_ROOTS, key=len, reverse=True):
+            if first.endswith(root) and first != root:
+                raw = f"{root}/{remainder}"
+                break
+    return raw.rstrip("/")
+
+
 def _extract_question_paths(question: str) -> list[str]:
     """Extract workspace-relative path or module prefixes mentioned in a question."""
     if not question:
         return []
     hints: list[str] = []
     for match in _PATH_HINT_RE.finditer(question):
-        raw = match.group(0).strip().rstrip(".,;:!?)'\"")
-        raw = re.sub(r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$", "", raw)
-        while raw.startswith("./"):
-            raw = raw[2:]
-        raw = raw.rstrip("/")
+        raw = _normalize_question_path(match.group(0))
         if not raw or ".." in raw.split("/") or "://" in raw or "//" in raw:
             continue
         if raw not in hints:
@@ -305,8 +317,7 @@ def _sanitize_query_paths(question: str) -> str:
         return ""
 
     def _replace(match: re.Match[str]) -> str:
-        raw = match.group(0).strip().rstrip(".,;:!?)'\"")
-        raw = re.sub(r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$", "", raw)
+        raw = _normalize_question_path(match.group(0))
         if "://" in raw or "//" in raw or ".." in raw.split("/"):
             return match.group(0)
         parts = [p for p in raw.removeprefix("./").strip("/").split("/") if p]
