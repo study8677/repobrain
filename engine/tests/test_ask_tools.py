@@ -49,6 +49,44 @@ def test_search_code_with_file_pattern(tmp_path: Path) -> None:
     assert "app.js" not in result
 
 
+@pytest.mark.parametrize("backend", ["rg", "git", "python"])
+def test_search_code_file_patterns_select_the_same_files_in_every_backend(
+    tmp_path: Path, monkeypatch, backend: str
+) -> None:
+    if backend != "python" and shutil.which(backend) is None:
+        pytest.skip(f"{backend} is required")
+    if backend != "rg":
+        monkeypatch.setattr(ask_tools, "_search_with_rg", lambda *args: None)
+    if backend == "python":
+        monkeypatch.setattr(ask_tools, "_search_with_git_grep", lambda *args: None)
+    for name in ("root.ts", "src/a.ts", "src/c.py", "src/ui/b.tsx", "lib/src/d.ts"):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("needle\n", encoding="utf-8")
+    tools = _make_tools(tmp_path)
+
+    expected = {
+        "*.ts": {"root.ts", "src/a.ts", "lib/src/d.ts"},
+        "*.{ts,tsx}": {"root.ts", "src/a.ts", "src/ui/b.tsx", "lib/src/d.ts"},
+        "**/*.ts": {"root.ts", "src/a.ts", "lib/src/d.ts"},
+        "src/**": {"src/a.ts", "src/c.py", "src/ui/b.tsx"},
+        "src/*.[!p]*": {"src/a.ts"},
+        "src/**/*.{ts,tsx}": {"src/a.ts", "src/ui/b.tsx"},
+        "{src,lib/src}/?.ts": {"src/a.ts", "lib/src/d.ts"},
+        "src/ui/b.tsx": {"src/ui/b.tsx"},
+        "*.[z-a]": set(),
+    }
+    found = {
+        pattern: {
+            line.split(":", 1)[0]
+            for line in str(tools["search_code"]("needle", pattern)).splitlines()
+            if line.partition(":")[2].endswith("needle")
+        }
+        for pattern in expected
+    }
+    assert found == expected
+
+
 def test_search_code_skips_node_modules(tmp_path: Path) -> None:
     nm = tmp_path / "node_modules" / "pkg"
     nm.mkdir(parents=True)

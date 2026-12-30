@@ -13,7 +13,6 @@ Retrieval-graph persistence has been extracted to
 """
 from __future__ import annotations
 
-import fnmatch
 import mimetypes
 import os
 import re
@@ -50,6 +49,61 @@ def _is_valid_python_regex(pattern: str) -> bool:
 def _is_git_ere_compatible(pattern: str) -> bool:
     """Return True if *pattern* has identical semantics in POSIX ERE and Python ``re``."""
     return _GIT_ERE_UNSAFE_RE.search(pattern) is None
+
+
+def _compile_file_pattern(file_pattern: str) -> re.Pattern[str]:
+    """Compile a file glob so the Python walker selects the files ``rg --glob`` does.
+
+    Match the result against the POSIX path relative to the workspace. A pattern
+    without a slash applies to the filename in any directory, otherwise it starts
+    at the workspace root. ``*`` and ``?`` stay within one path segment, ``**``
+    crosses segments, and ``{a,b}`` selects alternatives.
+    """
+    # "**" is special only as a whole path segment, elsewhere it acts like "*".
+    tokens = list(re.finditer(
+        r"(?P<dirs>(?:^|(?<=[/{,]))\*\*/)|(?P<rest>(?:^|(?<=[/{,]))\*\*(?=[,}]|$))"
+        r"|(?P<star>\*+)|(?P<set>\[!?\]?[^\]]*\])|.",
+        file_pattern.removeprefix("/"),
+        re.DOTALL,
+    ))
+    depth = 0
+    for token in tokens:
+        depth += (token[0] == "{") - (token[0] == "}")
+        if depth < 0:
+            break
+    has_braces = depth == 0
+    parts: list[str] = []
+    depth = 0
+    for token in tokens:
+        text = token[0]
+        if token["dirs"]:
+            parts.append("(?:[^/]+/)*")
+        elif token["rest"]:
+            parts.append(".*")
+        elif token["star"]:
+            parts.append("[^/]*")
+        elif token["set"]:
+            negated = text.startswith("[!")
+            members = re.sub(r"([\\\[\]])", r"\\\1", text[1 + negated:-1])
+            parts.append(f"(?!/)[{'^' if negated else ''}{members}]")
+        elif text == "?":
+            parts.append("[^/]")
+        elif has_braces and text == "{":
+            depth += 1
+            parts.append("(?:")
+        elif has_braces and text == "}":
+            depth -= 1
+            parts.append(")")
+        elif depth and text == ",":
+            parts.append("|")
+        else:
+            parts.append(re.escape(text))
+    prefix = "" if "/" in file_pattern else "(?:.*/)?"
+    try:
+        return re.compile(f"{prefix}(?:{''.join(parts)})", re.DOTALL)
+    except re.error:
+        # Like fnmatch, an impossible range such as "[z-a]" selects no file.
+        return re.compile(r"(?!)")
 
 
 def _normalize_match_line(raw_line: str) -> str:
@@ -181,9 +235,10 @@ def _search_with_git_grep(ws: Path, query: str, file_pattern: str) -> list[str] 
     remain searchable (matching ``rg --no-ignore`` and the Python walker) while
     explicitly excluding ``SKIP_DIRS`` and ``*.egg-info``. Defers to Python's
     ``re`` engine whenever *query* uses regex features whose semantics differ
-    under POSIX ERE.
+    under POSIX ERE, and to the Python walker for ``{a,b}`` file patterns, which
+    Git pathspecs would read literally.
     """
-    if shutil.which("git") is None:
+    if shutil.which("git") is None or "{" in file_pattern:
         return None
 
     if re.escape(query) == query or not _is_valid_python_regex(query):
@@ -204,7 +259,9 @@ def _search_with_git_grep(ws: Path, query: str, file_pattern: str) -> list[str] 
     ]
     exclusions.extend([":(exclude,glob)*.egg-info/**", ":(exclude,glob)**/*.egg-info/**"])
     if file_pattern != "*":
-        pathspecs = ["--", f":(glob)**/{file_pattern}", f":(glob){file_pattern}", *exclusions]
+        # As in ripgrep, only a pattern without a slash applies in every directory.
+        anywhere = [] if "/" in file_pattern else [f":(glob)**/{file_pattern}"]
+        pathspecs = ["--", *anywhere, f":(glob){file_pattern}", *exclusions]
     else:
         pathspecs = ["--", ".", *exclusions]
 
@@ -249,7 +306,7 @@ def create_ask_tools(workspace: Path) -> dict[str, Callable]:
 
         Args:
             query: Text or regex pattern to search for.
-            file_pattern: Glob pattern to filter files (e.g. "*.py").
+            file_pattern: Glob pattern to filter files (e.g. "*.py", "*.{ts,tsx}" or "src/**/*.py").
 
         Returns:
             Matching lines formatted as ``file:line: content``.
@@ -266,17 +323,18 @@ def create_ask_tools(workspace: Path) -> dict[str, Callable]:
                 pattern = re.compile(query, re.IGNORECASE)
             except re.error:
                 pattern = re.compile(re.escape(query), re.IGNORECASE)
+            path_filter = None if file_pattern == "*" else _compile_file_pattern(file_pattern)
 
             for dirpath_str, dirnames, filenames in os.walk(ws):
                 dirnames[:] = [
                     d for d in dirnames if not should_skip_dir(d)
                 ]
                 for fname in filenames:
-                    if file_pattern != "*" and not fnmatch.fnmatch(fname, file_pattern):
-                        continue
                     fpath = Path(dirpath_str) / fname
                     try:
                         rel = fpath.relative_to(ws)
+                        if path_filter and not path_filter.fullmatch(rel.as_posix()):
+                            continue
                         if fpath.stat().st_size > _MAX_SEARCH_FILE_BYTES:
                             continue
                         with fpath.open("rb") as fh:

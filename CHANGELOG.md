@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Read the `file_pattern` of the `search_code` tool the same way with and without
+  ripgrep. Without it, `*.{ts,tsx}` always answered "No results found", the
+  Python search also did so for every pattern with a folder such as `src/*.ts`,
+  and `git grep` let `src/**` match `lib/src/` as well.
 - Continue a `context.v2` query past a source line that is too long for the
   largest budget, such as a match in a minified bundle. The query used to end
   with "Increase --budget" even at the maximum, and the evidence after that line
