@@ -38,7 +38,7 @@ Present these options. **List the detected local CLIs first** (they need no API 
 向用户展示以下选项。**优先列出探测到的本地 CLI**（无需 API key），再列 API-key 提供商：
 
 - **本地 CLI（无 API key）** — pick this if `codex` / `trae-cli` / `claude` / `gemini` was detected. Drives your already-logged-in CLI for both `rb-ask` and `rb-refresh`.
-- **OpenAI** — gpt-4o-mini / gpt-4o
+- **OpenAI** — gpt-6-luna
 - **DeepSeek** — cheap, strong on code
 - **Groq** — fast, free tier
 - **阿里灵积 (DashScope)** — qwen 系列
@@ -60,7 +60,7 @@ Use this table to set the URL and suggest a model based on the provider:
 
 | Provider / 提供商 | `OPENAI_BASE_URL` | Suggested `OPENAI_MODEL` / 建议模型 |
 |---|---|---|
-| OpenAI | `https://api.openai.com/v1` | `gpt-4o-mini` |
+| OpenAI | `https://api.openai.com/v1` | `gpt-6-luna` |
 | DeepSeek | `https://api.deepseek.com/v1` | `deepseek-chat` |
 | Groq | `https://api.groq.com/openai/v1` | `llama-3.3-70b-versatile` |
 | 阿里灵积 | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-max` |

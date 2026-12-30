@@ -100,3 +100,67 @@ def test_no_config_raises_value_error():
     settings = _make_settings()
     with pytest.raises(ValueError, match="No LLM configured"):
         create_model(settings)
+
+
+@pytest.mark.parametrize("base_url", ["", "https://api.openai.com/v1", "https://api.openai.com/v1/"])
+def test_gpt6_on_openai_uses_responses_api(base_url):
+    """Chat Completions on OpenAI refuses tools plus reasoning for GPT-6."""
+    from agents import OpenAIResponsesModel
+
+    settings = _make_settings(OPENAI_API_KEY="sk-test", OPENAI_BASE_URL=base_url, OPENAI_MODEL="gpt-6-luna")
+    result = create_model(settings)
+    assert isinstance(result, OpenAIResponsesModel)
+    assert result.model == "gpt-6-luna"
+
+
+def test_gpt6_name_on_custom_endpoint_stays_on_chat_completions():
+    from agents.extensions.models.litellm_model import LitellmModel
+
+    settings = _make_settings(OPENAI_BASE_URL="http://localhost:8000/v1", OPENAI_MODEL="gpt-6-luna")
+    assert isinstance(create_model(settings), LitellmModel)
+
+
+def test_default_model_request_shape(monkeypatch):
+    """Offline: the default model is sent with its tools and no sampling limits."""
+    import asyncio
+
+    from agents import Agent, Runner, function_tool, set_tracing_disabled
+
+    from repobrain_engine.config import Settings
+
+    set_tracing_disabled(True)
+    default = Settings.model_fields["OPENAI_MODEL"].default
+    model = create_model(_make_settings(OPENAI_API_KEY="sk-test", OPENAI_MODEL=default))
+    sent = {}
+
+    class _Stop(Exception):
+        pass
+
+    async def fake_create(**kwargs):
+        sent.update(kwargs)
+        raise _Stop
+
+    monkeypatch.setattr(model._client.responses, "create", fake_create)
+
+    @function_tool
+    def lookup(name: str) -> str:
+        """Look up a symbol."""
+        return name
+
+    with pytest.raises(_Stop):
+        asyncio.run(Runner.run(Agent(name="a", model=model, tools=[lookup]), "hi"))
+
+    assert sent["model"] == "gpt-6-luna"
+    assert [tool["name"] for tool in sent["tools"]] == ["lookup"]
+    for key in ("temperature", "max_tokens", "max_output_tokens"):
+        assert not isinstance(sent.get(key), (int, float))
+
+
+def test_gpt6_with_reasoning_off_keeps_chat_completions(monkeypatch):
+    from agents.extensions.models.litellm_model import LitellmModel
+
+    monkeypatch.setenv("RB_REASONING_EFFORT", "none")
+    settings = _make_settings(
+        OPENAI_API_KEY="sk-test", OPENAI_BASE_URL="https://api.openai.com/v1", OPENAI_MODEL="gpt-6-luna"
+    )
+    assert isinstance(create_model(settings), LitellmModel)

@@ -140,7 +140,7 @@ class Settings(BaseSettings):
         description="API key for OpenAI-compatible endpoint. Leave blank if not required.",
     )
     OPENAI_MODEL: str = Field(
-        default="gpt-4o-mini",
+        default="gpt-6-luna",
         description="Default model name for OpenAI-compatible chat completions.",
     )
 

@@ -1,6 +1,7 @@
 """Create model-bound agents for refresh, routing and direct workspace review."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
 
 # Sent when a custom endpoint is configured without a key.
 _NO_API_KEY = "no-key-required"
+_OPENAI_URL = "https://api.openai.com/v1"
 
 
 def create_model(settings: "Settings") -> "Model | HostRunnerModel":
@@ -35,6 +37,24 @@ def create_model(settings: "Settings") -> "Model | HostRunnerModel":
     from repobrain_engine.hub._providers import current_provider_override
 
     override = current_provider_override()
+    base_url = override.base_url if override else settings.OPENAI_BASE_URL
+    model = override.model if override else settings.OPENAI_MODEL
+    key = override.api_key if override else settings.OPENAI_API_KEY
+    # OpenAI's Chat Completions rejects function tools on GPT-6 unless reasoning
+    # is off, so GPT-6 on OpenAI itself goes through the Responses API.
+    # RB_REASONING_EFFORT=none already works on Chat Completions, so leave it there.
+    if (
+        key
+        and model.startswith("gpt-6")
+        and (base_url or _OPENAI_URL).rstrip("/") == _OPENAI_URL
+        and os.environ.get("RB_REASONING_EFFORT", "").strip() != "none"
+    ):
+        from agents import OpenAIResponsesModel
+        from openai import AsyncOpenAI
+
+        client = AsyncOpenAI(api_key=key, base_url=_OPENAI_URL)
+        return OpenAIResponsesModel(model=model, openai_client=client)
+
     if override is not None or settings.OPENAI_BASE_URL:
         from agents.extensions.models.litellm_model import LitellmModel
 
