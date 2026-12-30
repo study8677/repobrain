@@ -312,12 +312,15 @@ def pack_task(
                 visible.remove(name)
                 out["repos"].pop()
             if not out["evidence"]:
-                if include_living:
+                # The next page starts without the notice, so judge the row without it.
+                noted = _OVERSIZED in gaps
+                fresh = size - (_size(_OVERSIZED) + 1 if noted else 0)
+                if include_living or fresh <= budget:
                     cursors["evidence"] = page.token("evidence", offset)
                     break
                 # A larger budget cannot help here, and a cursor would stop at the same row.
-                if size > MAX_BUDGET:
-                    if _OVERSIZED not in gaps:
+                if fresh > MAX_BUDGET:
+                    if not noted:
                         gaps.insert(0, _OVERSIZED)
                     if _size(out) <= budget:
                         continue

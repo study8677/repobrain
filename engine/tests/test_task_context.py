@@ -8,8 +8,11 @@ from types import SimpleNamespace
 import pytest
 
 from repobrain_engine.config import use_workspace_settings
+from repobrain_engine.hub.context_evidence import EvidenceSet
 from repobrain_engine.hub.context_knowledge import _python_test_calls
+from repobrain_engine.hub.context_packing import MAX_BUDGET
 from repobrain_engine.hub.context_pipeline import query_context, _size
+from repobrain_engine.hub.context_response import Page, pack_task
 from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
 from repobrain_engine.hub.storage import (
     atomic_write_json,
@@ -472,3 +475,37 @@ def test_row_a_larger_budget_can_hold_still_asks_for_it(tmp_path, commit_workspa
         _query(tmp_path, task="parse_invoice", budget=6000)
     page = _query(tmp_path, task="parse_invoice", budget=20000)
     assert [row["path"] for row in page["evidence"]] == ["bundle.js"]
+
+
+def _pages(sizes):
+    """Pack rows with texts of the given sizes and follow every continuation."""
+    states = [{"id": "app", "state": "live"}]
+    items = [
+        {"repo": "app", "path": f"{name}.js", "line": 1, "kind": "source", "text": "x" * size}
+        for name, size in sizes
+    ]
+    pages, start = [], 0
+    while True:
+        page = Page("fingerprint", start=start, is_continuation=bool(pages))
+        pages.append(pack_task(states, EvidenceSet(items), budget=MAX_BUDGET, page=page))
+        cursor = pages[-1]["continuations"].get("evidence")
+        if not cursor:
+            return pages
+        assert len(pages) < 5
+        start = int(cursor.split(".")[2])
+
+
+def test_near_limit_row_after_an_oversized_row_is_still_returned():
+    """The notice about the oversized row must not cost the next row its place."""
+    big, small = ("big", MAX_BUDGET), ("small", 5)
+    limit = max(
+        size
+        for size in range(MAX_BUDGET - 700, MAX_BUDGET)
+        if _pages([("near", size), big, small])[0]["evidence"][0]["path"] == "near.js"
+    )
+    for size, expected in [(limit, ["near.js", "small.js"]), (limit + 1, ["small.js"])]:
+        pages = _pages([big, ("near", size), small])
+        assert [row["path"] for page in pages for row in page["evidence"]] == expected
+        assert all(_size(page) <= MAX_BUDGET for page in pages)
+        assert all(page["omitted"] == 3 - len(page["evidence"]) for page in pages)
+        assert sum("no page can hold" in note for page in pages for note in page["limitations"]) == 1
