@@ -248,3 +248,16 @@ def test_factory_keeps_chat_settings_on_custom_endpoint(monkeypatch):
     settings = build_single_turn_convention_agent(model).model_settings
     assert settings.extra_body == {"reasoning_effort": "high"}
     assert settings.reasoning is None
+
+
+def test_custom_endpoint_without_model_inherits_the_default(monkeypatch):
+    """OPENAI_MODEL unset: a custom endpoint is sent the default model name."""
+    from agents.extensions.models.litellm_model import LitellmModel
+
+    from repobrain_engine.config import Settings
+
+    default = Settings.model_fields["OPENAI_MODEL"].default
+    model = create_model(_make_settings(OPENAI_BASE_URL="http://localhost:11434/v1", OPENAI_MODEL=default))
+    assert isinstance(model, LitellmModel)
+    assert model.model == "openai/gpt-6-luna"
+    assert model.base_url == "http://localhost:11434/v1"
