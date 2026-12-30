@@ -58,6 +58,23 @@ def test_unicode_file_hint_matches_only_the_requested_file(tmp_path: Path) -> No
     assert "path:src/说明.py" in result["pitfalls"][0]["match_reasons"]
 
 
+def test_existing_unicode_prefix_is_not_rewritten_to_common_root(tmp_path: Path) -> None:
+    _write(tmp_path, "中文src/core.py")
+
+    assert ask_context._extract_question_paths(
+        "inspect 中文src/core.py", workspace=tmp_path
+    ) == ["中文src/core.py"]
+
+
+def test_decomposed_unicode_filename_is_preserved(tmp_path: Path) -> None:
+    relative = "src/cafe\u0301.py"
+    _write(tmp_path, relative)
+
+    assert ask_context._extract_question_paths(
+        f"inspect {relative}", workspace=tmp_path
+    ) == [relative]
+
+
 def test_chinese_prose_keeps_exact_ascii_path_match(tmp_path: Path) -> None:
     _write(tmp_path, "src/core.py")
     _write(tmp_path, "src/other.py")

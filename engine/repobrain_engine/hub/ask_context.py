@@ -245,11 +245,11 @@ def _match_to_known_modules(
     return list(dict.fromkeys(selected)), missing
 
 
-# ``\w`` is Unicode-aware in Python's default regular-expression mode, so
-# path hints retain non-ASCII directory and file names instead of truncating
-# them at the first Unicode character.
+# ``\w`` is Unicode-aware in Python's default regular-expression mode. Include
+# the common combining-mark range as well, because decomposed Unicode filenames
+# (for example ``cafe\u0301.py``) otherwise truncate at the accent.
 _PATH_HINT_RE = re.compile(
-    r"(?<![:\w/-])(?:\./)?(?:[\w.-]+/)+[\w.-]*"
+    r"(?<![:\w/-])(?:\./)?(?:[\w\u0300-\u036f.-]+/)+[\w\u0300-\u036f.-]*"
     r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)?"
 )
 _GENERIC_PATH_ROOTS = frozenset(
@@ -281,12 +281,26 @@ def _resolve_workspace_from_rb_dir(rb_dir: Path) -> Path:
     return resolved.parent
 
 
-def _normalize_question_path(raw: str) -> str:
-    """Normalize a path hint and separate CJK prose attached to a common root."""
+def _normalize_question_path(raw: str, *, workspace: Path | None = None) -> str:
+    """Normalize a path hint without rewriting an existing workspace path."""
     raw = raw.strip().rstrip(".,;:!?)'\"")
     raw = re.sub(r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$", "", raw)
     while raw.startswith("./"):
         raw = raw[2:]
+
+    # A Unicode-aware match can include prose immediately before an ASCII root
+    # (``请看src/core.py``). Prefer an exact path present in the workspace before
+    # applying compatibility cleanup, so ``中文src/core.py`` is not rewritten.
+    candidate = raw.rstrip("/")
+    if workspace and candidate and ".." not in candidate.split("/") and "//" not in candidate:
+        candidate_path = workspace / Path(candidate)
+        try:
+            candidate_path.resolve().relative_to(workspace.resolve())
+        except (OSError, ValueError):
+            pass
+        else:
+            if candidate_path.exists():
+                return candidate
 
     first, separator, remainder = raw.partition("/")
     if separator and any("\u4e00" <= char <= "\u9fff" for char in first):
@@ -297,13 +311,13 @@ def _normalize_question_path(raw: str) -> str:
     return raw.rstrip("/")
 
 
-def _extract_question_paths(question: str) -> list[str]:
+def _extract_question_paths(question: str, *, workspace: Path | None = None) -> list[str]:
     """Extract workspace-relative path or module prefixes mentioned in a question."""
     if not question:
         return []
     hints: list[str] = []
     for match in _PATH_HINT_RE.finditer(question):
-        raw = _normalize_question_path(match.group(0))
+        raw = _normalize_question_path(match.group(0), workspace=workspace)
         if not raw or ".." in raw.split("/") or "://" in raw or "//" in raw:
             continue
         if raw not in hints:
@@ -311,13 +325,13 @@ def _extract_question_paths(question: str) -> list[str]:
     return hints
 
 
-def _sanitize_query_paths(question: str) -> str:
+def _sanitize_query_paths(question: str, *, workspace: Path | None = None) -> str:
     """Replace inline paths with non-generic segments so ``src/`` never matches every ``src/*`` record."""
     if not question:
         return ""
 
     def _replace(match: re.Match[str]) -> str:
-        raw = _normalize_question_path(match.group(0))
+        raw = _normalize_question_path(match.group(0), workspace=workspace)
         if "://" in raw or "//" in raw or ".." in raw.split("/"):
             return match.group(0)
         parts = [p for p in raw.removeprefix("./").strip("/").split("/") if p]
@@ -403,7 +417,7 @@ def _query_living_knowledge_for_ask(
     :class:`LivingKnowledgeError` instead of being skipped silently.
     """
     merged_paths: list[str] = []
-    for raw in (*(paths or ()), *_extract_question_paths(question)):
+    for raw in (*(paths or ()), *_extract_question_paths(question, workspace=workspace)):
         cleaned = str(raw).strip().removeprefix("./").rstrip("/")
         if cleaned and cleaned not in merged_paths:
             merged_paths.append(cleaned)
@@ -419,7 +433,7 @@ def _query_living_knowledge_for_ask(
     else:
         max_rules_chars = DEFAULT_MAX_RULES_CHARS
 
-    sanitized_query = _sanitize_query_paths(question)
+    sanitized_query = _sanitize_query_paths(question, workspace=workspace)
     result = query_living_knowledge(
         workspace,
         query=sanitized_query,
