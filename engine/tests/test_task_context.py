@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -10,6 +11,8 @@ import pytest
 from repobrain_engine.config import use_workspace_settings
 from repobrain_engine.hub.context_knowledge import _python_test_calls
 from repobrain_engine.hub.context_pipeline import query_context, _size
+from repobrain_engine.hub.fact_extraction import fact_prompt
+from repobrain_engine.hub.module_grouping import FileGroup, load_module_files
 from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
 from repobrain_engine.hub.storage import (
     atomic_write_json,
@@ -372,6 +375,19 @@ def test_test_calls_reject_malformed_examples_and_unrelated_imports(source):
 def test_test_import_alias_requires_unambiguous_direct_call(body):
     source = "from billing import refund_order as run_refund\n" + body
     assert _python_test_calls(source, {"refund_order"}) == {}
+
+
+def test_bom_prefixed_policy_keeps_fact_prompt_unchanged(tmp_path: Path) -> None:
+    body = "def allow(mode):\n    return mode == 'manual'\n"
+    policy = tmp_path / "policy.py"
+    policy.write_text(body, encoding="utf-8")
+    plain_group = FileGroup("policy", load_module_files(tmp_path, tmp_path))
+    plain = fact_prompt(tmp_path, plain_group, 1200)
+
+    policy.write_bytes(b"\xef\xbb\xbf" + body.encode("utf-8"))
+    bom_group = FileGroup("policy", load_module_files(tmp_path, tmp_path))
+    assert [f.content for f in bom_group.files] == [body]
+    assert fact_prompt(tmp_path, bom_group, 1200) == plain
 
 
 def test_depth_continuation_exposes_third_hop(members, commit_workspace):

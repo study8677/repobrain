@@ -16,7 +16,7 @@ from .storage import control_root, use_knowledge_root
 from .versions import workspace_head
 
 # Bump whenever extraction semantics change, including previously empty results.
-_INDEX_VERSION = 17
+_INDEX_VERSION = 18
 _MAX_BYTES = 2 * 1024 * 1024
 _EXTENSIONS = SOURCE_CODE_EXTS | {
     ".proto",
@@ -68,7 +68,7 @@ def read_source(root: Path, path: str) -> str | None:
     raw = file.read_bytes()
     if b"\0" in raw:
         return None
-    return raw.decode("utf-8", errors="replace")
+    return raw.decode("utf-8-sig", errors="replace")
 
 
 def _extract(path: str, text: str) -> list[dict]:

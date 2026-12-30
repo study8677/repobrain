@@ -209,3 +209,19 @@ def test_context_index_reextracts_axios_request_default_method_from_v16(tmp_path
     rebuilt = context_index.build_context_index(tmp_path, hashes, previous)
     assert [row["key"] for row in rebuilt["records"]["client.ts"]] == ["GET /orders"]
     assert rebuilt == context_index.build_context_index(tmp_path, hashes, None)
+
+
+def test_context_index_reextracts_bom_prefixed_python_owner_from_v17(tmp_path):
+    body = "def load_orders():\n    return requests.get('/orders')\n"
+    (tmp_path / "main.py").write_bytes(b"\xef\xbb\xbf" + body.encode("utf-8"))
+    hashes = {"main.py": "unchanged"}
+    old = context_index.extract_relations("main.py", "\ufeff" + body)
+    assert old and old[0].get("owner") is None
+    previous = {
+        "file_hashes": hashes,
+        "context_index": {"version": 17, "records": {"main.py": old}},
+    }
+    rebuilt = context_index.build_context_index(tmp_path, hashes, previous)
+    assert rebuilt["version"] > 17
+    assert rebuilt["records"]["main.py"][0].get("owner") == 1
+    assert rebuilt == context_index.build_context_index(tmp_path, hashes, None)
