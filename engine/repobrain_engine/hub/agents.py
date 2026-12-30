@@ -118,21 +118,27 @@ def _import_agent():
         ) from None
 
 
-def _get_model_settings_kwargs() -> dict:
+def _get_model_settings_kwargs(model: object = None) -> dict:
     """Build Agent kwargs carrying model_settings from RB_REASONING_EFFORT.
 
-    ``extra_body`` is the SDK escape hatch for request body fields that are
-    not first-class ``Agent`` constructor arguments.
-    Common values: low, medium, high (for o1/o3 models)
+    The Responses API takes ``reasoning.effort``. Chat Completions takes
+    ``reasoning_effort``, sent through ``extra_body``.
     Returns empty dict if env var is not set (for SDK compatibility).
     """
     import os
+
+    import agents
     from agents import ModelSettings
 
     effort = os.environ.get("RB_REASONING_EFFORT", "").strip()
-    if effort:
-        return {"model_settings": ModelSettings(extra_body={"reasoning_effort": effort})}
-    return {}
+    if not effort:
+        return {}
+    responses_model = getattr(agents, "OpenAIResponsesModel", None)
+    if responses_model is not None and isinstance(model, responses_model):
+        from openai.types.shared import Reasoning
+
+        return {"model_settings": ModelSettings(reasoning=Reasoning(effort=effort))}
+    return {"model_settings": ModelSettings(extra_body={"reasoning_effort": effort})}
 
 
 def build_refresh_swarm(model: str):
@@ -152,7 +158,7 @@ def build_refresh_swarm(model: str):
         name="ConventionWriter",
         instructions=_CONVENTION_WRITER_INSTRUCTIONS,
         model=model,
-        **_get_model_settings_kwargs(),
+        **_get_model_settings_kwargs(model),
     )
 
     architecture_reviewer = Agent(
@@ -160,7 +166,7 @@ def build_refresh_swarm(model: str):
         instructions=_ARCHITECTURE_REVIEWER_INSTRUCTIONS,
         model=model,
         handoffs=[convention_writer],
-        **_get_model_settings_kwargs(),
+        **_get_model_settings_kwargs(model),
     )
 
     scan_analyst = Agent(
@@ -168,7 +174,7 @@ def build_refresh_swarm(model: str):
         instructions=_SCAN_ANALYST_INSTRUCTIONS,
         model=model,
         handoffs=[architecture_reviewer],
-        **_get_model_settings_kwargs(),
+        **_get_model_settings_kwargs(model),
     )
 
     return scan_analyst
@@ -193,7 +199,7 @@ def build_single_turn_convention_agent(model):
         name="ConventionWriterSingleTurn",
         instructions=_SINGLE_TURN_CONVENTION_INSTRUCTIONS,
         model=model,
-        **_get_model_settings_kwargs(),
+        **_get_model_settings_kwargs(model),
     )
 
 
@@ -291,7 +297,7 @@ def build_refresh_module_swarm(
             instructions=instructions,
             model=model,
             tools=_wrap_tools(all_tools),
-            **_get_model_settings_kwargs(),
+            **_get_model_settings_kwargs(model),
         )
         agents_list.append((mod, agent))
 
@@ -374,7 +380,7 @@ def build_refresh_module_swarm_v2(
                 name=f"RefreshModule_{mod}_sub{i}_{group.name}",
                 instructions=instructions,
                 model=model,
-                **_get_model_settings_kwargs(),
+                **_get_model_settings_kwargs(model),
             )
             group_entries.append((group.name, group, agent))
 
@@ -413,7 +419,7 @@ def build_refresh_git_agent(model: str, workspace: Path):
         instructions=instructions,
         model=model,
         tools=_wrap_tools(all_tools),
-        **_get_model_settings_kwargs(),
+        **_get_model_settings_kwargs(model),
     )
 
 
@@ -466,7 +472,7 @@ def build_ask_swarm(
                 "the provided context.  Be concise and cite file paths."
             ),
             model=model,
-            **_get_model_settings_kwargs(),
+            **_get_model_settings_kwargs(model),
         )
 
     from repobrain_engine.hub.ask_tools import (
@@ -514,7 +520,7 @@ def build_ask_swarm(
             ),
             model=model,
             tools=wrapped + wrapped_mcp,
-            **_get_model_settings_kwargs(),
+            **_get_model_settings_kwargs(model),
         )
         workers.append(agent)
 
@@ -533,7 +539,7 @@ def build_ask_swarm(
         instructions=_GIT_AGENT_INSTRUCTIONS.format(knowledge=git_knowledge),
         model=model,
         tools=_wrap_tools(git_all_tools) + wrapped_mcp,
-        **_get_model_settings_kwargs(),
+        **_get_model_settings_kwargs(model),
     )
     workers.append(git_agent)
 
@@ -548,7 +554,7 @@ def build_ask_swarm(
         ),
         model=model,
         tools=_wrap_tools(ask_tools) + wrapped_mcp,
-        **_get_model_settings_kwargs(),
+        **_get_model_settings_kwargs(model),
     )
     workers.append(full_worker)
 
@@ -560,7 +566,7 @@ def build_ask_swarm(
         instructions=router_instructions,
         model=model,
         handoffs=workers,
-        **_get_model_settings_kwargs(),
+        **_get_model_settings_kwargs(model),
     )
 
     # Star topology: workers hand off back to Router only.

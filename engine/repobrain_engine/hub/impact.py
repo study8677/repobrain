@@ -167,7 +167,7 @@ async def _run_json_agent(*, name: str, instructions: str, prompt: str, model: o
         name=name,
         instructions=instructions,
         model=model,
-        **_get_model_settings_kwargs(),
+        **_get_model_settings_kwargs(model),
     )
     result = await _run_with_retry(
         Runner.run, agent, prompt, max_turns=1, timeout=module_agent_timeout(),

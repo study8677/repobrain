@@ -164,3 +164,87 @@ def test_gpt6_with_reasoning_off_keeps_chat_completions(monkeypatch):
         OPENAI_API_KEY="sk-test", OPENAI_BASE_URL="https://api.openai.com/v1", OPENAI_MODEL="gpt-6-luna"
     )
     assert isinstance(create_model(settings), LitellmModel)
+
+
+def _function_call_response():
+    from openai.types.responses import Response, ResponseFunctionToolCall
+
+    return Response.model_construct(
+        id="resp_1",
+        output=[
+            ResponseFunctionToolCall(
+                type="function_call", call_id="call_1", name="lookup", arguments='{"name": "x"}'
+            )
+        ],
+        usage=None,
+    )
+
+
+def _message_response():
+    from openai.types.responses import Response, ResponseOutputMessage, ResponseOutputText
+
+    text = ResponseOutputText(type="output_text", text="done", annotations=[])
+    message = ResponseOutputMessage(
+        id="msg_1", type="message", role="assistant", status="completed", content=[text]
+    )
+    return Response.model_construct(id="resp_2", output=[message], usage=None)
+
+
+@pytest.mark.parametrize("effort", ["", "high", "none"])
+@pytest.mark.parametrize("base_url", ["", "https://api.openai.com/v1"])
+def test_factory_request_and_tool_round_trip(monkeypatch, base_url, effort):
+    """Offline: real factory settings match the API that create_model selected."""
+    import asyncio
+
+    from agents import OpenAIResponsesModel, Runner, function_tool, set_tracing_disabled
+
+    from repobrain_engine.hub.agents import build_single_turn_convention_agent
+
+    set_tracing_disabled(True)
+    monkeypatch.setenv("RB_REASONING_EFFORT", effort)
+    model = create_model(
+        _make_settings(OPENAI_API_KEY="sk-test", OPENAI_BASE_URL=base_url, OPENAI_MODEL="gpt-6-luna")
+    )
+    agent = build_single_turn_convention_agent(model)
+
+    if not isinstance(model, OpenAIResponsesModel):
+        # The official URL with "none" stays on Chat Completions.
+        assert (base_url, effort) == ("https://api.openai.com/v1", "none")
+        assert agent.model_settings.extra_body == {"reasoning_effort": "none"}
+        return
+
+    @function_tool
+    def lookup(name: str) -> str:
+        """Look up a symbol."""
+        return name
+
+    agent.tools = [lookup]
+    replies = [_function_call_response(), _message_response()]
+    requests = []
+
+    async def fake_create(**kwargs):
+        requests.append(kwargs)
+        return replies[len(requests) - 1]
+
+    monkeypatch.setattr(model._client.responses, "create", fake_create)
+    result = asyncio.run(Runner.run(agent, "hi"))
+
+    assert result.final_output == "done"
+    assert len(requests) == 2
+    assert any(item.get("type") == "function_call_output" for item in requests[1]["input"])
+    for request in requests:
+        assert not request.get("extra_body")
+        reasoning = request.get("reasoning")
+        assert getattr(reasoning, "effort", None) == (effort or None)
+
+
+def test_factory_keeps_chat_settings_on_custom_endpoint(monkeypatch):
+    from repobrain_engine.hub.agents import build_single_turn_convention_agent
+
+    monkeypatch.setenv("RB_REASONING_EFFORT", "high")
+    model = create_model(
+        _make_settings(OPENAI_BASE_URL="http://localhost:8000/v1", OPENAI_MODEL="gpt-6-luna")
+    )
+    settings = build_single_turn_convention_agent(model).model_settings
+    assert settings.extra_body == {"reasoning_effort": "high"}
+    assert settings.reasoning is None
