@@ -8,8 +8,11 @@ from types import SimpleNamespace
 import pytest
 
 from repobrain_engine.config import use_workspace_settings
+from repobrain_engine.hub.context_evidence import EvidenceSet
 from repobrain_engine.hub.context_knowledge import _python_test_calls
+from repobrain_engine.hub.context_packing import MAX_BUDGET
 from repobrain_engine.hub.context_pipeline import query_context, _size
+from repobrain_engine.hub.context_response import Page, pack_task
 from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
 from repobrain_engine.hub.storage import (
     atomic_write_json,
@@ -438,3 +441,71 @@ async def test_evidence_budget_prioritizes_connected_scoped_endpoints(
         seen.add(cursor)
         result = _query(roots, task="订单结算流程", impact=True, budget=3400, cursor=cursor)
     assert len(covered) == 15
+
+
+@pytest.mark.parametrize("budget", [6000, 100000])
+@pytest.mark.parametrize("length", [99900, 120000])
+@pytest.mark.parametrize("small", [True, False])
+def test_row_no_page_can_hold_does_not_stop_the_query(tmp_path, commit_workspace, budget, length, small):
+    """The long line comes before calls.py, which must still be reachable."""
+    atomic_write_text(tmp_path / "bundle.js", f"parse_invoice('{'x' * length}')\n")
+    if small:
+        atomic_write_text(tmp_path / "calls.py", "def use():\n    parse_invoice(1)\n")
+    commit_workspace(tmp_path)
+
+    paths, notes, cursor = [], [], None
+    for _ in range(4):
+        page = _query(tmp_path, task="parse_invoice", budget=budget, cursor=cursor)
+        assert _size(page) <= budget
+        paths += [row["path"] for row in page["evidence"]]
+        notes += [note for note in page["limitations"] if "no page can hold" in note]
+        cursor = page["continuations"].get("evidence")
+        if not cursor:
+            break
+    assert cursor is None
+    assert paths == (["calls.py"] if small else [])
+    assert len(notes) == 1
+    assert page["omitted"] >= 1
+
+
+def test_row_a_larger_budget_can_hold_still_asks_for_it(tmp_path, commit_workspace):
+    atomic_write_text(tmp_path / "bundle.js", f"parse_invoice('{'x' * 9000}')\n")
+    commit_workspace(tmp_path)
+    with pytest.raises(ValueError, match="Increase --budget"):
+        _query(tmp_path, task="parse_invoice", budget=6000)
+    page = _query(tmp_path, task="parse_invoice", budget=20000)
+    assert [row["path"] for row in page["evidence"]] == ["bundle.js"]
+
+
+def _pages(sizes):
+    """Pack rows with texts of the given sizes and follow every continuation."""
+    states = [{"id": "app", "state": "live"}]
+    items = [
+        {"repo": "app", "path": f"{name}.js", "line": 1, "kind": "source", "text": "x" * size}
+        for name, size in sizes
+    ]
+    pages, start = [], 0
+    while True:
+        page = Page("fingerprint", start=start, is_continuation=bool(pages))
+        pages.append(pack_task(states, EvidenceSet(items), budget=MAX_BUDGET, page=page))
+        cursor = pages[-1]["continuations"].get("evidence")
+        if not cursor:
+            return pages
+        assert len(pages) < 5
+        start = int(cursor.split(".")[2])
+
+
+def test_near_limit_row_after_an_oversized_row_is_still_returned():
+    """The notice about the oversized row must not cost the next row its place."""
+    big, small = ("big", MAX_BUDGET), ("small", 5)
+    limit = max(
+        size
+        for size in range(MAX_BUDGET - 700, MAX_BUDGET)
+        if _pages([("near", size), big, small])[0]["evidence"][0]["path"] == "near.js"
+    )
+    for size, expected in [(limit, ["near.js", "small.js"]), (limit + 1, ["small.js"])]:
+        pages = _pages([big, ("near", size), small])
+        assert [row["path"] for page in pages for row in page["evidence"]] == expected
+        assert all(_size(page) <= MAX_BUDGET for page in pages)
+        assert all(page["omitted"] == 3 - len(page["evidence"]) for page in pages)
+        assert sum("no page can hold" in note for page in pages for note in page["limitations"]) == 1

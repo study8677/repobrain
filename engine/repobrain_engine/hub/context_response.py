@@ -14,8 +14,11 @@ from typing import Any
 from .context_index import Checkout, read_source
 from .context_evidence import EvidenceSet
 from .context_knowledge import living_knowledge_fingerprint_parts
-from .context_packing import _size, pack_living_knowledge
+from .context_packing import MAX_BUDGET, _size, pack_living_knowledge
 from .fact_extraction import is_test_source
+
+
+_OVERSIZED = "Evidence that no page can hold was left out. Read those files directly."
 
 
 @dataclass(frozen=True)
@@ -298,18 +301,29 @@ def pack_task(
                 out["repos"].append(by_name[name])
         if field:
             out[field].append({**row, **{key: index_map[row[key]] for key in keys}})
-        if _size(out) > budget:
+        size = _size(out)
+        if size > budget:
             if field:
                 out[field].pop()
-            for _ in positions:
+            for pos in positions:
                 out["evidence"].pop()
+                del index_map[pos]
             for name in extras:
                 visible.remove(name)
                 out["repos"].pop()
             if not out["evidence"]:
-                if include_living:
+                # The next page starts without the notice, so judge the row without it.
+                noted = _OVERSIZED in gaps
+                fresh = size - (_size(_OVERSIZED) + 1 if noted else 0)
+                if include_living or fresh <= budget:
                     cursors["evidence"] = page.token("evidence", offset)
                     break
+                # A larger budget cannot help here, and a cursor would stop at the same row.
+                if fresh > MAX_BUDGET:
+                    if not noted:
+                        gaps.insert(0, _OVERSIZED)
+                    if _size(out) <= budget:
+                        continue
                 raise ValueError(
                     "Budget too small for the next complete evidence row. Increase --budget."
                 )

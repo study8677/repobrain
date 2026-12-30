@@ -7,6 +7,9 @@ from collections import defaultdict
 from typing import Any
 
 
+MAX_BUDGET = 100000
+
+
 def _size(obj: object) -> int:
     return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
 
