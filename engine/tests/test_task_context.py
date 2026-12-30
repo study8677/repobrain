@@ -438,3 +438,37 @@ async def test_evidence_budget_prioritizes_connected_scoped_endpoints(
         seen.add(cursor)
         result = _query(roots, task="订单结算流程", impact=True, budget=3400, cursor=cursor)
     assert len(covered) == 15
+
+
+@pytest.mark.parametrize("budget", [6000, 100000])
+@pytest.mark.parametrize("length", [99900, 120000])
+@pytest.mark.parametrize("small", [True, False])
+def test_row_no_page_can_hold_does_not_stop_the_query(tmp_path, commit_workspace, budget, length, small):
+    """The long line comes before calls.py, which must still be reachable."""
+    atomic_write_text(tmp_path / "bundle.js", f"parse_invoice('{'x' * length}')\n")
+    if small:
+        atomic_write_text(tmp_path / "calls.py", "def use():\n    parse_invoice(1)\n")
+    commit_workspace(tmp_path)
+
+    paths, notes, cursor = [], [], None
+    for _ in range(4):
+        page = _query(tmp_path, task="parse_invoice", budget=budget, cursor=cursor)
+        assert _size(page) <= budget
+        paths += [row["path"] for row in page["evidence"]]
+        notes += [note for note in page["limitations"] if "no page can hold" in note]
+        cursor = page["continuations"].get("evidence")
+        if not cursor:
+            break
+    assert cursor is None
+    assert paths == (["calls.py"] if small else [])
+    assert len(notes) == 1
+    assert page["omitted"] >= 1
+
+
+def test_row_a_larger_budget_can_hold_still_asks_for_it(tmp_path, commit_workspace):
+    atomic_write_text(tmp_path / "bundle.js", f"parse_invoice('{'x' * 9000}')\n")
+    commit_workspace(tmp_path)
+    with pytest.raises(ValueError, match="Increase --budget"):
+        _query(tmp_path, task="parse_invoice", budget=6000)
+    page = _query(tmp_path, task="parse_invoice", budget=20000)
+    assert [row["path"] for row in page["evidence"]] == ["bundle.js"]

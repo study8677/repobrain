@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Continue a `context.v2` query past a source line that is too long for the
+  largest budget, such as a match in a minified bundle. The query used to end
+  with "Increase --budget" even at the maximum, and the evidence after that line
+  could not be reached. The row stays counted in `omitted`, and a limitation
+  says that evidence was left out.
 - Document `RB_HOST_INLINE_MAX_CHARS` as a budget in on-disk bytes, not
   characters: in UTF-8 a CJK character often takes three bytes. The default `0`
   turns off the inline shortcut for several knowledge documents, while a single
