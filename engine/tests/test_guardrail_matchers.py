@@ -2,6 +2,7 @@
 
 import json
 import re
+import sys
 
 import pytest
 from repobrain_engine.hub import living_knowledge as lk
@@ -320,3 +321,188 @@ def test_source_code_lines_share_the_sanitizer_and_preserve_line_lengths():
     source = Source("code.xyz", b'"round()" /* round()\r\n*/round()\r\n')
     assert source.code_lines == [" " * len(source.lines[0]), "  round()"]
     assert source.lines == ['"round()" /* round()', "*/round()"]
+
+
+# Place § immediately before the expected hit, or omit it for a clean file.
+@pytest.mark.parametrize(("case", "ext", "sample", "symbol"), [
+    ("B05", "js", "void §danger();", "danger"),
+    ("B05", "ts", "void §api.danger();", "api.danger"),
+    ("B05", "js", "void §danger?.();", "danger"),
+    ("B06", "go", "package p\nfunc danger() bool { return false }\nfunc run() { if !§danger() {} }", "danger"),
+    ("B06", "go", "package p\nfunc run() { if ok && §danger() {} }", "danger"),
+    ("B06", "go", "package p\nfunc run() { for _, x := range §danger() { _ = x } }", "danger"),
+    ("B06", "rs", "fn danger() -> bool {false}\nfn run(){ if !§danger() {} }", "danger"),
+    ("B07", "ts", "const value = §danger<number>(1);", "danger"),
+    ("B07", "ts", "const value = §lib.danger<Array<number>>(xs);", "lib.danger"),
+    ("B07", "go", "package p\nfunc use() { §danger[int](1) }", "danger"),
+    ("B07", "rs", "fn run() { §danger::<u8>(1); }", "danger"),
+    ("B07", "cpp", "void run() { §danger<int>(1); }", "danger"),
+    ("B07", "kt", "fun run() = §danger<Int>(1)", "danger"),
+    ("B07", "cs", "class C { void Run() { §danger<int>(1); } }", "danger"),
+    ("B07", "java", "class C { void run() { §Api.<String>danger(); } }", "Api.danger"),
+    ("B08", "ts", "§danger!(arg);", "danger"),
+    ("B08", "tsx", "const x = §api.danger!(1);", "api.danger"),
+    ("B09", "js", "(§danger)(1);", "danger"),
+    ("B09", "go", "package p\nfunc run(){ (§danger)() }", "danger"),
+    ("B09", "c", "void f(void) { (§danger)(); }", "danger"),
+    ("B10", "py", 's = f"{len("it\'s")}"\n§danger()', "danger"),
+    ("B10", "py", 's = f"{len("danger()")}"', "danger"),
+    ("B11", "jsx", "const el = <p>don't {§danger()}</p>;", "danger"),
+    ("B11", "tsx", "const el = <p>https://site {§danger()}</p>;", "danger"),
+    ("B11", "tsx", "const el = <p>danger()</p>;", "danger"),
+    ("B12", "js", "// hi\u2028§danger();", "danger"),
+    ("B12", "js", "//ok\u2029§danger();", "danger"),
+    ("B12", "js", "safe();\u2028§danger();", "danger"),
+    ("B12", "js", "const v = `x${1 // ok\u2028}`; §danger();", "danger"),
+    ("B13", "rs", "fn danger() {}\nfn main() { 'outer: loop { break 'outer(§danger()); } }", "danger"),
+    ("B14", "kt", 'fun run() { val p = """C:\\"""\n §danger() }', "danger"),
+    ("B15", "kt", "fun run() = `§danger`(1)", "danger"),
+    ("B15", "swift", "func f() { `§danger`(1) }", "danger"),
+    ("B16", "cs", 'var s = """"a"""b"""";\n§danger();', "danger"),
+    ("B16", "cs", 'var s = """"a"""danger()b"""";', "danger"),
+    ("B17", "c", "void f(void) { §danger\\\n(); }", "danger"),
+    ("B17", "c", "void f(void) { // note \\\ndanger();\n}", "danger"),
+    ("B17", "cpp", "void f(){ // \\\ndanger();\n}", "danger"),
+    ("B18", "cpp", "void f() { int n = 0xAB'CD;\n §danger(); }", "danger"),
+    ("B19", "rb", "BITS = 3\nvalue = 1 <<BITS\n§danger()", "danger"),
+    ("B20", "rb", "x = %q{don't}\n§danger()", "danger"),
+    ("B20", "rb", "x = %q{danger()}", "danger"),
+    ("B21", "php", "<?php\n$x = [<<<TXT\nhello\nTXT, 1];\n§danger();", "danger"),
+    ("B22", "php", "<?php // note ?><?php §danger();", "danger"),
+    ("B22", "php", "<p>danger()</p><?php safe();", "danger"),
+    ("B23", "sh", "echo x/#foo; §danger\n", "~danger"),
+    ("B23", "sh", "echo \\#; §danger\n", "~danger"),
+    ("B24", "bash", "echo $'it\\'s'\n§danger\n", "~danger"),
+    ("B25", "java", "class C { void danger(){}\nvoid f() { // x\\u000a §danger();\n} }", "danger"),
+    ("B26", "html", '<p>5" screen</p>\n<script>§danger()</script>', "danger"),
+    ("B26", "vue", '<template><p>5" screen</p></template>\n<script>§danger()</script>', "danger"),
+    ("B27", "dart", "void f() { var p = r'c:\\';\n §danger(); }", "danger"),
+    ("B28", "sql", "SELECT E'it\\'s';\nSELECT §danger();", "danger"),
+    ("D01", "py", "class Danger: pass\nmatch object():\n    case Danger(): pass", "Danger"),
+    ("D02", "py", "from builtins import round as f\nmatch str:\n    case f: x = f(1)", "round"),
+    ("D03", "js", "const x = { danger({a}) { return a; } };", "danger"),
+    ("D03", "js", "class C { danger(x = get()) {} }", "danger"),
+    ("D04", "ts", "interface API { danger(x: number): void; }", "danger"),
+    ("D04", "go", "package p\ntype T interface { danger(int) error }", "danger"),
+    ("D04", "java", "interface A { Object danger(); }", "danger"),
+    ("D04", "java", "class C { Object danger() throws Exception { return null; } }", "danger"),
+    ("D04", "c", "typedef int Result; Result danger(void);", "danger"),
+    ("D04", "cs", "class C { object danger() => null; }", "danger"),
+    ("D05", "cpp", "struct X { void danger(); };\nvoid X::danger() {}", "danger"),
+    ("D06", "cs", 'var s = $"{Foo("danger()")}";', "danger"),
+    ("D07", "sh", "cat <<EOF | cat\ndanger\nEOF\n", "~danger"),
+    ("D07", "sh", "cat <<'END-DOC'\ndanger()\nEND-DOC\n", "~danger"),
+    ("D07", "rb", "text = <<~DOC.strip\ndanger()\nDOC", "danger"),
+    ("D08", "sh", "cat <<EOF\n EOF\ndanger\nEOF\n", "~danger"),
+    ("D08", "sh", "cat <<EOF\nEOF;\ndanger\nEOF\n", "~danger"),
+    ("D09", "ps1", "@'\ndon't danger()\n'@\n", "~danger"),
+    ("D10", "yaml", "note: |\n  danger()\n", "danger"),
+    ("D10", "yaml", "key: >\n  danger()\n", "danger"),
+    ("D11", "zig", "const s =\n    \\\\danger()\n;", "danger"),
+])
+def test_guardrail_detection(tmp_path, case, ext, sample, symbol):
+    before, marker, after = sample.partition("§")
+    text = before + after
+    path = f"code.{ext}"
+    lines = re.split(r"\r\n?|[\n\u2028\u2029]", before)
+    expected = [(len(lines), len(lines[-1]) + 1)] if marker else []
+    if symbol.startswith("~"):
+        hits = match_regex(text, path, symbol[1:])
+        rule = {"matcher": "regex", "forbidden_regex": symbol[1:]}
+    else:
+        hits = match_call_universal(text, path, symbol)
+        rule = {"matcher": "ast_call", "forbidden_calls": [symbol]}
+    assert [(hit["line"], hit["column"]) for hit in hits] == expected
+    masked = Source(path, text).code
+    assert len(masked) == len(text)
+    assert re.sub(r"[^\r\n\u2028\u2029]", " ", masked) == re.sub(r"[^\r\n\u2028\u2029]", " ", text)
+
+    if case == "B10" and sys.version_info < (3, 12):
+        # Older hosts can mask this editor buffer, but the gate requires valid host syntax.
+        with pytest.raises(SyntaxError):
+            Source(path, text).match_call_universal(symbol)
+        return
+    rules(tmp_path, {"id": case, **rule})
+    atomic_write_text(tmp_path / path, text, newline="")
+    report = lk.check_guardrails(tmp_path, require_rules=True)
+    assert report["status"] == ("FAIL" if expected else "PASS")
+    assert report["exit_code"] == int(bool(expected))
+    assert [v["line"] for v in report["violations"]] == [line for line, _ in expected]
+    assert report["rule_coverage"][0]["status"] == "covered" and not report["warnings"]
+
+
+@pytest.mark.parametrize(("ext", "source"), [
+    ("js", "const a = danger < n > (x); const b = wrap(danger)(1);"),
+    ("js", "foo (danger) (x); if (danger) (other)();"),
+    ("js", "wrap?.(danger)(x);"),
+    ("ts", "wrap<T>(danger)(x);"),
+    ("ts", "function danger<T>(x: T) {}"),
+    ("go", "func danger[T any](x T) {}"),
+    ("go", "danger[0](x)"),
+    ("go", "danger[ 0 ](x)"),
+    ("cpp", "template<class T> void danger(T x) {}"),
+    ("rs", "danger!(x);"),
+    ("java", "void danger();"),
+])
+def test_call_syntax_does_not_match_declarations_or_other_expressions(ext, source):
+    assert match_call_universal(source, f"code.{ext}", "danger") == []
+
+
+@pytest.mark.parametrize("ext", ["js", "tsx", "mjs", "cts"])
+def test_ecmascript_line_separators_are_shared_by_regex_and_source(ext):
+    text = "// skip\u2028call()\r\n/*\u2029*/call()\r"
+    path = f"code.{ext}"
+    assert Source(path, text).lines == ["// skip", "call()", "/*", "*/call()"]
+    assert Source(path, text).code_lines == [" " * 7, "call()", "  ", "  call()"]
+    assert [hit["line"] for hit in match_regex(text, path, "call")] == [2, 4]
+    assert [hit["line"] for hit in match_regex(text, "code.go", "call")] == [2]
+
+
+def test_python_class_patterns_do_not_hide_calls_in_guards_or_bodies():
+    text = "match x:\n    case [π, mod.Danger()] if Danger():\n        Danger()"
+    assert [h["line"] for h in match_call_universal(text, "code.py", "Danger")] == [2, 3]
+    assert match_call_universal(text, "code.py", "mod.Danger") == []
+
+
+def test_python_match_captures_shadow_aliases_in_their_case():
+    text = """from builtins import round as f
+match x:
+    case [*f] if f(1): f(1)
+    case {"x": _, **f}: f(1)
+    case _: f(1)
+"""
+    assert Source("code.py", text).call_lines(["round"]) == {5}
+
+
+def test_python_case_does_not_introduce_a_scope_for_unrelated_assignments():
+    text = "match 1:\n    case 1: nearest = round\nnearest(1)"
+    assert Source("code.py", text).call_lines(["round"]) == {3}
+
+
+def test_qualified_calls_can_have_repeated_segments():
+    hits = match_call_universal("api.api.api()", "code.js", "api.api")
+    assert [hit["column"] for hit in hits] == [5]
+
+
+def test_javascript_void_call_before_a_separate_block():
+    hits = match_call_universal("void danger(get())\n{ work(); }", "code.js", "danger")
+    assert [hit["line"] for hit in hits] == [1]
+
+
+@pytest.mark.parametrize(("ext", "source"), [
+    ("js", "class C { other(x = danger()) {} }"),
+    ("js", "const obj = { danger(x = foo()) { return danger(x); } };"),
+    ("ts", "interface API { danger(): void }\nconst x = api.danger();"),
+    ("go", "type T interface { danger() }\nfunc f() { danger() }"),
+    ("java", "Object run() { return danger(); }"),
+    ("java", "void run() { new danger(); }"),
+    ("cs", "async Task Run() { await danger(); }"),
+    ("c", "Result run(void) { return danger(); }"),
+    ("cpp", "void f() { n * danger(); }"),
+    ("cpp", "void X::danger() { X::danger(); }"),
+    ("cpp", "Result f() { return X::danger(); }"),
+])
+def test_calls_near_declarations_remain_visible(ext, source):
+    hits = match_call_universal(source, f"code.{ext}", "danger")
+    assert len(hits) == 1
+    assert hits[0]["column"] == source.splitlines()[-1].rindex("danger") + 1

@@ -146,3 +146,103 @@ def test_ruby_documentation():
 def test_large_unclosed_comment_masks_to_eof_without_recursion():
     source = "start(); /* " + "round(x)\r\n" * 20000
     assert strip_comments_and_strings(source, "large.xyz") == "start();    " + "        \r\n" * 20000
+
+
+@pytest.mark.parametrize("literal", [
+    'f"{{escaped}} {len("don\'t")}"',
+    'f"""{foo("""danger()""")}"""',
+    'rf"{mapping["key"]}"',
+])
+def test_f_string_nested_quotes(literal):
+    assert_masked("code.py", literal)
+
+
+@pytest.mark.parametrize("ext", ["jsx", "tsx"])
+def test_jsx_text_and_nested_expressions(ext):
+    source = """const el = <><a title="can't" onClick={() => keep(1)}>don't
+    <b>{items.map(x => <i>{keep(x)} "round()"</i>)}</b></a>https://host/round()</>;
+    const smaller = x<y && keep(2); const value = keep<number>(1);"""
+    code = strip_comments_and_strings(source, f"code.{ext}")
+    assert "round" not in code and "can't" not in code
+    assert len(source) == len(code)
+    assert [m.start() for m in re.finditer("keep", source)] == [m.start() for m in re.finditer("keep", code)]
+
+
+@pytest.mark.parametrize(("path", "literal"), [
+    ("code.kt", '"""C:\\"""'),
+    ("code.cs", '""""aa"""round()""""'),
+    ("code.cpp", "// continued\\\r\nround()\\\rround()"),
+    ("code.rs", "'('"),
+])
+def test_literal_and_comment_terminators(path, literal):
+    assert_masked(path, literal)
+
+
+@pytest.mark.parametrize("ext", ["swift", "kt", "kts"])
+def test_escaped_identifier_keeps_name_and_offsets(ext):
+    assert strip_comments_and_strings("f.`keep`(x)", f"code.{ext}") == "f. keep (x)"
+
+
+def test_cpp_digit_separator_does_not_hide_character_literals():
+    code = "int n = 0xcafe'AB'cd; char c = u'a'; keep();"
+    assert strip_comments_and_strings(code, "code.cpp") == code.replace("'a'", "   ")
+
+
+@pytest.mark.parametrize(("path", "literal"), [
+    ("code.rb", r"%q{nested {x} \} don't}"),
+    ("code.rb", r"%q!don't \! stop!"),
+    ("code.bash", r"$'it\'s'"),
+    ("code.php", "<<<'TEXT'\r\nTEXTmore\r\nround()\r\nTEXT"),
+])
+def test_delimited_string_contents(path, literal):
+    assert_masked(path, literal)
+
+
+def test_php_only_enters_html_outside_literals_and_block_comments():
+    text = """<p>round()</p><?php echo "?>"; /* ?> */ keep(); # ?>round()<?= keep() ?>"""
+    code = strip_comments_and_strings(text, "code.php")
+    assert "round" not in code and code.count("keep") == 2
+
+
+def test_shell_comment_requires_a_word_boundary():
+    text = "echo x/#; echo \\#; echo $#; # skip\n#skip\nkeep"
+    assert strip_comments_and_strings(text, "code.sh") == text.replace("# skip", "      ").replace("#skip", "     ")
+
+
+def test_java_unicode_line_terminators_require_an_eligible_backslash():
+    source = r"// \\u000a skip() \uu000D keep()"
+    assert strip_comments_and_strings(source, "code.java") == " " * source.index("keep") + "keep()"
+
+
+@pytest.mark.parametrize(("path", "literal"), [
+    ("code.dart", "r'c:\\'"),
+    ("code.sql", r"e'it\'s'"),
+    ("code.sql", r"E'one''two\'three'"),
+    ("code.sql", "'c:\\'"),
+])
+def test_quote_escape_mode_depends_on_prefix(path, literal):
+    assert_masked(path, literal)
+
+
+@pytest.mark.parametrize(("path", "literal"), [
+    ("code.cs", '$"{{escaped}} {Foo("don\'t")} {new C { Value = "round()" }}"'),
+    ("code.sh", "<<-END\r\n END\r\nround()\r\n\tEND"),
+    ("code.rb", "<<~TEXT\n  round()\n  TEXT"),
+    ("code.ps1", '@"\r\n"round()\r\n  "@\r\nround()\r\n"@'),
+    ("code.zig", "\\\\round() // text"),
+])
+def test_multiline_delimiters_and_interpolation(path, literal):
+    assert_masked(path, literal)
+
+
+@pytest.mark.parametrize(("path", "text"), [
+    ("code.sh", "cat <<'END-DOC' | keep\ndanger\nEND-DOC\nkeep"),
+    ("code.rb", "x = <<~TEXT.keep\n  danger()\n TEXT\nkeep()"),
+    ("code.yml", "key: >- # comment\r\n  danger()\r\n\r\n  danger()\r\nnext: keep()"),
+    ("code.yaml", "list:\n  - note: |2+\n      danger()\n    next: keep()"),
+    ("code.zig", "const x =\n  \\\\danger()\n  \\\\don't\n;\nkeep()"),
+])
+def test_document_body_stops_before_following_code(path, text):
+    code = strip_comments_and_strings(text, path)
+    assert "danger" not in code and len(text) == len(code)
+    assert [m.start() for m in re.finditer("keep", text)] == [m.start() for m in re.finditer("keep", code)]
