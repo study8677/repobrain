@@ -128,6 +128,10 @@ class FileGroup:
 # Step 1: Read and classify files
 # ---------------------------------------------------------------------------
 
+def _estimate_tokens(text: str) -> int:
+    return len(text.replace("\r\n", "\n").replace("\r", "\n")) // 4
+
+
 def read_module_source(workspace: Path, path: Path) -> str | None:
     """Use the same eligibility and unmodified source text as fact extraction."""
     from .context_index import read_source
@@ -137,7 +141,7 @@ def read_module_source(workspace: Path, path: Path) -> str | None:
             or _is_artifact(relative)):
         return None
     text = read_source(workspace, relative.as_posix())
-    if text is None or len(text) // 4 > _MAX_FILE_TOKENS:
+    if text is None or _estimate_tokens(text) > _MAX_FILE_TOKENS:
         return None
     return text
 
@@ -176,7 +180,7 @@ def load_module_files(
             continue
         relative = fpath.relative_to(workspace)
         rel = relative.as_posix()
-        raw_tokens = len(content.replace("\r\n", "\n").replace("\r", "\n")) // 4
+        raw_tokens = _estimate_tokens(content)
         semantics = analyze_source_file(
             workspace, fpath, rel_path=rel, content=content, purpose="grouping" if grouping_only else "full",
         )
