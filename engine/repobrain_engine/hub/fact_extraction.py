@@ -8,15 +8,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-import re
-from typing import Literal, TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, Field
 
 from ._source_paths import is_test_path
-from ._utils import redact_secrets
+from ._utils import batch_redactor, redact_secrets
 from .context_index import read_source
 from .contracts import EvidenceSpan, GroupFactsDocument, ModuleClaim
 
@@ -64,6 +65,7 @@ Use empty exceptions or condition if none. Limit total claims to 128.
 def _numbered_sources(workspace: Path, group: FileGroup) -> str:
     """Include exactly the source lines that will be checked at publication."""
     parts = []
+    redact = batch_redactor()
     for f in group.files:
         if f.rel_path.startswith("[summary] "):
             continue
@@ -71,7 +73,7 @@ def _numbered_sources(workspace: Path, group: FileGroup) -> str:
         if source is None or source != f.content:
             raise ValueError(f"Changed or ineligible analysis input: {f.rel_path}")
         parts.append("File: " + f.rel_path)
-        parts.extend(f"{i}|{line}" for i, line in enumerate(redact_secrets(source).splitlines(), 1))
+        parts.extend(f"{i}|{line}" for i, line in enumerate(redact(source).splitlines(), 1))
     return "\n".join(parts)
 
 
@@ -80,7 +82,7 @@ def fact_prompt(workspace: Path, group: FileGroup, target_chars: int) -> str:
     return "\n".join((_INSTRUCTIONS, target, _numbered_sources(workspace, group)))
 
 
-def _claim(row: object, files: dict[str, list[str]]) -> ModuleClaim:
+def _claim(row: object, files: dict[str, list[str]], redact: Callable[[str], str] = redact_secrets) -> ModuleClaim:
     item = _Observation.model_validate(row, strict=True)
     start, end = item.start_line, item.end_line
     lines = files.get(item.file, [])
@@ -106,7 +108,7 @@ def _claim(row: object, files: dict[str, list[str]]) -> ModuleClaim:
         raise ValueError("Invalid claim text.")
     fields = [item.statement, symbol, quote, item.condition, *item.terms, *item.exceptions]
     if any(
-        "\n" in value or "\r" in value or "\x00" in value or redact_secrets(value) != value
+        "\n" in value or "\r" in value or "\x00" in value or redact(value) != value
         for value in fields
     ):
         raise ValueError("Unsafe claim text.")
@@ -181,9 +183,10 @@ def extract_document(
 
     accepted = {}
     rejected = 0
+    redact = batch_redactor()
     for row in rows:
         try:
-            claim = _claim(row, files)
+            claim = _claim(row, files, redact)
         except ValueError:
             rejected += 1
         else:

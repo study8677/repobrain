@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 import tokenize
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from subprocess import TimeoutExpired
@@ -14,7 +14,7 @@ from ._constants import SOURCE_CODE_EXTS
 from ._guardrail_matchers import PYTHON_SUFFIXES, Source
 from ._mistake_patterns import Mistake, analyze_replacement
 from ._source_paths import is_test_path
-from ._utils import redact_secrets, run_git, should_skip_dir
+from ._utils import batch_redactor, redact_secrets, run_git, should_skip_dir
 from .failure_signals import (
     DRAFTS_FILENAME,
     _capture,
@@ -70,7 +70,7 @@ def _workspace(workspace: Path | str) -> Path:
     return root
 
 
-def _edits(patch: str) -> Iterator[tuple[str, str, list[int]]]:
+def _edits(patch: str, redact: Callable[[str], str] = redact_secrets) -> Iterator[tuple[str, str, list[int]]]:
     """Keep contiguous replacements together, including unequal multiline rewrites."""
     removed, added = [], []
     number = 0
@@ -84,7 +84,7 @@ def _edits(patch: str) -> Iterator[tuple[str, str, list[int]]]:
             if removed and added:
                 old = "\n".join(text for _, text in removed)
                 new = "\n".join(added)
-                if old == redact_secrets(old) and new == redact_secrets(new):
+                if old == redact(old) and new == redact(new):
                     yield old, new, [removed[0][0], removed[-1][0]]
                     if max(len(removed), len(added)) > 1:
                         before = [(n, t) for n, t in removed if _code(t)]
@@ -156,8 +156,9 @@ def _draft(root: Path, raw: str, *, commit: str | None = None, message: str = ""
         if not blobs or (blobs[3] and not blobs[3].startswith("100")):
             continue
         snapshots = []
-        for old, new, span in _edits(patch):
-            candidate = analyze_replacement(old, new)
+        redact = batch_redactor()
+        for old, new, span in _edits(patch, redact):
+            candidate = analyze_replacement(old, new, redact=redact)
             if not candidate or candidate.specificity < minimum or (best and candidate.specificity < best.specificity):
                 continue
             pattern = lk._executable_pattern(candidate.regex, True)

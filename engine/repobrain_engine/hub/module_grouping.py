@@ -144,6 +144,7 @@ def read_module_source(workspace: Path, path: Path) -> str | None:
 
 def load_module_files(
     module_path: Path, workspace: Path, *, owned_paths: tuple[Path, ...] | None = None,
+    grouping_only: bool = False,
 ) -> list[SourceFile]:
     """Read all source files in a module and classify them via shared semantics.
 
@@ -151,6 +152,7 @@ def load_module_files(
         module_path: Absolute path to the module directory.
         workspace: Project root.
         owned_paths: Explicit workspace-relative files assigned to this module.
+        grouping_only: Defer source signatures until a split needs a hub summary.
 
     Returns:
         List of SourceFile objects with content pre-loaded.
@@ -175,7 +177,9 @@ def load_module_files(
         relative = fpath.relative_to(workspace)
         rel = relative.as_posix()
         raw_tokens = len(content) // 4
-        semantics = analyze_source_file(workspace, fpath, rel_path=rel, content=content)
+        semantics = analyze_source_file(
+            workspace, fpath, rel_path=rel, content=content, purpose="grouping" if grouping_only else "full",
+        )
         category = _classify_file(relative, content, semantics)
         weight = CATEGORY_WEIGHTS.get(category, 1.0)
         effective_tokens = int(raw_tokens * weight)
@@ -400,7 +404,7 @@ def group_files(
     final_groups: list[FileGroup] = []
     for group in groups:
         if group.total_effective_tokens > token_budget or len(group.files) > MAX_FILES_PER_GROUP:
-            splits = _split_large_group(group, dep_graph, token_budget)
+            splits = _split_large_group(group, dep_graph, token_budget, workspace)
             final_groups.extend(splits)
         else:
             final_groups.append(group)
@@ -657,6 +661,7 @@ def _split_large_group(
     group: FileGroup,
     dep_graph: dict[str, set[str]],
     token_budget: int,
+    workspace: Path,
 ) -> list[FileGroup]:
     """Split a large functional group using hub-removal min-cut.
 
@@ -671,6 +676,7 @@ def _split_large_group(
         group: Oversized FileGroup to split.
         dep_graph: Full module dependency graph.
         token_budget: Target token budget per sub-group.
+        workspace: Source root for deferred hub signatures.
 
     Returns:
         List of smaller FileGroups.
@@ -717,6 +723,11 @@ def _split_large_group(
     components.sort(key=hub_affinity, reverse=True)
 
     # Hub full source goes to the most connected component
+    if hub_file.semantics and not hub_file.signature_summary:
+        hub_file.semantics = analyze_source_file(
+            workspace, hub_file.abs_path, rel_path=hub_file.rel_path, content=hub_file.content,
+        )
+        hub_file.signature_summary = hub_file.semantics.signature_summary
     hub_summary = _extract_signatures(hub_file)
 
     sub_groups: list[FileGroup] = []
@@ -757,7 +768,7 @@ def _split_large_group(
     final: list[FileGroup] = []
     for sg in sub_groups:
         if sg.total_effective_tokens > token_budget and len(sg.files) > 3:
-            final.extend(_split_large_group(sg, dep_graph, token_budget))
+            final.extend(_split_large_group(sg, dep_graph, token_budget, workspace))
         else:
             final.append(sg)
 

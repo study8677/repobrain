@@ -378,7 +378,7 @@ def build_refresh_module_swarm_v2(
         mod = module.identifier
         if modules_filter is not None and mod not in modules_filter:
             continue
-        files = load_module_files(workspace / module.directory, workspace, owned_paths=module.files)
+        files = load_module_files(workspace / module.directory, workspace, owned_paths=module.files, grouping_only=True)
 
         if not files:
             continue

@@ -83,7 +83,7 @@ if sys.version_info >= (3, 11):
 else:
     import sre_parse as regex_parser
 
-from ._guardrail_index import StagedFiles
+from ._guardrail_index import MAX_SCAN_BYTES, StagedFiles
 from ._guardrail_matchers import PYTHON_SUFFIXES, Source, match_regex
 from ._source_paths import is_test_path
 from ._utils import is_safe_path, redact_secrets, should_skip_dir
@@ -124,7 +124,6 @@ MIN_QUERY_SCORE = 2
 MAX_PATTERN_CHARS = 1000
 MAX_GLOB_CHARS = 4096
 REGEX_TIMEOUT_SECONDS = 0.05
-MAX_SCAN_BYTES = 2_000_000
 MAX_STORE_BYTES = 10_000_000
 MAX_DIAGNOSTIC_ERRORS = 100
 MAX_DUPLICATE_PAIRS = 10_000
@@ -2999,7 +2998,7 @@ def check_guardrails(
                     for scan in applicable:
                         scan.skips.append(reason)
                     continue
-                data = index.read(relative) if index else (root / relative).read_bytes()
+                data = index.read(relative, limit=MAX_SCAN_BYTES) if index else (root / relative).read_bytes()
                 if b"\x00" in data:
                     reason = f"skipped {relative}: binary file."
                     warnings.append(reason)

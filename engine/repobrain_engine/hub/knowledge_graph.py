@@ -197,6 +197,7 @@ def _extract_semantic_edges(
         candidate_rel_paths=candidate_rel_paths,
         max_files=semantic_file_limit,
         skip_dirs={"data", "logs"},
+        graph_only=True,
     )
     return _semantic_index_to_graph(semantic_index)
 

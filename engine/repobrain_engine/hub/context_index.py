@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 from ._constants import SKIP_DIRS, SOURCE_CODE_EXTS
 from ._utils import (
     MAX_SOURCE_BYTES,
+    batch_redactor,
     linked_directory,
     read_source_bytes,
     redact_secrets,
@@ -86,14 +87,14 @@ def _extract(path: str, text: str) -> list[dict]:
     # separators. Number contracts by the same lines.
     text = "\n".join(text.splitlines())
     # A topic or endpoint can itself contain credentials. Never index a redacted key.
-    result = []
-    for item in extract_relations(path, text):
-        clean = {
-            k: redact_secrets(v) if isinstance(v, str) else v for k, v in item.items()
-        }
-        if clean == item:
-            result.append(clean)
-    return result
+    records = extract_relations(path, text)
+    if not records:
+        return []
+    redact = batch_redactor()
+    return [
+        item for item in records
+        if all(redact(v) == v for v in item.values() if isinstance(v, str))
+    ]
 
 
 def _valid_record(row: object) -> bool:

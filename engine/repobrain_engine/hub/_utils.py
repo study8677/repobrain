@@ -10,7 +10,7 @@ import os
 import re
 import stat
 import subprocess
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -153,9 +153,12 @@ _refresh_inputs: ContextVar[frozenset[Path] | None] = ContextVar("rb_refresh_inp
 @contextmanager
 def committed_inputs(root: Path, names: Iterable[str]) -> Iterator[None]:
     """Pin the allowed filenames for scan, grouping and model preparation together."""
+    from ._semantic_cache import semantic_scope
+
     token = _refresh_inputs.set(frozenset(root / name for name in names))
     try:
-        yield
+        with semantic_scope(root):
+            yield
     finally:
         _refresh_inputs.reset(token)
 
@@ -179,6 +182,7 @@ def run_git(
 @overload
 def run_git(
     args: Sequence[str], *, cwd: Path | str, timeout: float | None = 15.0, binary: Literal[True],
+    input_bytes: bytes | None = None,
 ) -> subprocess.CompletedProcess[bytes]: ...
 
 
@@ -188,6 +192,7 @@ def run_git(
     cwd: Path | str,
     timeout: float | None = 15.0,
     binary: bool = False,
+    input_bytes: bytes | None = None,
 ) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
     """Decode Git output as UTF-8 by default. Preserve exact blobs and NUL-delimited paths in binary mode.
 
@@ -196,7 +201,9 @@ def run_git(
     return subprocess.run(
         ["git", "-c", "core.quotePath=false", *args],
         cwd=str(cwd),
-        stdin=subprocess.DEVNULL,
+        # subprocess.run creates a private pipe when given input. Never inherit MCP stdin.
+        stdin=subprocess.DEVNULL if input_bytes is None else None,
+        input=input_bytes,
         capture_output=True,
         text=not binary,
         encoding=None if binary else "utf-8",
@@ -255,31 +262,39 @@ _SECRET_PATTERNS = (
     (re.compile(r"\bsk-[A-Za-z0-9][A-Za-z0-9._-]{6,}"), "sk-<redacted>"),
     (re.compile(r"\bAIza[0-9A-Za-z_-]{6,}"), "AIza<redacted>"),
 )
-_ENV_SECRET_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD")
+_ENV_SECRET_MARKERS = re.compile("KEY|TOKEN|SECRET|PASSWORD")
 
 
 def redact_secrets(value: object) -> str:
     """Redact known secret environment values first, then common credential patterns."""
+    text = str(value)
+    return batch_redactor()(text)
+
+
+def batch_redactor() -> Callable[[str], str]:
+    """Capture credentials for one synchronous batch of fields. Never cache across calls."""
     from repobrain_engine.config import loaded_api_key
 
     from ._providers import current_provider_override
 
-    text = str(value)
     override = current_provider_override()
     credentials = {loaded_api_key(), override.api_key if override else ""}
     env_secrets = sorted(
         {
             env_val
-            for key, env_val in os.environ.items()
-            if env_val
-            and len(env_val) >= 4
-            and any(marker in key.upper() for marker in _ENV_SECRET_MARKERS)
+            for key in os.environ
+            if _ENV_SECRET_MARKERS.search(key.upper())
+            and (env_val := os.environ.get(key)) and len(env_val) >= 4
         } | {secret for secret in credentials if secret},
         key=len,
         reverse=True,
     )
-    for secret in env_secrets:
-        text = text.replace(secret, "<redacted>")
-    for pattern, replacement in _SECRET_PATTERNS:
-        text = pattern.sub(replacement, text)
-    return text
+
+    def redact(text: str) -> str:
+        for secret in env_secrets:
+            text = text.replace(secret, "<redacted>")
+        for pattern, replacement in _SECRET_PATTERNS:
+            text = pattern.sub(replacement, text)
+        return text
+
+    return redact
