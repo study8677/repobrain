@@ -158,6 +158,163 @@ ERROR tests/test_orders.py::test_get - RuntimeError: no"""
     assert (error["file"], error["line"]) == ("tests/test_orders.py", None)
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_pytest_same_node_id_preserves_call_failure_and_teardown_error(tmp_path, reverse):
+    summary = [
+        "FAILED tests/test_export.py::test_export - AssertionError: call",
+        "ERROR tests/test_export.py::test_export - RuntimeError: teardown",
+    ]
+    if reverse:
+        summary.reverse()
+    report = (
+        "____ test_export ____\n"
+        "src/export.py:42: AssertionError: call\n"
+        "____ ERROR at teardown of test_export ____\n"
+        "tests/conftest.py:9: RuntimeError: teardown\n"
+        "=== short test summary info ===\n"
+        + "\n".join(summary)
+    )
+    signals = fs.parse_test_failures(report)
+    by_error = {s["error_type"]: s for s in signals}
+    assert len(signals) == 2
+    assert set(by_error) == {"AssertionError", "RuntimeError"}
+    assert by_error["AssertionError"]["test_id"] == "tests/test_export.py::test_export"
+    assert (by_error["AssertionError"]["file"], by_error["AssertionError"]["line"]) == ("src/export.py", 42)
+    assert by_error["RuntimeError"]["test_id"] == "tests/test_export.py::test_export"
+    assert (by_error["RuntimeError"]["file"], by_error["RuntimeError"]["line"]) == ("tests/test_export.py", None)
+
+    dup_report = report + "\n" + "\n".join(summary)
+    assert len(fs.parse_test_failures(dup_report)) == 2
+    saved = fs.ingest_failure_signals(tmp_path, test_output=dup_report, dry_run=False)
+    assert len({s["id"] for s in saved}) == 2
+    path = tmp_path / ".repobrain" / fs.DRAFTS_FILENAME
+    data = path.read_bytes()
+    assert fs.ingest_failure_signals(tmp_path, test_output=report, dry_run=False) == saved
+    assert path.read_bytes() == data
+    assert [s["occurrence_count"] for s in saved] == [1, 1]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_pytest_same_node_id_and_reason_keeps_distinct_persisted_ids(tmp_path, reverse):
+    lines = [
+        "FAILED tests/test_export.py::test_export - RuntimeError: cleanup unavailable",
+        "ERROR tests/test_export.py::test_export - RuntimeError: cleanup unavailable",
+    ]
+    if reverse:
+        lines.reverse()
+    report = "=== short test summary info ===\n" + "\n".join(lines)
+    signals = fs.parse_test_failures(report)
+    assert len(signals) == 2
+    assert len({s["failure_fingerprint"] for s in signals}) == 2
+
+    dup_report = report + "\n" + "\n".join(lines)
+    saved = fs.ingest_failure_signals(tmp_path, test_output=dup_report, dry_run=False)
+    assert len({s["id"] for s in saved}) == 2
+    path = tmp_path / ".repobrain" / fs.DRAFTS_FILENAME
+    data = path.read_bytes()
+    reimported = fs.ingest_failure_signals(tmp_path, test_output=report, dry_run=False)
+    assert {s["id"] for s in reimported} == {s["id"] for s in saved}
+    assert path.read_bytes() == data
+    assert [s["occurrence_count"] for s in reimported] == [1, 1]
+
+    # Single FAILED identity remains identical to the un-salted format, with no internal keys leaked.
+    single_failed = fs.parse_test_failures(
+        "FAILED tests/test_export.py::test_export - RuntimeError: cleanup unavailable"
+    )[0]
+    assert "_legacy_fingerprint" not in single_failed and "_summary_status" not in single_failed
+    failed_entry = next(s for s in signals if s["failure_fingerprint"] == single_failed["failure_fingerprint"])
+    assert failed_entry == single_failed
+
+
+FROZEN_LEGACY_FP = "a270f256dbdc6218ebfa7b1f"
+FROZEN_LEGACY_ID_NO_SRC = "incident-dda5718764769773c7ad35aec03ccafa1693323e226d2f42f59a46727770d019"
+FROZEN_LEGACY_ID_CI99 = "incident-09c0acc41231d0c3037969dbdf6740dd40e2f8908b301a2e9a2f8e4393638b48"
+
+
+def _frozen_legacy_line(source_id: str, incident_id: str) -> str:
+    return (
+        '{"authority": "auto_captured", "enforcement": "advisory_only", '
+        '"error_type": "RuntimeError", "failure_fingerprint": "' + FROZEN_LEGACY_FP + '", '
+        '"file": "tests/test_export.py", "id": "' + incident_id + '", '
+        '"incident_fingerprint": "' + incident_id.removeprefix("incident-") + '", '
+        '"incident_id": "' + incident_id + '", "line": null, "occurrence_count": 1, '
+        '"runner": "pytest", "scope": ["tests/test_export.py"], '
+        '"source_id": "' + source_id + '", "source_kind": "test_failure", '
+        '"status": "candidate_draft", "test_id": "tests/test_export.py::test_export"}\n'
+    )
+
+
+@pytest.mark.parametrize(("source_id", "stored_source_id", "incident_id"), [
+    ("", FROZEN_LEGACY_FP, FROZEN_LEGACY_ID_NO_SRC),
+    ("ci-99", "ci-99", FROZEN_LEGACY_ID_CI99),
+])
+@pytest.mark.parametrize("status_line", [
+    "FAILED tests/test_export.py::test_export - RuntimeError: cleanup unavailable",
+    "ERROR tests/test_export.py::test_export - RuntimeError: cleanup unavailable",
+])
+def test_pytest_legacy_persisted_standalone_draft_reuses_id_on_replay(
+    tmp_path, source_id, stored_source_id, incident_id, status_line,
+):
+    drafts_dir = tmp_path / ".repobrain"
+    drafts_dir.mkdir()
+    drafts_path = drafts_dir / fs.DRAFTS_FILENAME
+    original = _frozen_legacy_line(stored_source_id, incident_id)
+    drafts_path.write_text(original, encoding="utf-8", newline="")
+
+    replayed = fs.ingest_failure_signals(tmp_path, test_output=status_line, source_id=source_id, dry_run=False)
+    assert len(replayed) == 1
+    assert replayed[0]["id"] == incident_id
+    assert replayed[0]["failure_fingerprint"] == FROZEN_LEGACY_FP
+    assert replayed[0]["occurrence_count"] == 1
+    assert "summary_status" not in replayed[0]
+    assert "_legacy_fingerprint" not in replayed[0]
+    assert "_summary_status" not in replayed[0]
+    assert drafts_path.read_text(encoding="utf-8") == original
+
+    # If a new report contains both FAILED and ERROR, keep both distinct IDs.
+    pair_report = (
+        "FAILED tests/test_export.py::test_export - RuntimeError: cleanup unavailable\n"
+        "ERROR tests/test_export.py::test_export - RuntimeError: cleanup unavailable"
+    )
+    pair_saved = fs.ingest_failure_signals(tmp_path, test_output=pair_report, source_id=source_id, dry_run=False)
+    assert len({s["id"] for s in pair_saved}) == 2
+    assert incident_id in {s["id"] for s in pair_saved}
+    assert all(
+        s["occurrence_count"] == 1 and "_legacy_fingerprint" not in s and "_summary_status" not in s
+        for s in pair_saved
+    )
+
+
+@pytest.mark.parametrize("first_status", ["FAILED", "ERROR"])
+@pytest.mark.parametrize("source_id", ["", "ci-99"])
+def test_pytest_separate_batches_same_node_and_reason_keep_distinct_ids(tmp_path, first_status, source_id):
+    second_status = "ERROR" if first_status == "FAILED" else "FAILED"
+    first_report = f"{first_status} tests/test_export.py::test_export - RuntimeError: cleanup unavailable"
+    second_report = f"{second_status} tests/test_export.py::test_export - RuntimeError: cleanup unavailable"
+
+    saved_first = fs.ingest_failure_signals(tmp_path, test_output=first_report, source_id=source_id, dry_run=False)
+    saved_second = fs.ingest_failure_signals(tmp_path, test_output=second_report, source_id=source_id, dry_run=False)
+
+    assert len(saved_first) == 1 and saved_first[0]["summary_status"] == first_status
+    assert len(saved_second) == 1 and saved_second[0]["summary_status"] == second_status
+    assert saved_first[0]["id"] != saved_second[0]["id"]
+    assert saved_first[0]["occurrence_count"] == 1 and saved_second[0]["occurrence_count"] == 1
+
+    expected_ids = {saved_first[0]["id"], saved_second[0]["id"]}
+    path = tmp_path / ".repobrain" / fs.DRAFTS_FILENAME
+    snapshot = path.read_bytes()
+
+    # Repeated single-batch and combined replays must not grow the store or inflate recurrence.
+    for report in (first_report, second_report, f"{first_report}\n{second_report}"):
+        replayed = fs.ingest_failure_signals(tmp_path, test_output=report, source_id=source_id, dry_run=False)
+        assert {s["id"] for s in replayed} <= expected_ids
+        assert all(
+            s["occurrence_count"] == 1 and "_legacy_fingerprint" not in s and "_summary_status" not in s
+            for s in replayed
+        )
+        assert path.read_bytes() == snapshot
+
+
 def test_pytest_trace_ends_at_the_next_heading_or_report_section():
     long_id = "test_long[" + "x" * 80 + "]"
     report = f"""____ test_get ____
