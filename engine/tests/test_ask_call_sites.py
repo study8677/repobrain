@@ -145,3 +145,45 @@ def test_reversed_filesystem_enumeration_stays_deterministic_under_tight_cap(
         f"{Path('a_pkg') / 'first.py'}:2: return prism_gate(1)",
         f"{Path('a_pkg') / 'second.py'}:2: return prism_gate(2)",
     ]
+
+
+def test_normalized_call_only_file_matches_both_ask_and_standalone_paths(tmp_path: Path) -> None:
+    """A call-only file with an NFKC-normalized identifier feeds both retrieval paths."""
+    from repobrain_engine.hub import ask_retrieval
+
+    (tmp_path / "impl.py").write_text(
+        "def orbit_flux(value):\n    return value\n", encoding="utf-8"
+    )
+    # Full-width compatibility characters: Python's AST parses this as orbit_flux(1).
+    call_only = tmp_path / "call_only.py"
+    call_only.write_text(
+        "# A note without the ASCII spelling.\nimport math\nresult = ｏｒｂｉｔ＿ｆｌｕｘ(1)\n",
+        encoding="utf-8",
+    )
+    expected = "call_only.py:3: result = ｏｒｂｉｔ＿ｆｌｕｘ(1)"
+
+    assert _find_call_sites(tmp_path, "orbit_flux", limit=8) == [expected]
+
+    sites = ask_retrieval._CallSites(["orbit_flux"], limit=8)
+    defs = ask_retrieval._find_function_defs(
+        tmp_path, ["orbit_flux"], files=[tmp_path / "impl.py", call_only], sites=sites
+    )
+    assert len(defs) == 1 and defs[0]["name"] == "orbit_flux"
+    assert sites.calls["orbit_flux"] == [expected]
+
+    answer = ask_retrieval._build_retrieval_semantic_answer(tmp_path, "Where is orbit_flux used?")
+    assert answer is not None
+    assert expected in answer
+
+    # Unrelated explanatory comments must not change either result.
+    call_only.write_text(
+        "# Extra note one.\n# Extra note two.\nimport math\nresult = ｏｒｂｉｔ＿ｆｌｕｘ(1)\n",
+        encoding="utf-8",
+    )
+    shifted = "call_only.py:4: result = ｏｒｂｉｔ＿ｆｌｕｘ(1)"
+    assert _find_call_sites(tmp_path, "orbit_flux", limit=8) == [shifted]
+    sites2 = ask_retrieval._CallSites(["orbit_flux"], limit=8)
+    ask_retrieval._find_function_defs(
+        tmp_path, ["orbit_flux"], files=[tmp_path / "impl.py", call_only], sites=sites2
+    )
+    assert sites2.calls["orbit_flux"] == [shifted]

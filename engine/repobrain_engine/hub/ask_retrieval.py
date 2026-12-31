@@ -195,7 +195,7 @@ def _has_candidate(source: str, targets: set[str], *, shell: bool) -> bool:
     if any(name in folded for name in targets):
         return True
     # Python normalizes identifiers before exposing the AST name.
-    if shell or source.isascii() or "def" not in source:
+    if shell or source.isascii():
         return False
     normalized = unicodedata.normalize("NFKC", source).lower()
     return any(name in normalized for name in targets)
