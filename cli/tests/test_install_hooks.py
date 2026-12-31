@@ -7,6 +7,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path, PureWindowsPath
 from unittest.mock import patch
@@ -104,6 +105,77 @@ def test_preview_install_repeat_and_uninstall_preserve_user_data(project, newlin
     assert all(
         v["action"] == "unchanged" for v in invoke(root, "--uninstall", "--all")["hooks"].values()
     )
+
+
+@pytest.mark.parametrize("original", ["", "Keep existing instructions.\r\n"], ids=["remove", "rewrite"])
+@pytest.mark.parametrize("edit", ["replace", "append"])
+def test_codex_uninstall_rejects_concurrent_edits(project, monkeypatch, original, edit):
+    root, _ = project
+    path = root / "AGENTS.md"
+    if original:
+        atomic_write_text(path, original, newline="")
+    invoke(root, "--codex")
+    installed = path.read_bytes()
+    addition = b"\nRun the billing tests.\n"
+    apply = hooks._Change.apply
+
+    def edit_before_apply(change):
+        if edit == "replace":
+            atomic_write_text(path, (installed + addition).decode(), newline="")
+        else:
+            with path.open("ab") as stream:
+                stream.write(addition)
+        apply(change)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(hooks._Change, "apply", edit_before_apply)
+        error = invoke(root, "--codex", "--uninstall", code=1)["error"]
+    assert "AGENTS.md" in error and "changed" in error
+    assert path.read_bytes() == installed + addition
+    invoke(root, "--codex", "--uninstall")
+    assert path.read_bytes() == original.encode() + addition
+
+
+@pytest.mark.parametrize("when", ["before", "after"])
+def test_codex_uninstall_preserves_edits_during_replacement(project, monkeypatch, when):
+    root, _ = project
+    path = root / "AGENTS.md"
+    atomic_write_text(path, "Keep these instructions.\n")
+    invoke(root, "--codex")
+    installed = path.read_bytes()
+    replace = os.replace
+
+    def edit_during_move(src, dst):
+        if Path(src) == path and when == "before":
+            atomic_write_text(path, "Run the billing tests.\n")
+        replace(src, dst)
+        if Path(src) == path and when == "after":
+            atomic_write_text(path, "Run the billing tests.\n")
+
+    monkeypatch.setattr(os, "replace", edit_during_move)
+    error = invoke(root, "--codex", "--uninstall", code=1)["error"]
+    assert "AGENTS.md" in error and "changed" in error
+    assert path.read_text(encoding="utf-8") == "Run the billing tests.\n"
+    if when == "after":
+        backup, = root.glob(".rb-codex-*/AGENTS.md")
+        assert str(backup) in error and backup.read_bytes() == installed
+
+
+def test_concurrent_codex_uninstalls_remove_the_block_once(project):
+    root, _ = project
+    path = root / "AGENTS.md"
+    atomic_write_text(path, "Run the billing tests.\n", newline="")
+    invoke(root, "--codex")
+
+    def uninstall():
+        result = hooks.install_hooks(root, ["codex"], uninstall=True, dry_run=False)
+        return result["hooks"]["codex"]["action"]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        jobs = [pool.submit(uninstall) for _ in range(4)]
+    assert sorted(job.result() for job in jobs) == ["unchanged"] * 3 + ["updated"]
+    assert path.read_bytes() == b"Run the billing tests.\n"
+    assert not list(root.glob(".rb-codex-*"))
 
 
 def test_resolve_entry_venv_then_path(project, monkeypatch):
@@ -444,6 +516,69 @@ def test_hook_refuses_incomplete_results_even_on_process_success(changes, diagno
     with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout=payload)):
         assert hooks._run_check(["rb", "check-guardrails", "--require-rules", "--json"]) == 2
     assert diagnostic in capsys.readouterr().err
+
+
+def run_passing_process(report):
+    proc = subprocess.CompletedProcess([], 0, stdout=json.dumps(report))
+    with patch("subprocess.run", return_value=proc):
+        return hooks._run_check(["rb", "check-guardrails", "--require-rules", "--json"])
+
+
+@pytest.mark.parametrize("changes", [
+    {"actual_backends_used": [], "evaluated_files_count": 0, "skipped_files_count": 1,
+     "skip_reasons": ["ok.py: read failed"], "status": "uncovered_zero_files"},
+    {"skipped_files_count": 1},
+    {"status": "partial_coverage"},
+    {"status": "unsupported_matcher"},
+    {"status": "evaluation_error"},
+    {"actual_backends_used": []},
+    {"actual_backends_used": ["command"]},
+    {"actual_backends_used": "command"},
+    {"actual_backends_used": [None]},
+    {"applicable_files_count": 2, "evaluated_files_count": 2},
+    {"evaluated_files_count": -1},
+    {"evaluated_files_count": True},
+    {"skip_reasons": ["ok.py: read failed"]},
+    {"skip_reasons": {}},
+])
+def test_hook_rejects_contradictory_rule_despite_passing_summary(changes, capsys):
+    record = RuleCoverageRecord("ban", "ast_call", ["python_ast"], 1, 1)
+    report = {
+        **_CLEAN,
+        "coverage_summary": asdict(summarize_coverage([record])),
+        "rule_coverage": [{**asdict(record), **changes}],
+    }
+    assert run_passing_process(report) == 2
+    assert "coverage" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("ids,expected", [
+    (["one", "two"], 0), (["one", "one"], 2), (["one"], 2), ([], 2),
+    (["one", "two", "three"], 2), (None, 2),
+])
+def test_hook_requires_one_record_per_rule_when_present(ids, expected):
+    def record(name):
+        return RuleCoverageRecord(name, "regex", ["regex"], 1, 1)
+
+    # Two overlapping rules can legitimately inspect the same single file.
+    report = {
+        **_CLEAN, "checked_guardrails": 2,
+        "coverage_summary": asdict(summarize_coverage([record("one"), record("two")])),
+        "rule_coverage": [asdict(record(name)) for name in ids] if ids is not None else None,
+    }
+    assert run_passing_process(report) == expected
+
+
+@pytest.mark.parametrize("pairs,files,expected", [(4, 2, 0), (4, 3, 0), (4, 4, 0), (4, 5, 2), (3, 2, 2)])
+def test_hook_reconciles_rule_file_pairs_with_distinct_files(pairs, files, expected):
+    records = [RuleCoverageRecord(name, "regex", ["regex"], 2, 2) for name in ("one", "two")]
+    summary = asdict(summarize_coverage(records))
+    summary.update(total_applicable_files=pairs, total_evaluated_files=pairs)
+    report = {
+        **_CLEAN, "checked_guardrails": 2, "checked_files": files,
+        "coverage_summary": summary, "rule_coverage": [asdict(r) for r in records],
+    }
+    assert run_passing_process(report) == expected
 
 
 def test_hook_refuses_missing_json_report(capsys):

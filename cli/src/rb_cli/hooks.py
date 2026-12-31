@@ -10,14 +10,19 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
 from repobrain_engine.hub._utils import redact_secrets, run_git
 from repobrain_engine.hub.guardrail_coverage import (
     CoverageSummary,
+    RuleCoverageRecord,
     compute_guardrail_gate_outcome,
+    summarize_coverage,
 )
+from repobrain_engine.hub.living_knowledge import _store_lock
 from repobrain_engine.hub.storage import atomic_write_text
 
 from rb_cli.host_adapters import _read_template, _validate_path
@@ -88,6 +93,37 @@ def _check_command(rb: str, options: str = "") -> str:
     return f"{python} {script} {rb} check-guardrails{options} --require-rules --json"
 
 
+def _validate_rule_coverage(details: object, summary: CoverageSummary, files: int) -> None:
+    """Cross-check a claimed pass against the individual scanner receipts."""
+    if not isinstance(details, list) or len(details) != summary.total_active_rules:
+        raise ValueError("Expected one coverage record per active rule.")
+    records = []
+    seen = set()
+    for item in details:
+        if not isinstance(item, dict):
+            raise TypeError("Expected a rule coverage object.")
+        backends = item.get("actual_backends_used")
+        if not isinstance(backends, list) or not all(isinstance(b, str) for b in backends):
+            raise TypeError("Expected a list of backend names.")
+        if not isinstance(item.get("skip_reasons", []), list):
+            raise TypeError("Expected a list of skip reasons.")
+        record = RuleCoverageRecord(**item)
+        if not isinstance(record.rule_id, str) or not record.rule_id.strip() or record.rule_id in seen:
+            raise ValueError("Expected distinct non-empty rule IDs.")
+        seen.add(record.rule_id)
+        counts = (record.applicable_files_count, record.evaluated_files_count, record.skipped_files_count)
+        if (
+            not isinstance(record.configured_matcher, str) or not record.configured_matcher.strip()
+            or any(type(count) is not int for count in counts)
+            or record.evaluated_files_count > files or record.skip_reasons
+        ):
+            raise ValueError(f"Inconsistent coverage for rule {record.rule_id}.")
+        records.append(record)
+    # checked_files counts distinct files, while the summary counts rule/file pairs.
+    if summarize_coverage(records) != summary or summary.total_evaluated_files < files:
+        raise ValueError("Rule coverage records contradict the coverage summary.")
+
+
 def _run_check(command: list[str]) -> int:
     """Require positive coverage evidence before forwarding success to a host."""
     try:
@@ -143,8 +179,10 @@ def _run_check(command: list[str]) -> int:
         try:
             summary = CoverageSummary(**report["coverage_summary"])
             outcome = compute_guardrail_gate_outcome([], summary, require_rules=True)
+            if outcome["passed"] and "rule_coverage" in report:
+                _validate_rule_coverage(report["rule_coverage"], summary, files)
         except (TypeError, ValueError) as exc:
-            print(redact_secrets(f"Invalid per-rule coverage summary: {exc}"), file=sys.stderr)
+            print(redact_secrets(f"Invalid per-rule coverage: {exc}"), file=sys.stderr)
             return 2
         if outcome["passed"] and summary.total_active_rules == rules:
             return 0
@@ -264,6 +302,21 @@ def _claude(text: str | None, rb: str, uninstall: bool) -> str | None:
 
 
 @dataclass(frozen=True)
+class _CodexOriginal:
+    info: os.stat_result
+    data: bytes
+
+    def verify(self, root: Path, path: Path) -> None:
+        try:
+            data = _read_template(root, path)
+            info = path.stat()
+        except FileNotFoundError as exc:
+            raise ValueError("AGENTS.md changed during hook removal. Retry uninstall.") from exc
+        if not os.path.samestat(self.info, info) or self.info.st_mode != info.st_mode or self.data != data:
+            raise ValueError("AGENTS.md changed during hook removal. Retry uninstall.")
+
+
+@dataclass(frozen=True)
 class _Change:
     root: Path
     path: Path
@@ -271,11 +324,15 @@ class _Change:
     mode: int
     action: str
     backup: Path | None = None
+    codex_original: _CodexOriginal | None = None
 
     def apply(self) -> None:
         if self.action == "unchanged":
             return
         _validate_path(self.root, self.path)
+        if self.codex_original is not None:
+            self._remove_codex_block(self.codex_original)
+            return
         if self.backup:
             _validate_path(self.root, self.backup)
             if self.action == "restored":
@@ -288,6 +345,37 @@ class _Change:
             self.path.unlink()
         else:
             atomic_write_text(self.path, self.content, newline="", mode=self.mode)
+
+    def _remove_codex_block(self, original: _CodexOriginal) -> None:
+        original.verify(self.root, self.path)
+        # Editors need not take our lock. Move the live file aside and verify
+        # what we actually moved before discarding it or publishing a rewrite.
+        directory = Path(tempfile.mkdtemp(prefix=".rb-codex-", dir=self.root))
+        saved = directory / self.path.name
+        updated = directory / "updated"
+        try:
+            if self.content is not None:
+                atomic_write_text(updated, self.content, newline="", mode=self.mode)
+            os.replace(self.path, saved)
+            try:
+                original.verify(self.root, saved)
+                if self.content is not None:
+                    # Both publication and recovery must refuse a new AGENTS.md.
+                    os.link(updated, self.path)
+            except (OSError, ValueError):
+                try:
+                    os.link(saved, self.path)
+                except OSError as exc:
+                    raise ValueError(
+                        f"AGENTS.md changed or could not be restored. Original saved at {saved}."
+                    ) from exc
+                saved.unlink()
+                raise
+            saved.unlink()
+        finally:
+            updated.unlink(missing_ok=True)
+            if not saved.exists():
+                directory.rmdir()
 
 
 def _git_plan(
@@ -336,12 +424,15 @@ def _plan(root: Path, target: str, rb: str, uninstall: bool) -> _Change:
         root, path = _git_path(root)
     else:
         path = root / (".claude/settings.json" if target == "claude" else "AGENTS.md")
+    original = None
     try:
         # A native Git hook may be a binary. Only shell text is rewritten.
-        old = _read_template(root, path).decode(
-            "utf-8", "surrogateescape" if target == "git" else "strict"
-        )
-        mode = stat.S_IMODE(path.stat().st_mode)
+        data = _read_template(root, path)
+        old = data.decode("utf-8", "surrogateescape" if target == "git" else "strict")
+        info = path.stat()
+        mode = stat.S_IMODE(info.st_mode)
+        if target == "codex" and uninstall:
+            original = _CodexOriginal(info, data)
     except FileNotFoundError:
         old, mode = None, 0o600
     if target == "git":
@@ -359,7 +450,7 @@ def _plan(root: Path, target: str, rb: str, uninstall: bool) -> _Change:
         action = "removed"
     else:
         action = "created" if old is None else "updated"
-    return _Change(root, path, content, mode, action)
+    return _Change(root, path, content, mode, action, codex_original=original)
 
 
 def _safe_path(path: Path) -> str:
@@ -384,13 +475,14 @@ def install_hooks(
     if not targets:
         raise ValueError("Select --git, --claude, --codex or --all.")
     executable = None if uninstall else _runner()
-    plans = {
-        target: _plan(root, target, shlex.quote(executable or ""), uninstall)
-        for target in targets
-    }
-    if not dry_run:
-        for plan in plans.values():
-            plan.apply()
+    with _store_lock(root) if "codex" in targets and not dry_run else nullcontext():
+        plans = {
+            target: _plan(root, target, shlex.quote(executable or ""), uninstall)
+            for target in targets
+        }
+        if not dry_run:
+            for plan in plans.values():
+                plan.apply()
     return {
         "dry_run": dry_run,
         "uninstall": uninstall,

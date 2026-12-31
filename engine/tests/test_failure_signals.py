@@ -525,6 +525,18 @@ def test_false_positive_on_clean_control_prevents_approval(tmp_path, staged):
     assert not lk.load_guardrails(tmp_path)
 
 
+@pytest.mark.parametrize("control,hits", [
+    ("[f(1) for f in (str,)]", []),
+    ("[f for f in (str,)]\nf(1.5)", [3]),
+])
+def test_replay_distinguishes_comprehension_target_from_outer_alias(tmp_path, staged, control, hits):
+    result = fs.verify_candidate_replay(
+        tmp_path, staged, clean_controls=["from builtins import round as f\n" + control],
+    )
+    assert result["control_hits"] == [hits]
+    assert result["verified"] == (not hits)
+
+
 def test_interrupted_replay_keeps_counterexample_and_blocks_approval(tmp_path, staged):
     assert fs.verify_candidate_replay(tmp_path, staged)["verified"]
     with pytest.raises(ValueError, match="Cannot replay pay.py"):
