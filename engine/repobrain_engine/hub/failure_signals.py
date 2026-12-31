@@ -59,7 +59,7 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def _failure(runner: str, test_id: str, details: str, *, file: str = "", line: int | None = None,
-             error: str = "", status: str = "") -> Row:
+             error: str = "", status: str = "", include_legacy: bool = False) -> Row:
     locations = list(_LOCATION.finditer(details))
     if locations:
         frame = next((loc for loc in locations if not is_test_path(loc[1])), locations[0])
@@ -71,12 +71,13 @@ def _failure(runner: str, test_id: str, details: str, *, file: str = "", line: i
     test_id, error, file = _summary(test_id), _summary(error), _path(file)
     if not test_id:
         raise ValueError("Missing failing test id.")
-    digest_fields = (test_id, error, file, _summary(reason))
-    if status:
-        digest_fields = (*digest_fields, status)
-    fingerprint = _digest(*digest_fields)[:24]
-    return {"source_kind": "test_failure", "runner": runner, "test_id": test_id, "file": file, "line": line,
-                "error_type": error, "failure_fingerprint": fingerprint}
+    base_fingerprint = _digest(test_id, error, file, _summary(reason))[:24]
+    fingerprint = _digest(test_id, error, file, _summary(reason), status)[:24] if status else base_fingerprint
+    row = {"source_kind": "test_failure", "runner": runner, "test_id": test_id, "file": file, "line": line,
+           "error_type": error, "failure_fingerprint": fingerprint}
+    if status and include_legacy:
+        row["_legacy_fingerprint"] = base_fingerprint
+    return row
 
 
 def parse_junit_xml(report: str) -> list[Row]:
@@ -169,6 +170,10 @@ def _traces_by_module(traces: list[str], files: set[str]) -> Row:
 
 def parse_test_failures(output: str) -> list[Row]:
     """Parse local pytest summaries, Jest/Vitest, Go, Cargo or JUnit output."""
+    return _parse_test_failures(output, include_legacy=False)
+
+
+def _parse_test_failures(output: str, *, include_legacy: bool) -> list[Row]:
     text = _ANSI.sub("", _bounded(output)).replace("\r", "")
     if text.lstrip().startswith("<"):
         return parse_junit_xml(text)
@@ -220,7 +225,7 @@ def parse_test_failures(output: str) -> list[Row]:
         # Keep existing single-failure FAILED fingerprints unchanged; salt ERROR
         # so a teardown/setup error with the same node ID and reason gets its own identity.
         status_tag = pytest_status if pytest_status == "ERROR" else ""
-        row = _failure(kind, title, details, file=file, status=status_tag)
+        row = _failure(kind, title, details, file=file, status=status_tag, include_legacy=include_legacy)
         key = (kind, title, file, pytest_status)
         if key not in rows or row["line"] is not None:
             rows[key] = row
@@ -302,14 +307,28 @@ def _write(root: Path, rows: dict[str, Row]) -> None:
                       lk._checked_content(content, DRAFTS_FILENAME), newline="")
 
 
-def _capture(root: Path, drafts: list[Row], dry_run: bool) -> tuple[list[Row], int]:
+def _capture(root: Path, drafts: list[Row], dry_run: bool,
+             legacy_ids: dict[str, str] | None = None) -> tuple[list[Row], int]:
     """Compare and insert under the same OS lock. Never refresh a duplicate's baseline."""
+    batch_ids = {draft["id"] for draft in drafts}
+    legacy_ids = legacy_ids or {}
+
     def insert() -> tuple[list[Row], int]:
         rows = _read(root)
         size = len(rows)
         selected = {}
         for draft in drafts:
             key = draft["id"]
+            # Compatibility policy for pre-upgrade standalone pytest ERROR drafts:
+            # legacy records carry no phase discriminator and are inherently ambiguous.
+            # If a standalone ERROR matches an already-persisted legacy draft that no
+            # FAILED entry in this batch claims, reuse that existing record untouched
+            # rather than silently reclassifying it or creating a duplicate draft.
+            legacy_key = legacy_ids.get(key)
+            if (legacy_key and legacy_key in rows and key not in rows
+                    and legacy_key not in batch_ids):
+                selected[legacy_key] = rows[legacy_key]
+                continue
             selected[key] = rows.setdefault(key, draft)
         if not dry_run and len(rows) > size:
             _write(root, rows)
@@ -324,10 +343,17 @@ def ingest_failure_signals(workspace: Path | str, *, test_output: str = "", sour
                            dry_run: bool = True) -> list[Row]:
     """Preview by default. Link by changed file and span, without inferring trust from prose."""
     drafts = []
-    for signal in parse_test_failures(test_output):
+    legacy_ids: dict[str, str] = {}
+    for signal in _parse_test_failures(test_output, include_legacy=True):
+        legacy_fp = signal.pop("_legacy_fingerprint", None)
         target = signal["failure_fingerprint"]
-        drafts.append(candidate_draft(signal.pop("source_kind"), _summary(source_id) or target, target,
-                                      scope=[signal["file"]], **signal))
+        src = _summary(source_id) or target
+        draft = candidate_draft(signal.pop("source_kind"), src, target,
+                                scope=[signal["file"]], **signal)
+        if legacy_fp and legacy_fp != target:
+            legacy_src = _summary(source_id) or legacy_fp
+            legacy_ids[draft["id"]] = f"incident-{incident_fingerprint('test_failure', [signal['file']], legacy_fp, legacy_src)}"
+        drafts.append(draft)
     if review_comments is not None:
         for signal in parse_review_comments(review_comments):
             drafts.append(candidate_draft(signal.pop("source_kind"), signal["comment_id"], signal["guidance"],
@@ -342,7 +368,7 @@ def ingest_failure_signals(workspace: Path | str, *, test_output: str = "", sour
             and d["line"] is not None and start <= d["line"] <= end
         })
         drafts.append(correction)
-    return _capture(lk._workspace_root(workspace), drafts, dry_run)[0]
+    return _capture(lk._workspace_root(workspace), drafts, dry_run, legacy_ids=legacy_ids)[0]
 
 
 def read_blob(root: Path, spec: str) -> bytes:

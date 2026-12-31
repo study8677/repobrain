@@ -225,6 +225,55 @@ def test_pytest_same_node_id_and_reason_keeps_distinct_persisted_ids(tmp_path, r
     assert failed_entry == single_failed
 
 
+@pytest.mark.parametrize("status_line", [
+    "FAILED tests/test_export.py::test_export - RuntimeError: cleanup unavailable",
+    "ERROR tests/test_export.py::test_export - RuntimeError: cleanup unavailable",
+])
+def test_pytest_legacy_persisted_standalone_draft_reuses_id_on_replay(tmp_path, status_line):
+    # Fixed pre-upgrade fingerprint (no phase discriminator).
+    legacy_fp = fs._digest(
+        "tests/test_export.py::test_export",
+        "RuntimeError",
+        "tests/test_export.py",
+        "RuntimeError: cleanup unavailable",
+    )[:24]
+    legacy_draft = fs.candidate_draft(
+        "test_failure",
+        legacy_fp,
+        legacy_fp,
+        scope=["tests/test_export.py"],
+        runner="pytest",
+        test_id="tests/test_export.py::test_export",
+        file="tests/test_export.py",
+        line=None,
+        error_type="RuntimeError",
+        failure_fingerprint=legacy_fp,
+    )
+    drafts_dir = tmp_path / ".repobrain"
+    drafts_dir.mkdir()
+    drafts_path = drafts_dir / fs.DRAFTS_FILENAME
+    original = json.dumps(legacy_draft, ensure_ascii=False, sort_keys=True) + "\n"
+    drafts_path.write_text(original, encoding="utf-8", newline="")
+
+    replayed = fs.ingest_failure_signals(tmp_path, test_output=status_line, dry_run=False)
+    assert len(replayed) == 1
+    assert replayed[0]["id"] == legacy_draft["id"]
+    assert replayed[0]["failure_fingerprint"] == legacy_fp
+    assert replayed[0]["occurrence_count"] == 1
+    assert "_legacy_fingerprint" not in replayed[0]
+    assert drafts_path.read_text(encoding="utf-8") == original
+
+    # If a new report contains both FAILED and ERROR, keep both distinct IDs.
+    pair_report = (
+        "FAILED tests/test_export.py::test_export - RuntimeError: cleanup unavailable\n"
+        "ERROR tests/test_export.py::test_export - RuntimeError: cleanup unavailable"
+    )
+    pair_saved = fs.ingest_failure_signals(tmp_path, test_output=pair_report, dry_run=False)
+    assert len({s["id"] for s in pair_saved}) == 2
+    assert legacy_draft["id"] in {s["id"] for s in pair_saved}
+    assert all(s["occurrence_count"] == 1 and "_legacy_fingerprint" not in s for s in pair_saved)
+
+
 def test_pytest_trace_ends_at_the_next_heading_or_report_section():
     long_id = "test_long[" + "x" * 80 + "]"
     report = f"""____ test_get ____
