@@ -329,11 +329,13 @@ def _extract_question_symbols(question: str) -> list[str]:
         return []
     without_paths = _PATH_HINT_RE.sub(" ", question)
     symbols: list[str] = []
+    seen: set[str] = set()
     for token in _SYMBOL_HINT_RE.findall(without_paths):
-        if token.casefold() in _QUERY_STOPWORDS:
+        token_cf = token.casefold()
+        if token_cf in _QUERY_STOPWORDS or token_cf in seen:
             continue
-        if token not in symbols:
-            symbols.append(token)
+        seen.add(token_cf)
+        symbols.append(token)
     return symbols
 
 
@@ -395,9 +397,12 @@ def _query_living_knowledge_for_ask(
             merged_paths.append(cleaned)
 
     merged_symbols: list[str] = []
+    seen_symbols: set[str] = set()
     for raw in (*(symbols or ()), *_extract_question_symbols(question)):
         cleaned = str(raw).strip()
-        if cleaned and cleaned not in merged_symbols:
+        cleaned_cf = cleaned.casefold()
+        if cleaned and cleaned_cf not in seen_symbols:
+            seen_symbols.add(cleaned_cf)
             merged_symbols.append(cleaned)
 
     if max_chars is not None and max_chars > 0:
@@ -538,7 +543,7 @@ def _read_context_file(path: Path, label: str) -> str | None:
         return None
 
     try:
-        content = path.read_text(encoding="utf-8").strip()
+        content = path.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         return None
 
@@ -546,6 +551,45 @@ def _read_context_file(path: Path, label: str) -> str | None:
         return None
 
     return f"--- {label} ---\n{content}"
+
+
+def _fit_context_sources(sources: list[tuple[str, str]], budget: int) -> list[str]:
+    """Return the ``(label, text)`` sources that fit ``budget``, in priority order.
+
+    A source that does not fit leaves room for the smaller ones after it. The
+    first such source then fills what is left with its beginning.
+    """
+    fitted: dict[int, str] = {}
+    oversized: list[int] = []
+    for index, (_, text) in enumerate(sources):
+        if len(text) > budget:
+            oversized.append(index)
+            continue
+        fitted[index] = text
+        budget -= len(text)
+
+    if oversized:
+        logger.warning(
+            "ask: context sources not included in full, RB_ASK_CONTEXT_MAX_CHARS is too small: %s",
+            ", ".join(sources[index][0] for index in oversized),
+        )
+        marker = "\n... [truncated by RB_ASK_CONTEXT_MAX_CHARS]"
+        label, text = sources[oversized[0]]
+        room = budget - len(marker)
+        if room > len(f"--- {label} ---\n"):
+            fitted[oversized[0]] = text[:room] + marker
+
+    return [fitted[index] for index in sorted(fitted)]
+
+
+# A media term, or its plural, must end a word: "immediately", "intermediate" and
+# "mediator" contain "media" (#499), in any case, while "multimedia" and "images"
+# ask for media. A word ends before anything but an ASCII letter, or where a
+# camelCase name turns upper case, so "ImageLoader", "image_loader" and
+# "项目里的image资源" still ask for media and "MEDIATOR" does not.
+_MEDIA_QUESTION = re.compile(
+    r"(?i:media|image|video)(?i:s)?(?:(?![A-Za-z])|(?<=[a-z])(?=[A-Z]))"
+)
 
 
 def _build_ask_context(
@@ -587,9 +631,6 @@ def _build_ask_context(
     if question:
         q_lower = question.lower()
         boost_keywords = {
-            "media": "media_manifest",
-            "image": "media_manifest",
-            "video": "media_manifest",
             "data": "data_overview",
             "csv": "data_overview",
             "json": "data_overview",
@@ -601,6 +642,8 @@ def _build_ask_context(
         for kw, label_fragment in boost_keywords.items():
             if kw in q_lower:
                 boosted.add(label_fragment)
+        if _MEDIA_QUESTION.search(question):
+            boosted.add("media_manifest")
         if boosted:
             top: list[tuple[Path, str]] = []
             rest: list[tuple[Path, str]] = []
@@ -611,24 +654,20 @@ def _build_ask_context(
                     rest.append(entry)
             prioritized_sources = top + rest
 
-    for path, label in prioritized_sources:
-        rendered = _read_context_file(path, label)
-        if rendered:
-            if sum(len(p) for p in context_parts) + len(rendered) > max_chars:
-                break
-            context_parts.append(rendered)
-
     memory_dir = control_root(workspace) / "memory"
     if memory_dir.exists():
-        for memory_file in sorted(memory_dir.glob("*.md")):
-            rendered = _read_context_file(
-                memory_file,
-                f".repobrain/memory/{memory_file.name}",
-            )
-            if rendered:
-                if sum(len(p) for p in context_parts) + len(rendered) > max_chars:
-                    break
-                context_parts.append(rendered)
+        prioritized_sources.extend(
+            (memory_file, f".repobrain/memory/{memory_file.name}")
+            for memory_file in sorted(memory_dir.glob("*.md"))
+        )
+
+    rendered_sources = [
+        (label, rendered)
+        for path, label in prioritized_sources
+        if (rendered := _read_context_file(path, label))
+    ]
+    budget = max_chars - sum(len(part) for part in context_parts)
+    context_parts.extend(_fit_context_sources(rendered_sources, budget))
 
     return "\n\n".join(context_parts) if context_parts else "(no context available)"
 

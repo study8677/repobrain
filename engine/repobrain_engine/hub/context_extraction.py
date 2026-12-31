@@ -94,6 +94,15 @@ _LEX = {
 }
 
 
+# Objects that put a prefix in front of their routes, the argument that sets it,
+# and literals that mean the same as leaving that argument out.
+_PREFIX_FIELDS = {"APIRouter": "prefix", "Blueprint": "url_prefix"}
+_EMPTY_PREFIXES = {
+    "APIRouter": ("''", '""'),
+    "Blueprint": ("''", '""', "None"),
+}
+
+
 def _literal(tokens: list[str]) -> str:
     if len(tokens) != 1:
         return ""
@@ -166,6 +175,35 @@ def _field(tokens: list[str], *keys: str, computed_keys: bool = False) -> str | 
             return ""
         value = _literal(tokens[j : j + 1])
     return value
+
+
+def _without_empty_prefix(
+    tokens: list[str], key: str, empty: tuple[str, ...]
+) -> list[str]:
+    """Drop an explicit empty prefix argument: it means the same as leaving it out."""
+    depth = 0
+    drop = None
+    for i, token in enumerate(tokens):
+        if token in ("(", "[", "{"):
+            depth += 1
+        elif token in (")", "]", "}"):
+            depth -= 1
+        elif (
+            depth == 0
+            and (i == 0 or tokens[i - 1] == ",")
+            and tokens[i : i + 2] == [key, "="]
+        ):
+            if drop is not None:
+                return tokens
+            if (
+                i + 2 < len(tokens)
+                and tokens[i + 2] in empty
+                and tokens[i + 3 : i + 4] in ([], [","])
+            ):
+                drop = i
+            else:
+                return tokens
+    return tokens if drop is None else tokens[:drop] + tokens[drop + 3 :]
 
 
 def _lex(text: str, python: bool) -> tuple[list[str], list[int], dict[int, int]]:
@@ -448,8 +486,9 @@ def _http(
     elif name == "HandleFunc" and " " in url:
         role = "server"
         method, url = url.split(" ", 1)
-    elif name == "axios" and ext in _JS_EXTS:
-        # axios(config) and axios(url[, config]) default only an absent method.
+    elif ext in _JS_EXTS and (name == "axios" or name == "request" and owner == "axios" and not url):
+        # axios(config), axios.request(config) and axios(url[, config]) default only
+        # an absent method.
         if url and len(args) == 1:
             method = "GET"
         else:
@@ -754,8 +793,12 @@ def extract_relations(path: str, text: str) -> list[dict]:
         rpc_stub = (
             stubs.get((owners.get(lines[i]), receiver)) if owners is not None else None
         )
-        if name == "APIRouter" and root >= 2 and tokens[root - 1] == "=":
-            value = _field(tokens[i + 2 : close], "prefix")
+        if name in _PREFIX_FIELDS and root >= 2 and tokens[root - 1] == "=":
+            key = _PREFIX_FIELDS[name]
+            fields = _without_empty_prefix(
+                tokens[i + 2 : close], key, _EMPTY_PREFIXES[name]
+            )
+            value = _field(fields, key)
             prefixes[tokens[root - 2]] = None if value == "" else value or ""
             continue
         if name == "RequestMapping" and decorated:

@@ -1040,3 +1040,48 @@ def test_query_matches_guardrail_scope_glob_and_standalone_manual_guardrails(tmp
     # Match-all call (empty query, paths=None) surfaces standalone manual guardrail too
     all_items = query_living_knowledge(tmp_path, "")
     assert "manual-no-yaml-load" in {g["id"] for g in all_items["guardrails"]}
+
+
+def test_case_insensitive_query_symbols_award_bonus_once_and_preserve_spelling(
+    tmp_path: Path,
+) -> None:
+    record_pitfall(
+        tmp_path,
+        pitfall_id="parser-only",
+        title="One",
+        symptom="First check",
+        prevention_rule="Keep valid",
+        scope=["Parser"],
+        now=_utc(2026, 6, 1),
+    )
+    record_pitfall(
+        tmp_path,
+        pitfall_id="parser-and-lexer",
+        title="Two",
+        symptom="Second check",
+        prevention_rule="Keep valid",
+        scope=["Parser", "Lexer"],
+        now=_utc(2026, 6, 1),
+    )
+
+    single = query_living_knowledge(tmp_path, "", symbols=["Parser"], now=_utc(2026, 6, 1))
+    repeated = query_living_knowledge(tmp_path, "", symbols=["Parser", "Parser"], now=_utc(2026, 6, 1))
+    variants = query_living_knowledge(
+        tmp_path, "", symbols=["Parser", "parser", "PARSER"], now=_utc(2026, 6, 1)
+    )
+    distinct = query_living_knowledge(
+        tmp_path, "", symbols=["Parser", "Lexer", "parser"], now=_utc(2026, 6, 1)
+    )
+
+    for res in (single, repeated, variants):
+        assert res["symbols"] == ["Parser"]
+        by_id = {p["id"]: p for p in res["pitfalls"]}
+        assert by_id["parser-only"]["score"] == 30
+        assert by_id["parser-only"]["match_reasons"] == ["symbol:Parser"]
+        assert by_id["parser-and-lexer"]["score"] == 30
+
+    assert distinct["symbols"] == ["Parser", "Lexer"]
+    distinct_by_id = {p["id"]: p for p in distinct["pitfalls"]}
+    assert distinct_by_id["parser-and-lexer"]["score"] == 60
+    assert distinct_by_id["parser-and-lexer"]["match_reasons"] == ["symbol:Parser", "symbol:Lexer"]
+    assert distinct_by_id["parser-only"]["score"] == 30

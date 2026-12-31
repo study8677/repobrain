@@ -484,7 +484,7 @@ def _optional_text(value: object, field: str) -> str:
     return value.strip()
 
 
-def _str_list(values: object, field: str) -> list[str]:
+def _str_list(values: object, field: str, *, case_insensitive: bool = False) -> list[str]:
     """Normalise ``None | str | Iterable[str]`` to a de-duplicated list."""
     if values is None:
         return []
@@ -493,11 +493,14 @@ def _str_list(values: object, field: str) -> list[str]:
     if not isinstance(values, Iterable) or isinstance(values, Mapping):
         raise ValueError(f"{field} must be a string or a list of strings.")  # noqa: TRY004 - invalid record data
     result: list[str] = []
+    seen: set[str] = set()
     for item in values:
         if not isinstance(item, str):
             raise ValueError(f"{field} entries must be strings, got {type(item).__name__}.")  # noqa: TRY004 - invalid record data
         text = item.strip()
-        if text and text not in result:
+        key = text.casefold() if case_insensitive else text
+        if text and key not in seen:
+            seen.add(key)
             result.append(text)
     return result
 
@@ -2896,8 +2899,11 @@ def _score_record(
     names.update((a.get("symbol") or "").casefold() for a in record.get("anchors") or [])
     names.update(t.casefold() for t in record.get("terms") or [])
     names.discard("")
+    seen_symbols: set[str] = set()
     for symbol in symbols:
-        if symbol.casefold() in names:
+        symbol_cf = symbol.casefold()
+        if symbol_cf in names and symbol_cf not in seen_symbols:
+            seen_symbols.add(symbol_cf)
             score += 30
             reasons.append(f"symbol:{symbol}")
     for term in record.get("terms") or []:
@@ -2943,6 +2949,25 @@ def _stale_warning(kind: str, record: Mapping[str, Any]) -> str | None:
     return None
 
 
+def has_authorized_guardrail(pitfall: Mapping[str, Any]) -> bool:
+    """Whether someone wrote the pitfall's guardrail, rather than recurrence deriving it."""
+    guardrail = pitfall.get("guardrail")
+    return bool(pitfall["was_graduated"] and guardrail and guardrail["source"] != "derived")
+
+
+def select_recurring_pitfalls(ranked: Sequence[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """Keep every authorized guardrail and the first ``limit`` recurring pitfalls, in order."""
+    selected: list[dict[str, Any]] = []
+    remaining = max(0, limit)
+    for pitfall in ranked:
+        if has_authorized_guardrail(pitfall):
+            selected.append(pitfall)
+        elif remaining and pitfall["recurrence_count"] >= GUARDRAIL_RECURRENCE_THRESHOLD:
+            selected.append(pitfall)
+            remaining -= 1
+    return selected
+
+
 def query_living_knowledge(
     workspace: Path | str,
     query: str = "",
@@ -2955,6 +2980,7 @@ def query_living_knowledge(
     max_rules_chars: int = DEFAULT_MAX_RULES_CHARS,
     half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
     now: datetime | None = None,
+    recurring_only: bool = False,
 ) -> dict[str, Any]:
     """Retrieve the highest-priority living knowledge for a task.
 
@@ -2964,6 +2990,9 @@ def query_living_knowledge(
     record matches.  Ordering: fresh graduated guardrails, fresh active items,
     ``needs_review``, ``expired``; then score; then id.  Every matched stale
     item yields a warning even when it falls outside the ``max_*`` limits.
+    With ``recurring_only``, pitfalls seen once are left out before the limit is
+    applied, and pitfalls with an authorized guardrail (see
+    :func:`has_authorized_guardrail`) neither need to recur nor count towards it.
     Oversized wildcard paths are ignored with a warning. Malformed stores
     raise ``LivingKnowledgeError`` with the offending file and line.
 
@@ -2989,7 +3018,7 @@ def query_living_knowledge(
             relative = text.removeprefix("./").rstrip("/")  # Non-path module names.
         if relative and relative not in path_list:
             path_list.append(relative)
-    symbol_list = _str_list(list(symbols or []), "symbols")
+    symbol_list = _str_list(list(symbols or []), "symbols", case_insensitive=True)
     query_text = (query or "").strip()
     query_cf = query_text.casefold()
     query_tokens = text_features(query_cf)
@@ -3029,6 +3058,8 @@ def query_living_knowledge(
             warning = _stale_warning(kind, record)
             if warning:
                 warnings.append(warning)
+        if kind == "pitfall" and recurring_only:
+            return select_recurring_pitfalls(matched, limit), len(matched)
         return matched[: max(0, limit)], len(matched)
 
     top_pitfalls, pitfall_count = _rank("pitfall", pitfalls, max_pitfalls)

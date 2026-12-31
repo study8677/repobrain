@@ -2,9 +2,38 @@
 
 ## Unreleased
 
+- Continue a `context.v2` query past a source line that is too long for the
+  largest budget, such as a match in a minified bundle. The query used to end
+  with "Increase --budget" even at the maximum, and the evidence after that line
+  could not be reached. The row stays counted in `omitted`, and a limitation
+  says that evidence was left out.
+- Document `RB_HOST_INLINE_MAX_CHARS` as a budget in on-disk bytes, not
+  characters: in UTF-8 a CJK character often takes three bytes. The default `0`
+  turns off the inline shortcut for several knowledge documents, while a single
+  document still skips routing. The behavior is unchanged (#377).
+- Index JavaScript files with kebab-case names such as `user-service.js`
+  and `auth-middleware.js`. A last word of 6 to 10 letters was taken for a
+  bundler content hash, so these files were left out of refresh. Existing
+  generations are rebuilt on the next refresh, even at the same Git commit.
+- Keep `AGENTS.md`, `CONTEXT.md` and conventions in the `rb-ask` context when
+  `structure.md` is larger than `RB_ASK_CONTEXT_MAX_CHARS`, and later memory files
+  when an earlier one does not fit. Such a source used to end the selection. The
+  first one is now truncated into the space that is left, a warning names every
+  incomplete source, and bytes that are not UTF-8 no longer stop the command.
+- Limit `get_context` and `rb-context` to three recurring pitfalls across all
+  repositories. Pitfalls seen once stay stored but no longer take their place;
+  authorized guardrails and freshness warnings are not limited (#491).
+- Apply a literal Flask `Blueprint(url_prefix=...)` to the routes of that
+  blueprint in `rb-context`, as `APIRouter(prefix=...)` already does. Routes of
+  a blueprint with a dynamic `url_prefix` are left out.
+- Read the Go module path without a trailing comment or quotes on the `module`
+  line of `go.mod`, such as `// Deprecated: ...`, so that imports of the
+  module's own packages resolve.
 - Rank a definition above calls that share a line with another declaration, such
   as `const result = computeTotal(order)`. Only the declared name gets the
   definition bonus (#461).
+- Show non-ASCII paths as written in Git-backed code search, diffs and the
+  recently modified files, instead of quoted octal escapes.
 - Keep the first evidence, link or impact row in a `context.v1` response when it
   fits the budget exactly, instead of charging it for a separator (#381).
 - Recognize trailing line comments on Go import-block delimiters without

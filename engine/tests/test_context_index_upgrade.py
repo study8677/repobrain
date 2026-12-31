@@ -200,3 +200,12 @@ def test_context_index_reextracts_combined_event_scope_from_v13(tmp_path):
     rebuilt = context_index.build_context_index(tmp_path, hashes, previous)
     assert rebuilt != previous["context_index"]
     assert rebuilt == context_index.build_context_index(tmp_path, hashes, None)
+
+
+def test_context_index_reextracts_axios_request_default_method_from_v16(tmp_path):
+    atomic_write_text(tmp_path / "client.ts", "axios.request({url: '/orders'})")
+    hashes = {"client.ts": "unchanged"}
+    previous = {"file_hashes": hashes, "context_index": {"version": 16, "records": {}}}
+    rebuilt = context_index.build_context_index(tmp_path, hashes, previous)
+    assert [row["key"] for row in rebuilt["records"]["client.ts"]] == ["GET /orders"]
+    assert rebuilt == context_index.build_context_index(tmp_path, hashes, None)

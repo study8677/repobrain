@@ -21,7 +21,7 @@ from .context_knowledge import (
     collect_living_knowledge,
     rank_claims,
 )
-from .context_packing import _pack, _size
+from .context_packing import MAX_BUDGET, _pack, _size
 from .context_relations import impact_relations, scoped_links
 from .context_response import Page, pack_task
 from .project_scope import resolve_scope
@@ -571,8 +571,8 @@ def query_context(
     rich = schema == "context.v2"
     if cursor and not rich:
         raise ValueError("A continuation requires context.v2.")
-    if not 512 <= budget <= 100000:
-        raise ValueError("Budget must be between 512 and 100000 JSON characters.")
+    if not 512 <= budget <= MAX_BUDGET:
+        raise ValueError(f"Budget must be between 512 and {MAX_BUDGET} JSON characters.")
     if expand and (task or anchors or files or impact):
         raise ValueError("Use --expand separately from query terms and --impact.")
     terms = _terms(task, anchors or [], bounded_task=rich)

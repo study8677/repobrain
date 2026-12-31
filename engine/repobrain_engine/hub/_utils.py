@@ -125,9 +125,12 @@ def run_git(
     timeout: float | None = 15.0,
     binary: bool = False,
 ) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
-    """Decode Git output as UTF-8 by default. Preserve exact blobs and NUL-delimited paths in binary mode."""
+    """Decode Git output as UTF-8 by default. Preserve exact blobs and NUL-delimited paths in binary mode.
+
+    Non-ASCII paths come back as written, not as quoted octal escapes.
+    """
     return subprocess.run(
-        ["git", *args],
+        ["git", "-c", "core.quotePath=false", *args],
         cwd=str(cwd),
         stdin=subprocess.DEVNULL,
         capture_output=True,
