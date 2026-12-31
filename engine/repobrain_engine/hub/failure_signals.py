@@ -118,6 +118,11 @@ _PYTEST_FRAME = re.compile(r"(?m)^(\S+\.py):\d+:")
 _PYTEST_PHASE = re.compile(r"^ERROR at (?:setup|teardown) of ")
 
 
+def _pytest_module(test_id: str) -> str:
+    """The test file with "/", as pytest prints backslashes on Windows."""
+    return test_id.partition("::")[0].replace("\\", "/")
+
+
 def _pytest_name(test_id: str) -> str:
     """The name in a traceback heading: the node ID without its file. Parameters stay as written."""
     name, bracket, params = test_id.partition("::")[2].partition("[")
@@ -175,7 +180,7 @@ def parse_test_failures(output: str) -> list[Row]:
     files: dict[str, set[str]] = {}
     for i, test_id in pytest_ids.items():
         if headers[i]["pytest"] == "FAILED":
-            files.setdefault(_pytest_name(test_id), set()).add(test_id.partition("::")[0])
+            files.setdefault(_pytest_name(test_id), set()).add(_pytest_module(test_id))
     traces = {name: _traces_by_module(sections[name], modules)
               for name, modules in files.items() if name in sections}
     rows = {}
@@ -188,7 +193,7 @@ def parse_test_failures(output: str) -> list[Row]:
             kind = "pytest"
             reason = title[len(pytest_ids[i]):].removeprefix(" - ")
             title = pytest_ids[i]
-            file = title.partition("::")[0]
+            file = _pytest_module(title)
             # An ERROR is a setup or teardown failure. The trace under the plain name isn't its own.
             trace = (traces.get(_pytest_name(title), {}).get(file, "")
                      if header["pytest"] == "FAILED" else "")

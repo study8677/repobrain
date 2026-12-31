@@ -120,7 +120,6 @@ FAILED tests/test_orders.py::test_get - ValueError: no"""
 @pytest.mark.parametrize(("a", "b", "expected"), [
     ("tests/test_users.py", "tests/test_orders.py", [("src/users.py", 11), ("src/orders.py", 22)]),
     ("tests/test_orders.py", "tests/test_users.py", [("src/orders.py", 22), ("src/users.py", 11)]),
-    ("tests\\test_users.py", "tests\\test_orders.py", [("src/users.py", 11), ("src/orders.py", 22)]),
     # Nothing shows the module, so neither test gets a source location.
     ("helpers.py", "helpers.py", [("tests/test_users.py", None), ("tests/test_orders.py", None)]),
     ("tests/test_users.py", "helpers.py", [("src/users.py", 11), ("tests/test_orders.py", None)]),
@@ -129,6 +128,13 @@ def test_pytest_same_name_in_two_modules(a, b, expected):
     signals = fs.parse_test_failures(SAME_NAME.format(a=a, b=b))
     assert [s["test_id"] for s in signals] == ["tests/test_users.py::test_get", "tests/test_orders.py::test_get"]
     assert [(s["file"], s["line"]) for s in signals] == expected
+
+
+def test_pytest_same_name_in_two_modules_with_windows_paths():
+    report = SAME_NAME.format(a="tests/test_users.py", b="tests/test_orders.py").replace("/", "\\")
+    signals = fs.parse_test_failures(report)
+    assert [s["test_id"] for s in signals] == ["tests\\test_users.py::test_get", "tests\\test_orders.py::test_get"]
+    assert [(s["file"], s["line"]) for s in signals] == [("src/users.py", 11), ("src/orders.py", 22)]
 
 
 def test_pytest_trace_naming_both_modules_is_ambiguous():
