@@ -90,7 +90,7 @@ def _check_ownership(root, expected):
 
 def test_split_thresholds_preserve_all_files_and_schedule_each_once(tmp_path, monkeypatch):
     """A1-05. Include both direct residuals and files outside the inner package."""
-    monkeypatch.setattr(agents, "_import_agent", lambda: SimpleNamespace)
+    monkeypatch.setattr(agents, "create_agent", lambda **kwargs: SimpleNamespace(**kwargs))
     rng = random.Random(105)
     for i, threshold in enumerate([6, *rng.sample(range(2, 10), 5)]):
         monkeypatch.setenv("RB_AUTO_SPLIT_THRESHOLD", str(threshold))
@@ -120,7 +120,7 @@ def test_split_thresholds_preserve_all_files_and_schedule_each_once(tmp_path, mo
 
 def test_split_identifiers_resolve_to_original_directories(tmp_path, monkeypatch):
     """A1-06. Exercise unrelated direct directories and ambiguous flattenings."""
-    monkeypatch.setattr(agents, "_import_agent", lambda: SimpleNamespace)
+    monkeypatch.setattr(agents, "create_agent", lambda **kwargs: SimpleNamespace(**kwargs))
     monkeypatch.setenv("RB_AUTO_SPLIT_THRESHOLD", "2")
     rng = random.Random(106)
     expected = []

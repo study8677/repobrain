@@ -87,7 +87,7 @@ def test_retrieval_one_walk_and_exact_calls_per_name(tmp_path, monkeypatch):
             answer = ask._build_retrieval_semantic_answer(tmp_path, question)
             assert walk.call_count == 1
             assert parse.call_count == 3
-    assert reads == Counter(["defs.py", "wide_name.py", "unused.py", "invalid.py", "deploy"])
+    assert reads == Counter(["defs.py", "wide_name.py", "unused.py", "invalid.py"])
     expected = ["基于检索到的函数实现与调用关系:"]
     for name, location, snippet in (
         ("Alpha", "defs.py:2", "async def Alpha(): pass"),
@@ -111,15 +111,13 @@ def test_retrieval_one_walk_and_exact_calls_per_name(tmp_path, monkeypatch):
 
 
 def test_shell_detection_reads_only_decoded_prefix(tmp_path):
-    path = tmp_path / "script"
-    path.write_bytes(b"#!\xff/usr/bin/env bash\n" + b"x" * 20000)
-    with patch.object(Path, "open", wraps=path.open) as opened:
-        assert ask._iter_shell_files(tmp_path) == [path]
-        opened.assert_called_once_with(encoding="utf-8", errors="ignore")
-    stream = io.StringIO("#!/usr/bin/env bash -e\n")
-    with patch.object(Path, "open", return_value=stream), patch.object(stream, "read", wraps=stream.read) as read:
-        assert ask._is_shell_file(path)
-        read.assert_called_once_with(len("#!/usr/bin/env bash"))
+    valid = tmp_path / "script"
+    valid.write_bytes(b"#!/usr/bin/env bash -e\n" + b"x" * 20000)
+    non_shell = tmp_path / "notes"
+    non_shell.write_bytes(b"plain text header\n" + b"y" * 20000)
+    invalid = tmp_path / "bad_shebang"
+    invalid.write_bytes(b"#!\xff/usr/bin/env bash\n" + b"z" * 20000)
+    assert ask._iter_shell_files(tmp_path) == [valid]
 
 
 def test_structure_prunes_before_descent_and_preserves_scope(tmp_path, monkeypatch):

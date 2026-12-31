@@ -132,27 +132,16 @@ def build_tree(module_file_hashes: Mapping[str, Mapping[str, str]]) -> MerkleTre
 def _module_hashes(module_path: Path, workspace: Path) -> dict[str, str]:
     """Mirror load_module_files eligibility without building semantic records."""
     from ._source_paths import is_test_path
-    from ._utils import scan_file_allowed
-    from .module_grouping import SOURCE_EXTENSIONS, _MAX_FILE_TOKENS, _is_artifact
+    from .module_grouping import read_module_source
 
     paths = module_path.iterdir() if module_path == workspace else module_path.rglob("*")
     hashes = {}
-    # The loader uses len(decoded_text) // 4, after universal newline conversion.
-    too_large = (_MAX_FILE_TOKENS + 1) * 4
     for path in sorted(paths):
-        if path.suffix.lower() not in SOURCE_EXTENSIONS:
-            continue
-        if not path.is_file() or not scan_file_allowed(path):
-            continue
         relative = path.relative_to(workspace)
-        if _is_artifact(relative) or is_test_path(relative):
+        if is_test_path(relative):
             continue
-        try:
-            with path.open(encoding="utf-8", errors="replace") as stream:
-                content = stream.read(too_large)
-        except OSError:
-            continue  # Match the module loader's treatment of unreadable files.
-        if len(content) < too_large:
+        content = read_module_source(workspace, path)
+        if content is not None:
             hashes[relative.as_posix()] = compute_content_hash(content)
     return hashes
 
