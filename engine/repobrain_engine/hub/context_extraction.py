@@ -11,6 +11,7 @@ import ast
 import keyword
 import re
 from collections import Counter, defaultdict
+from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -231,19 +232,21 @@ def _lex(text: str, python: bool) -> tuple[list[str], list[int], dict[int, int]]
     return tokens, lines, pairs
 
 
-def _args(tokens: list[str], pairs: dict[int, int], start: int) -> list[list[str]]:
+def _arg_ranges(tokens: list[str], pairs: dict[int, int], start: int) -> Iterator[tuple[int, int]]:
     """Split outer arguments, jumping over nested calls and object literals."""
-    args = []
     pos = first = start + 1
     stop = pairs[start]
     while pos < stop:
         if tokens[pos] == ",":
-            args.append(tokens[first:pos])
+            yield first, pos
             first = pos + 1
         pos = pairs.get(pos, pos) + 1
     if first < stop:
-        args.append(tokens[first:stop])
-    return args
+        yield first, stop
+
+
+def _args(tokens: list[str], pairs: dict[int, int], start: int) -> list[list[str]]:
+    return [tokens[a:b] for a, b in _arg_ranges(tokens, pairs, start)]
 
 
 def _functions(
@@ -561,6 +564,50 @@ def _http(
     return role, f"{method} {parts.path or '/'}", parts.netloc.lower()
 
 
+def _event_options(
+    tokens: list[str], pairs: dict[int, int], start: int, body: list[str], ext: str
+) -> list[str]:
+    """Expose only complete literal unpacks to the event field checks.
+
+    Leave uncertain spreads intact so _field treats them as possible overrides.
+    A positional payload is never an options object.
+    """
+    js = ext in _JS_EXTS
+    if ext == ".py" and "*" in body:
+        spread = ["*", "*"]
+    elif js and "." in body and body[0] == "{":
+        last = pairs[start] - (2 if body[-1] == "," else 1)
+        if pairs.get(start + 1) != last:
+            return body
+        start += 1
+        spread = [".", ".", "."]
+    else:
+        return body
+
+    def static_key(pos: int) -> bool:
+        return (js and tokens[pos].isidentifier()) or bool(_literal(tokens[pos : pos + 1]))
+
+    options = []
+    expanded = False
+    for first, stop in _arg_ranges(tokens, pairs, start):
+        brace = first + len(spread)
+        if tokens[first:brace] == spread:
+            if brace >= stop or tokens[brace] != "{" or pairs.get(brace) != stop - 1:
+                return body
+            for key, end in _arg_ranges(tokens, pairs, brace):
+                if key + 2 >= end or tokens[key + 1] != ":" or not static_key(key):
+                    return body
+            expanded = True
+            options.extend(tokens[brace + 1 : stop - 1])
+        else:
+            # An accessor or computed/escaped sibling may override a spread key.
+            if js and (not static_key(first) or first + 1 < stop and tokens[first + 1] != ":"):
+                return body
+            options.extend(tokens[first:stop])
+        options.append(",")
+    return options if expanded else body
+
+
 def _event(
     name: str, receiver: str, args: list[list[str]], body: list[str]
 ) -> tuple[str, str, dict[str, str]] | None:
@@ -729,21 +776,24 @@ def _attach_owners(
             record["end"] = max(record["end"], owner[1])
 
 
-def _assignment_target(tokens: list[str], lines: list[int], eq: int, python: bool) -> str:
+def _assignment_target(
+    tokens: list[str], lines: list[int], eq: int, python_openings: dict[int, int] | None
+) -> str:
     """Find the bound name before '=' or Go ':=', skipping a Python type hint."""
     pos = eq - 1
     if tokens[pos] == ":":
         pos -= 1
-    elif python:
-        # Look for a leading "name:" without interpreting the type expression.
-        start = pos
+    elif python_openings is not None:
+        # Only cross lines inside a balanced annotation. Jump over nested
+        # metadata too, including keyword arguments containing their own '='.
+        start = eq
         while (
             start > 0
-            and lines[start - 1] == lines[eq]
+            and lines[start - 1] == lines[start]
             and tokens[start - 1] not in (";", "=")
         ):
-            start -= 1
-        if tokens[start + 1] == ":" and not keyword.iskeyword(tokens[start]):
+            start = python_openings.get(start - 1, start - 1)
+        if start < eq and tokens[start + 1] == ":" and not keyword.iskeyword(tokens[start]):
             pos = start
     return tokens[pos] if pos >= 0 and tokens[pos].isidentifier() else ""
 
@@ -758,6 +808,7 @@ def extract_relations(path: str, text: str) -> list[dict]:
         and not _CONTRACT_HINT.search(text)
     ):
         return []
+    text = text.removeprefix("\ufeff")
     tokens, lines, pairs = _lex(text, ext == ".py")
     if ext == ".proto":
         return _proto(tokens, lines, pairs)
@@ -767,6 +818,7 @@ def extract_relations(path: str, text: str) -> list[dict]:
     js_bodies = []  # Active token ranges, innermost registration last.
     js_handlers = []  # Each group starts with its route, followed by calls in its body.
     stubs = {}
+    python_openings = None
     owners = None
     prefixes = {}
     class_prefix, class_end = "", -1
@@ -774,8 +826,8 @@ def extract_relations(path: str, text: str) -> list[dict]:
     if ext in _JS_EXTS and "=>" in tokens:
         wrappers = _fetch_wrappers(tokens, lines, pairs)
     for i, name in enumerate(tokens):
-        if owners is not None and name == "=" and i:
-            target = _assignment_target(tokens, lines, i, ext == ".py")
+        if stubs and name == "=" and i:
+            target = _assignment_target(tokens, lines, i, python_openings)
             stubs.pop((owners.get(lines[i]), target), None)
         if i + 1 not in pairs or tokens[i + 1] != "(" or not name.isidentifier():
             continue
@@ -785,7 +837,9 @@ def extract_relations(path: str, text: str) -> list[dict]:
         close = pairs[i + 1]
         service = _stub_service(name, receiver)
         if service and root >= 2 and tokens[root - 1] == "=":
-            target = _assignment_target(tokens, lines, root - 1, ext == ".py")
+            if ext == ".py" and python_openings is None:
+                python_openings = {end: start for start, end in pairs.items()}
+            target = _assignment_target(tokens, lines, root - 1, python_openings)
             if target:
                 if owners is None:
                     owners = _functions(text, ext == ".py", tokens, lines, pairs)
@@ -844,7 +898,7 @@ def extract_relations(path: str, text: str) -> list[dict]:
                 details = ("server", key, "")
         elif name.lower() in _EVENTS or name.lower() == "send":
             kind = "event"
-            details = _event(name, receiver, args, body)
+            details = _event(name, receiver, args, _event_options(tokens, pairs, i + 1, body, ext))
         else:
             prefix = class_prefix if i < class_end else prefixes.get(receiver, "")
             details = _http(name, receiver, decorated, args, body, prefix, ext)

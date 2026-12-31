@@ -551,6 +551,8 @@ message Response {}"""
         ': "pb.ShippingStub"',
         ": Optional[pb.ShippingStub]",
         ": pb.ShippingStub | None",
+        ': Annotated[\n        pb.ShippingStub,\n        "tracked",\n    ]',
+        ': (\n        Annotated[pb.ShippingStub, tag(name="ship")]\n        | None\n    )',
     ],
 )
 def test_python_stub_binding_uses_constructor_and_respects_scope(annotation):
@@ -568,9 +570,47 @@ def unrelated(client):
         *_rows("api", "shipping.proto", "service Shipping { rpc Track(A) returns (B); }"),
     ]
     client, _ = records
-    assert (client["role"], client["key"], client["line"]) == ("client", "Shipping/Track", 3)
+    assert (client["role"], client["key"], client["line"]) == (
+        "client", "Shipping/Track", 3 + annotation.count("\n")
+    )
+    assert (client["symbol"], client["owner"]) == ("ship", 1)
     [link] = link_relations(records)
     assert (link["source"], link["target"], link["confidence"]) == (0, 1, "candidate")
+
+
+def test_bom_preserves_function_ownership_and_isolates_python_stubs():
+    source = """def ship():
+    client = pb.ShippingStub(channel)
+    client.Track(req)
+    requests.get('/orders')
+
+def unrelated(client):
+    client.Local(req)
+"""
+    rows = extract_relations("client.py", "\ufeff" + source)
+    assert rows == extract_relations("client.py", source)
+    assert [(row["key"], row["symbol"], row["owner"]) for row in rows] == [
+        ("Shipping/Track", "ship", 1), ("GET /orders", "ship", 1)
+    ]
+
+
+def test_multiline_annotation_invalidates_only_the_reassigned_stub():
+    source = """client = pb.ShippingStub(channel)
+other = pb.ShopStub(channel)
+client: Annotated[
+    pb.ShippingStub,
+    "tracked",
+] = replacement
+client.Local(req)
+other.GetItem(req)
+client: Optional[
+    pb.ShippingStub
+] = pb.ReturnsStub(channel)
+client.Refund(req)
+"""
+    assert [row["key"] for row in extract_relations("client.py", source)] == [
+        "Shop/GetItem", "Returns/Refund"
+    ]
 
 
 def test_python_stub_annotation_alone_never_binds_a_client():
@@ -1228,6 +1268,73 @@ def test_event_ambiguity_counts_distinguish_equal_values_in_different_fields():
     ]
     edges, _ = scoped_links(records, [2], max_hops=1)
     assert [(e["source"], e["confidence"]) for e in edges] == [(0, "matched"), (1, "ambiguous")]
+
+
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("send.py", """bus.publish("orders.new", item, namespace="orders",
+            cluster="prod", broker="blue", **{"retry": 3})"""),
+        ("send.py", """bus.publish(topic="orders.new", **{"retry": 3},
+            **{"namespace": "orders", "cluster": "prod", "broker": "blue"})"""),
+        ("send.ts", """producer.send({topic: "orders.new", ...{retry: 3},
+            namespace: "orders", cluster: "prod", broker: "blue", messages: records})"""),
+        ("send.js", """bus.publish({...{topic: "orders.new", namespace: "orders"},
+            cluster: "prod", ...{"broker": "blue"}, ...{}},)"""),
+    ],
+)
+def test_static_event_options_retain_scope_and_exclude_other_brokers(path, source):
+    records = [
+        *_rows("api", path, source),
+        *_rows("jobs", "save.py", "subscribe('orders.new', namespace='orders', cluster='prod', broker='blue')"),
+        *_rows("other", "save.py", "subscribe('orders.new', namespace='orders', cluster='prod', broker='green')"),
+    ]
+    assert records[0]["scope"] == "namespace=orders, cluster=prod, broker=blue"
+    [edge] = link_relations(records)
+    assert (edge["source"], edge["target"], edge["confidence"]) == (0, 1, "matched")
+
+
+@pytest.mark.parametrize("options", [
+    "**opts", "**{key: 3}", "**{'retry': 3, **opts}", "**{'retry': 3} | opts",
+    r"**{'br\x6fker': 'green'}",
+])
+def test_unknown_python_unpack_cannot_confirm_event_scope(options):
+    source = f"publish('orders.new', item, broker='blue', {options})"
+    [row] = extract_relations("send.py", source)
+    assert row["broker"] == "" and "scope" not in row
+
+
+@pytest.mark.parametrize("spread", [
+    "...opts", "...{[key]: 3}", "...{retry: 3, ...opts}", "...{retry: 3} || opts",
+    r"...{'br\u006fker': 'green'}", "...{get broker() { return value }}",
+    "...{retry: 3}, get broker() { return value }", "...{retry: 3}, [key]: value",
+])
+def test_unknown_js_spread_cannot_confirm_event_topic(spread):
+    source = f"producer.send({{topic: 'orders.new', broker: 'blue', {spread}}})"
+    assert extract_relations("send.js", source) == []
+
+
+@pytest.mark.parametrize(("path", "source"), [
+    ("send.py", "publish('orders.new', broker='blue', **{'broker': 'green'})"),
+    ("send.ts", "producer.send({topic: 'orders.new', ...{broker: 'blue'}, broker: 'green'})"),
+])
+def test_duplicate_unpacked_event_field_is_unknown(path, source):
+    [row] = extract_relations(path, source)
+    assert row["broker"] == "" and "scope" not in row
+
+
+def test_unpacked_event_values_preserve_unknowns_and_broker_hygiene():
+    source = "publish('orders.new', namespace='orders', **{'broker': host})"
+    [row] = extract_relations("send.py", source)
+    assert row["namespace"] == "orders" and row["broker"] == ""
+    assert row["scope"] == "namespace=orders"
+    unsafe = "producer.send({topic: 'orders.new', ...{broker: 'amqp://user:pass@broker'}})"
+    assert extract_relations("send.js", unsafe) == []
+
+
+def test_event_unpack_does_not_relax_http_extraction():
+    assert extract_relations("client.ts", "fetch('/orders', {method: 'POST', ...{retry: 3}})") == []
+    assert extract_relations("api.py", "@app.route('/orders', methods=['POST'], **{'retry': 3})") == []
 
 
 def test_combined_event_scope_preserves_broker_url_hygiene():

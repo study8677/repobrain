@@ -209,3 +209,69 @@ def test_context_index_reextracts_axios_request_default_method_from_v16(tmp_path
     rebuilt = context_index.build_context_index(tmp_path, hashes, previous)
     assert [row["key"] for row in rebuilt["records"]["client.ts"]] == ["GET /orders"]
     assert rebuilt == context_index.build_context_index(tmp_path, hashes, None)
+
+
+def test_v17_rebuilds_missing_and_stale_contracts_on_refresh_and_query(tmp_path, commit_workspace, monkeypatch):
+    sources = {
+        "client.py": "client: Annotated[\n    pb.ShippingStub, 'tracked'\n] = pb.ShippingStub(ch)\nclient.Track(req)",
+        "local.py": "client = pb.ShippingStub(ch)\nclient: Optional[\n    Local\n] = other\nclient.Local(req)",
+        "send.py": "publish('orders.new', broker='blue', **{'retry': 3})",
+        "send.ts": "producer.send({topic: 'orders.new', broker: 'blue', ...{retry: 3}})",
+        "orders.py": "\ufeffdef load_orders():\n    return requests.get('/orders')\n",
+    }
+    for path, source in sources.items():
+        atomic_write_text(tmp_path / path, source)
+    head = commit_workspace(tmp_path)
+    hashes = dict.fromkeys(sources, "unchanged")
+    stale = {
+        "local.py": [{"kind": "rpc", "role": "client", "key": "Shipping/Local", "line": 5, "end": 5}],
+        "send.py": [{"kind": "event", "role": "publisher", "key": "orders.new", "broker": "", "line": 1, "end": 1}],
+        "orders.py": [{"kind": "http", "role": "client", "key": "GET /orders", "line": 2, "end": 2}],
+    }
+    previous = {"head_sha": head, "file_hashes": hashes, "context_index": {"version": 17, "records": stale}}
+    rebuilt = context_index.build_context_index(tmp_path, hashes, previous)
+    assert rebuilt["version"] > 17
+    assert rebuilt == context_index.build_context_index(tmp_path, hashes, None)
+    rows = rebuilt["records"]
+    assert "local.py" not in rows
+    assert [row["key"] for row in rows["client.py"]] == ["Shipping/Track"]
+    for path in ("send.py", "send.ts"):
+        assert rows[path][0]["broker"] == "blue"
+    assert (rows["orders.py"][0]["symbol"], rows["orders.py"][0]["owner"]) == ("load_orders", 1)
+
+    monkeypatch.setattr(context_index, "_background", lambda root, head: (previous, True))
+    checkout = context_index.load_checkout("api", tmp_path, [])
+    assert not checkout.cached_rows
+    assert checkout.records == [dict(row, repo="api", path=p) for p in sorted(rows) for row in rows[p]]
+
+
+@pytest.mark.parametrize("terms", [[], ["load_orders"]])
+def test_bom_source_evidence_and_cached_contracts_agree(tmp_path, commit_workspace, monkeypatch, terms):
+    path = "orders.py"
+    source = "def load_orders():\n    # keep \ufeff inside\n    return requests.get('/orders')\n"
+    atomic_write_text(tmp_path / path, "\ufeff" + source)
+    head = commit_workspace(tmp_path)
+    hashes = {path: "unchanged"}
+    index = context_index.build_context_index(tmp_path, hashes, None)
+    assert index["records"][path] == context_index.extract_relations(path, source)
+    snapshot = {"head_sha": head, "file_hashes": hashes, "context_index": index}
+    monkeypatch.setattr(context_index, "_background", lambda root, head: (snapshot, True))
+    checkout = context_index.load_checkout("api", tmp_path, terms)
+    if terms:
+        assert checkout.matches[path] == source.splitlines()
+    assert checkout.lines(path) == source.splitlines()
+    checkout.verify_contracts(path)
+    checkout.reference(path, 1, 3)
+    checkout.verify()
+    atomic_write_text(tmp_path / path, source)
+    with pytest.raises(ValueError, match="Source changed"):
+        checkout.verify()
+
+
+def test_bom_context_reader_stays_consistent_with_fact_inputs(tmp_path):
+    from repobrain_engine.hub.fact_extraction import fact_prompt
+    from repobrain_engine.hub.module_grouping import FileGroup, load_module_files
+
+    atomic_write_text(tmp_path / "orders.py", "\ufeffdef load_orders():\n    return requests.get('/orders')\n")
+    group = FileGroup("orders", load_module_files(tmp_path, tmp_path))
+    assert "def load_orders():" in fact_prompt(tmp_path, group, 0)

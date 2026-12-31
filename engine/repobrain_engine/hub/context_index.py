@@ -16,7 +16,7 @@ from .storage import control_root, use_knowledge_root
 from .versions import workspace_head
 
 # Bump whenever extraction semantics change, including previously empty results.
-_INDEX_VERSION = 17
+_INDEX_VERSION = 18
 _MAX_BYTES = 2 * 1024 * 1024
 _EXTENSIONS = SOURCE_CODE_EXTS | {
     ".proto",
@@ -68,6 +68,8 @@ def read_source(root: Path, path: str) -> str | None:
     raw = file.read_bytes()
     if b"\0" in raw:
         return None
+    # Fact inputs must match module_grouping's decoded content, including a BOM.
+    # Only strip the signature when parsing contracts or displaying evidence.
     return raw.decode("utf-8", errors="replace")
 
 
@@ -213,6 +215,7 @@ class Checkout:
     changed: set[str] = field(default_factory=set)
     analysis: str = "absent"
     rejected_claims: int = 0
+    _bom_paths: set[str] = field(default_factory=set, init=False)
 
     def metadata(self) -> dict:
         base = self.snapshot.get("head_sha")
@@ -238,14 +241,30 @@ class Checkout:
             if text is None:
                 raise ValueError(f"Source unavailable or excluded: {path}")
             self.matches[path] = text.splitlines()
-        return self.matches[path]
+        return self._normalize_lines(path)
+
+    def _normalize_lines(self, path: str) -> list[str]:
+        # Search, lazy reads and fact lookups all populate matches. Strip once
+        # in place, retaining the signature for source identity checks.
+        lines = self.matches[path]
+        if lines and lines[0].startswith("\ufeff") and path not in self._bom_paths:
+            self._bom_paths.add(path)
+            lines[0] = lines[0][1:]
+        return lines
+
+    def _original_lines(self, path: str) -> list[str]:
+        lines = self.lines(path)
+        if path in self._bom_paths:
+            lines = lines.copy()
+            lines[0] = "\ufeff" + lines[0]
+        return lines
 
     def reference(self, path: str, start: int, end: int) -> str:
         """Bind a stateless location to a checkout, a commit and current file contents."""
         prefix = f"{self.name}:{path}:{start}:{end}"
         if path not in self.digests:
             self.digests[path] = hashlib.sha256(
-                "\n".join(self.lines(path)).encode()
+                "\n".join(self._original_lines(path)).encode()
             ).hexdigest()
         value = "\0".join([str(self.root), self.head, prefix, self.digests[path]])
         return prefix + ":" + hashlib.sha256(value.encode()).hexdigest()[:24]
@@ -253,7 +272,7 @@ class Checkout:
     def verify_contracts(self, path: str) -> None:
         """A cached location can select a file but cannot override current source."""
         rows = self.cached_rows.pop(path, None)
-        if rows is not None and _extract(path, "\n".join(self.lines(path))) != rows:
+        if rows is not None and _extract(path, "\n".join(self._original_lines(path))) != rows:
             raise ValueError(
                 f"Contract index disagrees with source in {path}. Refresh the checkout."
             )
@@ -262,7 +281,7 @@ class Checkout:
         if workspace_head(self.root) != self.head:
             raise ValueError("HEAD changed during query. Retry.")
         for path in self.digests:
-            lines = self.matches[path]
+            lines = self._original_lines(path)
             now = read_source(self.root, path)
             if now is None or now.splitlines() != lines:
                 raise ValueError(f"Source changed during query: {path}. Retry.")
@@ -376,6 +395,7 @@ def load_checkout(
             continue
         if path in hits:
             repo.matches[path] = text.splitlines()
+            repo._normalize_lines(path)
         if analyze:
             repo.records.extend(
                 dict(r, repo=name, path=path) for r in _extract(path, text)
