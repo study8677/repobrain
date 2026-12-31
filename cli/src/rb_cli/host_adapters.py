@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import os
-import secrets
 import stat
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,16 +42,116 @@ def _validate_path(root: Path, path: Path) -> None:
         raise ValueError(f"Path escapes the target directory: {path}")
 
 
-def _read_template(root: Path, path: Path) -> bytes:
+@dataclass(frozen=True)
+class FileSnapshot:
+    info: os.stat_result
+    data: bytes
+
+    def verify(self, root: Path, path: Path) -> None:
+        current = _snapshot(root, path)
+        if (current is None or not os.path.samestat(self.info, current.info)
+                or self.info.st_mode != current.info.st_mode or self.data != current.data):
+            raise ValueError(f"{path.name} changed during installation or removal. Retry the command.")
+
+
+def _check_size(path: Path, content: bytes) -> None:
+    if len(content) > MAX_TEMPLATE_BYTES:
+        raise ValueError(f"{path} exceeds {MAX_TEMPLATE_BYTES} bytes")
+
+
+def _snapshot(root: Path, path: Path) -> FileSnapshot | None:
     _validate_path(root, path)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    with os.fdopen(os.open(path, flags | getattr(os, "O_BINARY", 0)), "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+    try:
+        fd = os.open(path, flags | getattr(os, "O_BINARY", 0))
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"Expected a regular file at {path}")
         data = stream.read(MAX_TEMPLATE_BYTES + 1)
-    if len(data) > MAX_TEMPLATE_BYTES:
-        raise ValueError(f"{path} exceeds {MAX_TEMPLATE_BYTES} bytes")
-    return data
+    _check_size(path, data)
+    return FileSnapshot(info, data)
+
+
+def _read_template(root: Path, path: Path) -> bytes:
+    current = _snapshot(root, path)
+    if current is None:
+        raise FileNotFoundError(path)
+    return current.data
+
+
+@contextmanager
+def install_lock(root: Path) -> Iterator[None]:
+    """Serialize rb init and install-hooks without requiring the engine."""
+    root.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        import msvcrt
+
+        lock = root / ".repobrain" / "install.lock"
+        _validate_path(root, lock)
+        lock.parent.mkdir(exist_ok=True)
+        with lock.open("a+b") as stream:
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+            yield
+    else:
+        import fcntl
+
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+
+@contextmanager
+def _publish(root: Path, path: Path, original: FileSnapshot | None, *, remove: bool = False) -> Iterator[Path]:
+    """Stage on the same volume. Never overwrite an editor's concurrent save."""
+    _validate_path(root, path)
+    if original is not None:
+        original.verify(root, path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    prefix = ".rb-codex-" if path.name == "AGENTS.md" else ".rb-install-"
+    directory = Path(tempfile.mkdtemp(prefix=prefix, dir=path.parent))
+    saved = directory / path.name
+    updated = directory / f"{path.name}.new"
+    try:
+        yield updated
+        _validate_path(root, path)
+        if original is not None:
+            # Recheck the actual file removed from the live name. A check
+            # before os.replace alone still races editors that ignore locks.
+            try:
+                os.replace(path, saved)
+            except FileNotFoundError as exc:
+                raise ValueError(f"{path} changed. Retry the command.") from exc
+        try:
+            if original is not None:
+                original.verify(root, saved)
+            if not remove:
+                try:
+                    os.link(updated, path)
+                except FileExistsError as exc:
+                    raise ValueError(f"{path} changed. Retry the command.") from exc
+        except BaseException:
+            if original is not None:
+                try:
+                    os.link(saved, path)
+                except OSError as exc:
+                    raise ValueError(
+                        f"{path.name} changed or could not be restored. Original saved at {saved}."
+                    ) from exc
+                saved.unlink()
+            raise
+        if original is not None:
+            saved.unlink()
+    finally:
+        updated.unlink(missing_ok=True)
+        if not os.path.lexists(saved):
+            directory.rmdir()
 
 
 def check_host_adapters(directory: Path, *, canonical_dir: Path | None = None) -> dict[str, str]:
@@ -92,29 +194,22 @@ class TemplateChange:
     path: Path
     action: str
     content: bytes
-    root: Path | None = None
+    root: Path
+    original: FileSnapshot | None
 
     def apply(self) -> None:
         if self.action == "unchanged":
             return
         # Preserve arbitrary bytes outside the managed block, even with mixed newlines.
-        if self.root is not None:
-            _validate_path(self.root, self.path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temp = self.path.with_name(f".rb-init-{secrets.token_hex(16)}")
-        # Let the OS apply the process umask without changing it globally.
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-        fd = os.open(temp, flags, 0o644 if self.action == "created" else 0o600)
-        try:
+        with _publish(self.root, self.path, self.original) as temp:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+            fd = os.open(temp, flags, 0o644 if self.original is None else 0o600)
             with os.fdopen(fd, "wb") as stream:
                 stream.write(self.content)
                 stream.flush()
-                if self.action == "updated":
-                    os.chmod(temp, stat.S_IMODE(self.path.stat().st_mode))
+                if self.original is not None:
+                    os.chmod(temp, stat.S_IMODE(self.original.info.st_mode))
                 os.fsync(stream.fileno())
-            os.replace(temp, self.path)
-        finally:
-            temp.unlink(missing_ok=True)
 
 
 def plan_init(templates: Path, target: Path, *, force: bool) -> list[TemplateChange]:
@@ -138,10 +233,8 @@ def plan_init(templates: Path, target: Path, *, force: bool) -> list[TemplateCha
     changes = []
     for relative, template in sources.items():
         path = target / relative
-        try:
-            original = _read_template(target, path)
-        except FileNotFoundError:
-            original = None
+        snapshot = _snapshot(target, path)
+        original = snapshot.data if snapshot is not None else None
         managed = _block(template, relative) if relative.as_posix() in HOSTS else None
         content = template
         if original is not None:
@@ -157,7 +250,6 @@ def plan_init(templates: Path, target: Path, *, force: bool) -> list[TemplateCha
             elif not force or relative.parts[0] == "artifacts":
                 content = original
         action = "created" if original is None else "unchanged" if content == original else "updated"
-        if len(content) > MAX_TEMPLATE_BYTES:
-            raise ValueError(f"{path} would exceed {MAX_TEMPLATE_BYTES} bytes")
-        changes.append(TemplateChange(path, action, content, target))
+        _check_size(path, content)
+        changes.append(TemplateChange(path, action, content, target, snapshot))
     return changes

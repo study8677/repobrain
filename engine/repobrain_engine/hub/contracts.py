@@ -105,28 +105,14 @@ class ModuleClaim(BaseModel):
     @field_validator("source_files", mode="before")
     @classmethod
     def normalize_source_files(cls, value: object) -> list[str]:
-        """Normalize the source file list while preserving order.
-
-        Args:
-            value: Raw source file value.
-
-        Returns:
-            Deduplicated list of non-empty source file paths.
-        """
-        if value is None:
-            return []
+        """Reject invalid metadata before trimming and deduplicating paths."""
         if not isinstance(value, list):
-            return []
+            raise ValueError("source_files must be a list of strings.")
+        for index, item in enumerate(value):
+            if not isinstance(item, str):
+                raise ValueError(f"source_files[{index}] must be a string.")
+        return list(dict.fromkeys(path for item in value if (path := item.strip())))
 
-        seen: set[str] = set()
-        normalized: list[str] = []
-        for item in value:
-            text = str(item).strip()
-            if not text or text in seen:
-                continue
-            seen.add(text)
-            normalized.append(text)
-        return normalized
 
 
 class GroupFactsDocument(BaseModel):

@@ -28,6 +28,8 @@ from .project_scope import resolve_scope
 
 __all__ = ["_size", "query_context"]
 
+MIN_BUDGET = 512
+
 _LOCATION = tuple[str, str, int]
 # Each pattern captures a name that a line declares. They are lookaheads, so that
 # "export function name" is also read from "function".
@@ -573,8 +575,8 @@ def query_context(
     rich = schema == "context.v2"
     if cursor and not rich:
         raise ValueError("A continuation requires context.v2.")
-    if not 512 <= budget <= MAX_BUDGET:
-        raise ValueError(f"Budget must be between 512 and {MAX_BUDGET} JSON characters.")
+    if type(budget) is not int or not MIN_BUDGET <= budget <= MAX_BUDGET:
+        raise ValueError(f"Budget must be between {MIN_BUDGET} and {MAX_BUDGET} JSON characters.")
     if expand and (task or anchors or files or impact):
         raise ValueError("Use --expand separately from query terms and --impact.")
     terms = _terms(task, anchors or [], bounded_task=rich)

@@ -62,10 +62,12 @@ import tokenize
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from itertools import combinations, islice
 from pathlib import Path, PurePosixPath
+from threading import Event
 from typing import (
     Any,
     Literal,
@@ -416,6 +418,29 @@ def _store_lock(root: Path, *, read_only: bool = False) -> Iterator[bool]:
 
 
 _T = TypeVar("_T")
+_mutation_cancelled: ContextVar[Event | None] = ContextVar("mutation_cancelled", default=None)
+
+
+@contextmanager
+def cancellable_mutation(cancelled: Event) -> Iterator[None]:
+    """Share a cancellation signal with this request's worker thread."""
+    token = _mutation_cancelled.set(cancelled)
+    try:
+        yield
+    finally:
+        _mutation_cancelled.reset(token)
+
+
+def _check_cancellation(*, committing: bool = False) -> None:
+    cancelled = _mutation_cancelled.get()
+    if cancelled is None:
+        return
+    if cancelled.is_set():
+        raise LivingKnowledgeError("Request cancelled before the store update.")
+    if committing:
+        # This is the commit boundary. Finish all related writes, including
+        # mirrors and later stores in a multi-store rebaseline, as one unit.
+        _mutation_cancelled.set(None)
 
 
 def _read_snapshot(root: Path, read: Callable[[], _T]) -> _T:
@@ -434,6 +459,7 @@ def _record_operation(root: Path, dry_run: bool, operation: Callable[[], _T]) ->
     if dry_run:
         return _read_snapshot(root, operation)
     with _store_lock(root):
+        _check_cancellation()
         return operation()
 
 
@@ -490,9 +516,28 @@ _ANCHOR_INPUT_KEYS = frozenset(
 )
 
 
+def _validate_text_encoding(value: object, where: str) -> None:
+    """JSON escapes can decode to strings that cannot be written as UTF-8."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise LivingKnowledgeError(f"{where}: invalid Unicode surrogate.") from None
+        if "\x00" in value:
+            raise LivingKnowledgeError(f"{where}: contains a NUL byte.")
+    elif isinstance(value, dict):
+        for name, item in value.items():
+            _validate_text_encoding(name, f"{where} field name")
+            _validate_text_encoding(item, f"{where}.{name}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _validate_text_encoding(item, f"{where}[{index}]")
+
+
 def _require_text(value: object, field: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{field} must be a non-empty string.")
+    _validate_text_encoding(value, field)
     return value.strip()
 
 
@@ -501,6 +546,7 @@ def _optional_text(value: object, field: str) -> str:
         return ""
     if not isinstance(value, str):
         raise ValueError(f"{field} must be a string.")  # noqa: TRY004 - invalid record data
+    _validate_text_encoding(value, field)
     return value.strip()
 
 
@@ -517,6 +563,7 @@ def _str_list(values: object, field: str, *, case_insensitive: bool = False) -> 
     for item in values:
         if not isinstance(item, str):
             raise ValueError(f"{field} entries must be strings, got {type(item).__name__}.")  # noqa: TRY004 - invalid record data
+        _validate_text_encoding(item, field)
         text = item.strip()
         key = text.casefold() if case_insensitive else text
         if text and key not in seen:
@@ -1274,6 +1321,7 @@ def _validate_stored_anchor(root: Path | None, raw: object, where: str) -> Ancho
 def _validate_stored_guardrail(raw: object, where: str, *, report_unsupported: bool = False) -> Guardrail:
     if not isinstance(raw, dict):
         raise LivingKnowledgeError(f"{where}: guardrail must be an object.")
+    _validate_text_encoding(raw, where)
     if "schema_version" in raw:
         _check_version(raw["schema_version"], where)
     try:
@@ -1586,6 +1634,7 @@ def _read_store(
             items = payload.get("guardrails")
             if not isinstance(items, list):
                 raise LivingKnowledgeError(f"{store.path}: 'guardrails' must be a list.")
+            _validate_text_encoding({k: v for k, v in payload.items() if k != "guardrails"}, str(store.path))
             if version < SCHEMA_VERSION:
                 store.upgrades[1] = {**payload, "schema_version": SCHEMA_VERSION}
         except (ValueError, RecursionError) as exc:
@@ -1613,6 +1662,7 @@ def _read_store(
             payload = json.loads(line.decode("utf-8"), parse_constant=_invalid_constant)
             if not isinstance(payload, dict):
                 raise LivingKnowledgeError(f"{where}: record must be a JSON object.")
+            _validate_text_encoding(payload, where)
             version = _schema(store, payload, where)
             repaired = False
             if filename == PITFALLS_FILENAME:
@@ -1689,7 +1739,11 @@ def migrate_living_knowledge(workspace: Path | str, *, dry_run: bool = False) ->
 
 
 def _checked_content(content: str, name: str) -> str:
-    if len(content.encode("utf-8")) > MAX_STORE_BYTES:
+    try:
+        size = len(content.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise LivingKnowledgeError(f"{name}: invalid Unicode surrogate.") from None
+    if size > MAX_STORE_BYTES:
         raise LivingKnowledgeError(f"{name} exceeds MAX_STORE_BYTES={MAX_STORE_BYTES}")
     if "\x00" in content:
         raise LivingKnowledgeError(f"{name} contains a NUL byte")
@@ -1726,6 +1780,7 @@ def _save_records(root: Path, store: _Store, *, dry_run: bool = False) -> None:
         if any(item.upgrades for item in affected):
             _safe_control_path(root, "backups", directory=True)
         return
+    _check_cancellation(committing=True)
     _backup_legacy(root, affected)
     atomic_write_text(_safe_control_path(root, store.path.name), content, newline="")
     if guardrails:
@@ -2285,6 +2340,8 @@ def record_pitfall(
     explicit_globs = _str_list(scope_glob, "scope_glob") or None
     explicit_excludes = _str_list(exclude_glob, "exclude_glob")
     explicit_regex = (forbidden_regex or "").strip() or None
+    _validate_text_encoding(guardrail_message, "guardrail_message")
+    _validate_text_encoding(explicit_regex, "forbidden_regex")
     explicit_calls = _validate_calls(_str_list(forbidden_calls, "forbidden_calls"))
     for name in explicit_calls:
         _reject_secret(name, "forbidden_calls")

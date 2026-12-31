@@ -14,6 +14,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from contextlib import nullcontext
 from importlib import resources as importlib_resources
 from importlib.util import find_spec
 from pathlib import Path
@@ -29,9 +30,10 @@ from rb_cli.doctor_provider import check_provider as _check_provider
 from rb_cli.doctor_provider import (
     configuration_source,
     provider_routes,
+    validate_engine_settings,
 )
 from rb_cli.doctor_provider import load_workspace_env as _load_workspace_env
-from rb_cli.host_adapters import check_host_adapters, plan_init
+from rb_cli.host_adapters import check_host_adapters, install_lock, plan_init
 from rb_cli.reader import append_to_memory
 
 # Use a group (rich_markup_mode) so subcommands like `rb init` are not
@@ -49,6 +51,27 @@ _CONFIG_HINT: Final = (
     "configure .env (see INSTALL.md), or run /repobrain:rb-setup (Claude Code) "
     "or /rb-setup (Codex CLI)"
 )
+
+
+class _Command(typer.core.TyperCommand):
+    """Validate explicit values before path conversion or engine dispatch."""
+
+    def invoke(self, ctx: typer.Context):
+        as_json = bool(ctx.params.get("json_output") or self.name == "context" or ctx.params.get("status"))
+        for name, value in ctx.params.items():
+            if ctx.get_parameter_source(name).name != "COMMANDLINE":
+                continue
+            items = value if isinstance(value, (list, tuple)) else [value]
+            if any(isinstance(item, str) and not item.strip() for item in items):
+                label = name.replace("_", " ").capitalize()
+                _emit_cli_error(f"{label} cannot be empty or whitespace-only.", json_output=as_json, exit_code=2)
+        try:
+            return super().invoke(ctx)
+        except typer.Exit:
+            raise
+        except (OSError, RuntimeError, ValueError) as exc:
+            # Path.expanduser() and symlink loops can also raise RuntimeError.
+            _emit_cli_error(str(exc), json_output=as_json, exit_code=1)
 
 
 # ── Helpers ─────────────────────────────────────────────────────────
@@ -349,7 +372,7 @@ def _shell_quote(path: Path) -> str:
 # ── Commands ────────────────────────────────────────────────────────
 
 
-@app.command("init")
+@app.command("init", cls=_Command)
 def init_cmd(
     target_dir: str = typer.Argument(
         ...,
@@ -387,14 +410,12 @@ def init_cmd(
         _emit_cli_error("Templates directory not found. Check the CLI installation.",
                         json_output=json_output, exit_code=1)
 
-    try:
+    with nullcontext() if dry_run else install_lock(target):
         changes = plan_init(templates, target, force=force)
         actions = {c.path.relative_to(target).as_posix(): c.action for c in changes}
         if not dry_run:
             for change in changes:
                 change.apply()
-    except (OSError, ValueError) as exc:
-        _emit_cli_error(str(exc), json_output=json_output, exit_code=1)
 
     if json_output:
         typer.echo(json.dumps({"dry_run": dry_run, "files": actions}, indent=2))
@@ -455,7 +476,7 @@ def version_cmd() -> None:
 # ── Hub Commands ─────────────────────────────────────────────────────
 
 
-@app.command("ask")
+@app.command("ask", cls=_Command)
 def ask_cmd(
     question: str = typer.Argument(..., help="Question about the project."),
     workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
@@ -494,13 +515,13 @@ def _run_scoped(workspace: list[str] | None, args: list[str]) -> int:
     return _run_hub(paths[-1], *args)
 
 
-@app.command("context")
+@app.command("context", cls=_Command)
 def context_cmd(
     question: str | None = typer.Argument(None, help="Business task to look up locally; defaults to the context.v2 JSON schema."),
     workspace: list[str] | None = typer.Option(None, "--workspace", "-w", help="Repeat for independent Git roots."),
     project: str | None = typer.Option(None, "--project"),
     repo: list[str] | None = typer.Option(None, "--repo"),
-    task: str = typer.Option("", "--task", help="Business task to look up; defaults to the context.v1 JSON schema. Use either the positional question or --task, not both."),
+    task: str | None = typer.Option(None, "--task", help="Business task to look up; defaults to the context.v1 JSON schema. Use either the positional question or --task, not both."),
     anchor: list[str] | None = typer.Option(None, "--anchor", help="Literal symbol, route, event or error (repeatable)."),
     file: list[str] | None = typer.Option(None, "--file", help="Seed file, repo:path for a project (repeatable)."),
     expand: list[str] | None = typer.Option(None, "--expand", help="Expand a current evidence ref (repeatable)."),
@@ -513,7 +534,7 @@ def context_cmd(
     """Get local code evidence without a model. Positional questions default to context.v2; --task defaults to context.v1; --schema overrides either."""
     args = ["context", *_scope_args(project, repo), "--budget", str(budget)]
     if question is not None:
-        if task:
+        if task is not None:
             raise typer.BadParameter("Use either a question or --task.")
         task = question
         schema = schema or "context.v2"
@@ -521,7 +542,7 @@ def context_cmd(
         args.extend(["--schema", schema])
     if cursor is not None:
         args.append(f"--cursor={cursor}")
-    if task:
+    if task is not None:
         args.append(f"--task={task}")
     for flag, values in (("--anchor", anchor), ("--file", file), ("--expand", expand)):
         for value in values or []:
@@ -533,7 +554,7 @@ def context_cmd(
     raise typer.Exit(code=_run_scoped(workspace, args))
 
 
-@app.command("refresh")
+@app.command("refresh", cls=_Command)
 def refresh_cmd(
     workspace: list[str] | None = typer.Option(None, "--workspace", "-w", help="Repeat for independent Git roots."),
     project: str | None = typer.Option(None, "--project"),
@@ -640,7 +661,7 @@ def _print_living_diagnosis(report: dict) -> None:
                       f"legacy only={len(legacy['legacy_only'])}, structured only={len(legacy['structured_only'])}")
 
 
-@app.command("doctor")
+@app.command("doctor", cls=_Command)
 def doctor_cmd(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
     check_provider: bool = typer.Option(
@@ -651,12 +672,18 @@ def doctor_cmd(
 ) -> None:
     """Diagnose RepoBrain locally. Use --check-provider for a connectivity check."""
     workspace_path = Path(workspace).expanduser().resolve()
+    if not workspace_path.is_dir():
+        raise ValueError(f"Workspace is not a directory: {workspace_path}")
     engine_ok, engine_detail = _engine_is_available()
     _doctor_print(f"{'✓' if engine_ok else '✗'} Engine install: {engine_detail}")
     blocking = not engine_ok
 
     try:
         env_exists, values, user_applied = _load_workspace_env(workspace_path)
+        if find_spec("repobrain_engine") is not None:
+            validate_engine_settings(workspace_path)
+        else:
+            _doctor_print("⚠ Engine module unavailable. Only provider fields can be checked.")
         routes = provider_routes(values)
         source = configuration_source(env_exists, values, user_applied)
         if routes.problem:
@@ -683,6 +710,9 @@ def doctor_cmd(
     except (OSError, UnicodeError) as exc:
         _doctor_print(f"✗ .env config: unreadable ({type(exc).__name__})")
         blocking = True
+    except ValueError as exc:
+        _doctor_print(f"✗ Engine config: {_redact_cli_error(str(exc))}")
+        blocking = True
 
     try:
         knowledge_prefix, knowledge_detail = _knowledge_health(workspace_path)
@@ -696,18 +726,14 @@ def doctor_cmd(
     raise typer.Exit(code=1 if blocking else 0)
 
 
-@app.command("report")
+@app.command("report", cls=_Command)
 def report_cmd(
     message: str = typer.Argument(..., help="Report message to log."),
     workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
 ) -> None:
     """Log a report to .repobrain/memory/reports.md (no LLM needed)."""
     workspace_path = Path(workspace).expanduser().resolve()
-    try:
-        target = append_to_memory(workspace_path, "reports.md", message)
-    except ValueError as exc:
-        console.print(f"[red]Error: {exc}[/red]")
-        raise typer.Exit(code=2) from exc
+    target = append_to_memory(workspace_path, "reports.md", message)
     console.print(f"[green]Logged report to {target.relative_to(workspace_path)}[/green]")
 
 
@@ -758,7 +784,7 @@ def _mistake_matcher(draft: dict) -> str:
     return f"{draft['candidate_matcher']}: {draft['candidate_forbidden_call'] or draft['candidate_forbidden_regex']}"
 
 
-@app.command("extract-pitfalls")
+@app.command("extract-pitfalls", cls=_Command)
 def extract_pitfalls_cmd(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Git workspace root."),
     since: str | None = typer.Option(None, "--since", help="Git date, e.g. 2026-01-01 or '2 weeks ago'."),
@@ -790,7 +816,7 @@ def extract_pitfalls_cmd(
             typer.echo(f"Saved {result['written']} new draft(s) to {result['draft_file']}")
 
 
-@app.command("log-mistake")
+@app.command("log-mistake", cls=_Command)
 def log_mistake_cmd(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Git workspace root."),
     from_diff: str | None = typer.Option(None, "--from-diff", help="Use staged or working (unstaged) changes."),
@@ -819,9 +845,10 @@ def log_mistake_cmd(
             typer.echo(f"Review with rb replay-candidate --id {result['id']}")
 
 
-def _read_signal_file(path: Path) -> bytes:
+def _read_signal_file(value: str) -> bytes:
     from repobrain_engine.hub.living_knowledge import MAX_SCAN_BYTES
 
+    path = Path(value).expanduser()
     if not path.is_file():
         raise ValueError(f"Expected a regular file: {path}")
     with path.open("rb") as stream:
@@ -831,11 +858,11 @@ def _read_signal_file(path: Path) -> bytes:
     return data
 
 
-@app.command("capture-failures")
+@app.command("capture-failures", cls=_Command)
 def capture_failures_cmd(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
-    test_output: Path | None = typer.Option(None, "--test-output", help="Local test output or JUnit XML file."),
-    review_comments: Path | None = typer.Option(None, "--review-comments", help="Local review comments JSON file."),
+    test_output: str | None = typer.Option(None, "--test-output", help="Local test output or JUnit XML file."),
+    review_comments: str | None = typer.Option(None, "--review-comments", help="Local review comments JSON file."),
     source_id: str = typer.Option("", "--source-id", help="Stable test run identifier."),
     from_diff: str | None = typer.Option(None, "--from-diff", help="Link a staged or working correction."),
     from_commit: str | None = typer.Option(None, "--from-commit", help="Link a corrective SHA or HEAD."),
@@ -851,7 +878,8 @@ def capture_failures_cmd(
         if not test_output and not review_comments:
             raise ValueError("Supply --test-output or --review-comments.")
         drafts = ingest_failure_signals(
-            workspace, test_output=_read_signal_file(test_output).decode("utf-8-sig") if test_output else "",
+            workspace,
+            test_output=_read_signal_file(test_output).decode("utf-8-sig") if test_output else "",
             review_comments=_read_signal_file(review_comments).decode("utf-8-sig") if review_comments else None,
             source_id=source_id, from_diff=from_diff, from_commit=from_commit, dry_run=preview,
         )
@@ -867,11 +895,11 @@ def capture_failures_cmd(
             typer.echo(f"{draft['id']}  {draft['source_kind']}  {draft['enforcement']}")
 
 
-@app.command("replay-candidate")
+@app.command("replay-candidate", cls=_Command)
 def replay_candidate_cmd(
     incident_id: str = typer.Option(..., "--id", help="Captured corrective diff ID."),
     workspace: str = typer.Option(".", "--workspace", "-w", help="Git workspace root."),
-    clean_control: list[Path] | None = typer.Option(None, "--clean-control", help="Additional clean file (repeatable)."),
+    clean_control: list[str] | None = typer.Option(None, "--clean-control", help="Additional clean file (repeatable)."),
     json_output: bool = typer.Option(False, "--json", help="Emit replay evidence as JSON."),
 ) -> None:
     """Check original and corrected snapshots and save the replay result without approving."""
@@ -895,7 +923,7 @@ def replay_candidate_cmd(
         raise typer.Exit(code=1)
 
 
-@app.command("approve-candidate")
+@app.command("approve-candidate", cls=_Command)
 def approve_candidate_cmd(
     incident_id: str = typer.Option(..., "--id", help="Verified corrective diff ID."),
     approver: str = typer.Option(..., "--approver", help="Reviewer approving this guardrail."),
@@ -917,7 +945,7 @@ def approve_candidate_cmd(
         typer.echo(f"Blocking guardrail for {result['id']} approved by {result['approver']}")
 
 
-@app.command("install-hooks")
+@app.command("install-hooks", cls=_Command)
 def install_hooks_cmd(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Project root."),
     git: bool = typer.Option(False, "--git", help="Manage the Git pre-commit check."),
@@ -952,7 +980,7 @@ def install_hooks_cmd(
         typer.echo(f"{name}  {change['action']}  {change['path']}")
 
 
-@app.command("diagnose")
+@app.command("diagnose", cls=_Command)
 def diagnose_cmd(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
     strict: bool = typer.Option(False, "--strict", help="Exit 1 for warnings or errors."),
@@ -988,7 +1016,7 @@ def diagnose_cmd(
         raise typer.Exit(code=1)
 
 
-@app.command("rebaseline")
+@app.command("rebaseline", cls=_Command)
 def rebaseline_cmd(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
     record_id: str | None = typer.Option(None, "--id", help="Pitfall or decision identifier."),
@@ -1014,7 +1042,7 @@ def rebaseline_cmd(
                 typer.echo(f"{change['kind']} {change['id']}  {anchor['detail']}")
 
 
-@app.command("migrate")
+@app.command("migrate", cls=_Command)
 def migrate_cmd(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Validate and preview without writing."),
@@ -1030,7 +1058,7 @@ def migrate_cmd(
     typer.echo(json.dumps(result, ensure_ascii=False, indent=2))
 
 
-@app.command("log-decision")
+@app.command("log-decision", cls=_Command)
 def log_decision_cmd(
     decision: str = typer.Argument(..., help="The decision made."),
     rationale: str = typer.Argument(..., help="Why this decision was made."),
@@ -1074,19 +1102,6 @@ def log_decision_cmd(
     ),
 ) -> None:
     """Log a structured architectural decision to .repobrain/decisions.jsonl and decisions/log.md."""
-    if not decision.strip():
-        _emit_cli_error(
-            "Decision cannot be empty or whitespace-only.",
-            json_output=json_output,
-            exit_code=2,
-        )
-    if not rationale.strip():
-        _emit_cli_error(
-            "Rationale cannot be empty or whitespace-only.",
-            json_output=json_output,
-            exit_code=2,
-        )
-
     workspace_path = Path(workspace).expanduser().resolve()
     try:
         lk = _import_living_knowledge()
@@ -1139,7 +1154,7 @@ def log_decision_cmd(
     )
 
 
-@app.command("log-pitfall")
+@app.command("log-pitfall", cls=_Command)
 def log_pitfall_cmd(
     title: str = typer.Option(..., "--title", "-t", help="Short pitfall title."),
     symptom: str = typer.Option(
@@ -1219,18 +1234,6 @@ def log_pitfall_cmd(
     ),
 ) -> None:
     """Record a recurring pitfall in .repobrain/pitfalls.jsonl (executable recurrences can graduate to guardrails.json)."""
-    for label, value in (
-        ("Title", title),
-        ("Symptom", symptom),
-        ("Prevention rule", prevention_rule),
-    ):
-        if not value.strip():
-            _emit_cli_error(
-                f"{label} cannot be empty or whitespace-only.",
-                json_output=json_output,
-                exit_code=2,
-            )
-
     workspace_path = Path(workspace).expanduser().resolve()
     try:
         lk = _import_living_knowledge()
@@ -1305,7 +1308,7 @@ def log_pitfall_cmd(
         )
 
 
-@app.command("check-guardrails")
+@app.command("check-guardrails", cls=_Command)
 def check_guardrails_cmd(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
     path: list[str] | None = typer.Option(
@@ -1401,7 +1404,7 @@ def check_guardrails_cmd(
     raise typer.Exit(code=int(result["exit_code"]))
 
 
-@app.command("clean")
+@app.command("clean", cls=_Command)
 def clean_cmd(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
     force: bool = typer.Option(False, "--force", "-f", help="Force clean without prompting."),

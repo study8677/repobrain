@@ -167,40 +167,41 @@ def get_mcp_tool_help(tool_name: str) -> str:
         if manager is None:
             return "MCP integration is not initialized."
 
-        # Normalize tool name
-        search_name = tool_name
-        if not search_name.startswith(settings.MCP_TOOL_PREFIX):
-            search_name = settings.MCP_TOOL_PREFIX + search_name
-
+        prefix = settings.MCP_TOOL_PREFIX
         tools = manager.get_all_tools()
+        matches = [tool for tool in tools if tool.get_prefixed_name(prefix) == tool_name]
+        if not matches:
+            matches = [
+                tool for tool in tools
+                if tool_name in (tool.get_prefixed_name(), tool.original_name)
+            ]
+        if not matches:
+            return f"Tool not found: {tool_name}\nUse list_mcp_tools() to see available tools."
+        if len(matches) > 1:
+            names = sorted(tool.get_prefixed_name(prefix) for tool in matches)
+            return f"Ambiguous tool name: {tool_name}. Use a canonical name: {', '.join(names)}"
 
-        for tool in tools:
-            prefixed_name = tool.get_prefixed_name(settings.MCP_TOOL_PREFIX)
+        tool = matches[0]
+        prefixed_name = tool.get_prefixed_name(prefix)
+        lines = [
+            f"📖 Tool: {prefixed_name}",
+            f"   Server: {tool.server_name}",
+            f"   Original Name: {tool.original_name}",
+            "",
+            "Description:",
+            f"   {tool.description}",
+            "",
+            "Input Schema:",
+        ]
 
-            if prefixed_name == search_name or tool.original_name == tool_name:
-                lines = [
-                    f"📖 Tool: {prefixed_name}",
-                    f"   Server: {tool.server_name}",
-                    f"   Original Name: {tool.original_name}",
-                    "",
-                    "Description:",
-                    f"   {tool.description}",
-                    "",
-                    "Input Schema:",
-                ]
+        if tool.input_schema:
+            schema_str = json.dumps(tool.input_schema, indent=2)
+            for line in schema_str.split("\n"):
+                lines.append(f"   {line}")
+        else:
+            lines.append("   No schema defined")
 
-                if tool.input_schema:
-                    schema_str = json.dumps(tool.input_schema, indent=2)
-                    for line in schema_str.split("\n"):
-                        lines.append(f"   {line}")
-                else:
-                    lines.append("   No schema defined")
-
-                return "\n".join(lines)
-
-        return (
-            f"Tool not found: {tool_name}\nUse list_mcp_tools() to see available tools."
-        )
+        return "\n".join(lines)
 
     except Exception as e:
         return f"Error getting tool help: {e}"

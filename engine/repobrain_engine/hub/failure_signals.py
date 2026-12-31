@@ -14,7 +14,9 @@ from hashlib import sha256
 from io import StringIO
 from pathlib import Path, PurePosixPath
 from subprocess import TimeoutExpired
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, ValidationError
 
 from . import living_knowledge as lk
 from ._guardrail_matchers import Source
@@ -326,6 +328,101 @@ def candidate_draft(source_kind: str, source_id: str, target: str, **fields: Any
             "authority": "auto_captured", "enforcement": "advisory_only"}
 
 
+class _Draft(BaseModel):
+    id: str
+    incident_id: str
+    incident_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    source_id: str = Field(min_length=1)
+    source_kind: str
+    scope: list[str] = Field(min_length=1, max_length=1)
+    occurrence_count: int = Field(ge=1)
+    status: Literal["candidate_draft", "approved"]
+    authority: Literal["auto_captured", "human_approved"]
+    enforcement: Literal["advisory_only", "blocking"]
+
+
+class _TestFailure(_Draft):
+    runner: str
+    test_id: str = Field(min_length=1)
+    file: str
+    line: int | None
+    error_type: str
+    failure_fingerprint: str
+    # Older pytest records predate the FAILED/ERROR distinction.
+    summary_status: Literal["FAILED", "ERROR"] | None = None
+
+
+class _Review(_Draft):
+    comment_id: str = Field(min_length=1)
+    permalink: str
+    file: str
+    line: int | None
+    guidance: str
+    hunk_context: str
+    commit_sha: str
+
+
+class _Replay(BaseModel):
+    verified: bool
+    bad_hits: list[int]
+    good_hits: list[int]
+    control_hits: list[list[int]]
+    normalized_sha256: str
+    evidence: str
+
+
+class _Correction(_Draft):
+    commit: str | None
+    bad_blob: str
+    good_blob: str
+    bad_span: list[int] = Field(min_length=2, max_length=2)
+    title: str
+    prevention_rule: str
+    symptom: str
+    anchors: list[dict[str, str]]
+    changes: list[dict[str, str | int]]
+    signals: list[str]
+    specificity: int
+    confidence: int
+    kind: str
+    candidate_matcher: Literal["regex", "ast_call"]
+    candidate_forbidden_call: str | None
+    candidate_forbidden_regex: str
+    related_incidents: list[str] = Field(default_factory=list)
+    replay: _Replay | None = None
+    approver: str | None = None
+
+
+def _validate_draft(row: Row) -> None:
+    """Validate without rewriting legacy or additional fields on a duplicate."""
+    kind = row.get("source_kind")
+    if kind == "test_failure":
+        schema = _TestFailure
+    elif kind == "pr_review":
+        schema = _Review
+    elif kind in ("staged", "working", "commit"):
+        schema = _Correction
+    else:
+        raise ValueError("Missing or invalid source_kind.")
+    try:
+        draft = schema.model_validate(row, strict=True)
+    except ValidationError as exc:
+        error = exc.errors(include_input=False)[0]
+        field = ".".join(map(str, error["loc"]))
+        raise ValueError(f"Invalid draft {field}: {error['msg']}") from None
+    if draft.id != draft.incident_id or draft.id != f"incident-{draft.incident_fingerprint}":
+        raise ValueError("Inconsistent draft id.")
+    if "replay" in row and row["replay"] is None:
+        raise ValueError("Invalid draft replay.")
+    if draft.status == "approved":
+        if (not isinstance(draft, _Correction) or not draft.approver or not draft.replay
+                or not draft.replay.verified or draft.authority != "human_approved"
+                or draft.enforcement != "blocking"):
+            raise ValueError("Invalid approved draft.")
+    elif draft.authority != "auto_captured" or draft.enforcement != "advisory_only":
+        raise ValueError("Invalid candidate authority or enforcement.")
+
+
 def _read(root: Path) -> dict[str, Row]:
     rows = {}
     for number, line in enumerate(lk._control_text(root, DRAFTS_FILENAME).split("\n"), 1):
@@ -335,6 +432,7 @@ def _read(root: Path) -> dict[str, Row]:
             row = json.loads(line)
             if not isinstance(row, dict) or not isinstance(row.get("id"), str):
                 raise TypeError("Expected a draft with a string id.")
+            _validate_draft(row)
             if row["id"] in rows:
                 raise ValueError("Duplicate draft id.")
             rows[row["id"]] = row
@@ -345,8 +443,10 @@ def _read(root: Path) -> dict[str, Row]:
 
 def _write(root: Path, rows: dict[str, Row]) -> None:
     content = "".join(json.dumps(d, ensure_ascii=False, sort_keys=True) + "\n" for d in rows.values())
-    atomic_write_text(lk._safe_control_path(root, DRAFTS_FILENAME),
-                      lk._checked_content(content, DRAFTS_FILENAME), newline="")
+    content = lk._checked_content(content, DRAFTS_FILENAME)
+    path = lk._safe_control_path(root, DRAFTS_FILENAME)
+    lk._check_cancellation(committing=True)
+    atomic_write_text(path, content, newline="")
 
 
 def _capture(root: Path, drafts: list[Row], dry_run: bool,

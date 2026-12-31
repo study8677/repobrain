@@ -32,6 +32,8 @@ __all__ = [
     "incident_fingerprint", "ingest_failure_signals", "log_mistake", "verify_candidate_replay",
 ]
 
+MAX_COMMITS = 500
+
 _EXTENSIONS = SOURCE_CODE_EXTS | {".sql", ".bash", ".zsh", ".cc", ".cxx", ".mjs", ".cjs", ".mts", ".cts"}
 _FIX = re.compile(r"^(?:fix(?:es|ed)?|bug[ -]?fix|hot[ -]?fix)\b", re.IGNORECASE)
 
@@ -224,8 +226,8 @@ def extract_pitfalls(
     write_drafts: bool = False, dry_run: bool = False,
 ) -> dict[str, Any]:
     """Inspect up to limit recent non-merge commits. Never record occurrences or guardrails."""
-    if type(limit) is not int or not 1 <= limit <= 500:
-        raise ValueError("--limit must be between 1 and 500.")
+    if type(limit) is not int or not 1 <= limit <= MAX_COMMITS:
+        raise ValueError(f"--limit must be between 1 and {MAX_COMMITS}.")
     root = _workspace(workspace)
     args = ["log", "--no-merges", "--no-show-signature", "--no-notes", "-z", "--format=%H%x00%B",
             f"--max-count={limit}"]

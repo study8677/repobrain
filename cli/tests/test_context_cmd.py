@@ -190,13 +190,9 @@ def test_context_wrapper_forwards_task_as_joined_option(tmp_path):
                 "",
             ],
         )
-        assert result.exit_code == 0
-        assert run.call_args.args == (
-            tmp_path.resolve(),
-            "context",
-            "--budget",
-            "6000",
-        )
+        assert result.exit_code == 2
+        assert "empty or whitespace-only" in result.output
+        run.assert_not_called()
 
 
 def test_context_wrapper_rejects_question_and_task_together(tmp_path):
