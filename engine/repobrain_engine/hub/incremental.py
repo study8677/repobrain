@@ -213,9 +213,11 @@ def build_change_set(workspace: Path, baseline_head: str, target_head: str) -> l
         new_content = None if change_type == "deleted" else _git_blob(workspace, target_head, path)
         old_symbols, old_sig, old_imports = _semantic_summary(workspace, before_path, old_content)
         new_symbols, new_sig, new_imports = _semantic_summary(workspace, path, new_content)
+        # Paths come from Git and may contain glob characters, such as [id] in route files.
         patch_result = _run_git(
             workspace,
-            ["diff", "--no-ext-diff", "--unified=3", "-M", baseline_head, target_head, "--", before_path, path],
+            ["diff", "--no-ext-diff", "--unified=3", "-M", baseline_head, target_head, "--",
+             f":(literal){before_path}", f":(literal){path}"],
         )
         if patch_result.returncode:
             raise IncrementalRefreshError(redact_secrets(patch_result.stderr.strip()) or "Unable to read Git diff.")
