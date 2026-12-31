@@ -230,14 +230,15 @@ class MCPClientManager:
             # Create session
             session = ClientSession(read_stream, write_stream)
             await session.__aenter__()
+            connection.session = session
             await session.initialize()
 
-            connection.session = session
             connection.connected = True
 
-        except Exception as e:
-            connection.error = redact_secrets(e)
-            connection.connected = False
+        except BaseException as e:
+            await self._close_connection(connection, suppress_errors=True)
+            if isinstance(e, Exception):
+                connection.error = redact_secrets(e)
             raise
 
     async def _connect_http(self, connection: MCPServerConnection) -> None:
@@ -262,14 +263,15 @@ class MCPClientManager:
             # Create session
             session = ClientSession(read_stream, write_stream)
             await session.__aenter__()
+            connection.session = session
             await session.initialize()
 
-            connection.session = session
             connection.connected = True
 
-        except Exception as e:
-            connection.error = redact_secrets(e)
-            connection.connected = False
+        except BaseException as e:
+            await self._close_connection(connection, suppress_errors=True)
+            if isinstance(e, Exception):
+                connection.error = redact_secrets(e)
             raise
 
     async def _connect_sse(self, connection: MCPServerConnection) -> None:
@@ -460,6 +462,34 @@ Input Schema:
         except Exception as e:
             return False, redact_secrets(e)
 
+    async def _close_connection(
+        self, connection: MCPServerConnection, *, suppress_errors: bool = False
+    ) -> None:
+        """Close entered session and transport contexts in LIFO order."""
+        session = connection.session
+        client_cm = connection._client_cm
+        connection.session = None
+        connection._client_cm = None
+        connection.read_stream = None
+        connection.write_stream = None
+        connection.connected = False
+
+        first_error: Exception | None = None
+        if session is not None:
+            try:
+                await session.__aexit__(None, None, None)
+            except Exception as exc:
+                first_error = exc
+        if client_cm is not None:
+            try:
+                await client_cm.__aexit__(None, None, None)
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+
+        if first_error is not None and not suppress_errors:
+            raise first_error
+
     async def shutdown(self) -> None:
         """
         Gracefully close all MCP server connections.
@@ -469,10 +499,7 @@ Input Schema:
         # Last opened, first closed: any other order cancels the calling task.
         for name, connection in reversed(self.servers.items()):
             try:
-                if connection.session is not None:
-                    await connection.session.__aexit__(None, None, None)
-                if connection._client_cm is not None:
-                    await connection._client_cm.__aexit__(None, None, None)
+                await self._close_connection(connection)
                 _diagnostic(f"   ✓ Disconnected from {name}")
             except Exception as e:
                 _diagnostic(f"   ⚠️ Error disconnecting from {name}: {e}")
