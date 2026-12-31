@@ -143,21 +143,37 @@ def _find_function_defs(workspace: Path, identifiers: list[str]) -> list[dict[st
 
 
 def _find_call_sites(workspace: Path, func_name: str, limit: int = 12) -> list[str]:
-    """Find call sites for a function name."""
-    pattern = re.compile(rf"\b{re.escape(func_name)}\s*\(")
-    calls: list[str] = []
+    """Find real Python call sites for a function name using AST, not text matches."""
+    import ast as _ast
+
+    if limit <= 0:
+        return []
+    candidates: list[tuple[str, int, str]] = []
     for fpath in _iter_python_files(workspace):
         try:
             rel = fpath.relative_to(workspace)
-            lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
-        except (OSError, ValueError):
+            source = fpath.read_text(encoding="utf-8", errors="replace")
+            tree = _ast.parse(source)
+            lines = source.splitlines()
+        except (OSError, SyntaxError, ValueError):
             continue
-        for i, line in enumerate(lines, start=1):
-            if pattern.search(line) and not line.lstrip().startswith(("def ", "async def ")):
-                calls.append(f"{rel}:{i}: {line.strip()}")
-                if len(calls) >= limit:
-                    return calls
-    return calls
+        for node in _ast.walk(tree):
+            if not isinstance(node, _ast.Call):
+                continue
+            func = node.func
+            if isinstance(func, _ast.Name):
+                name = func.id
+            elif isinstance(func, _ast.Attribute):
+                name = func.attr
+            else:
+                continue
+            if name != func_name:
+                continue
+            start = int(getattr(node, "lineno", 1))
+            if 1 <= start <= len(lines):
+                candidates.append((str(rel), start, lines[start - 1].strip()))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return [f"{rel}:{line}: {text}" for rel, line, text in candidates[:limit]]
 
 
 def _shell_lines(data: bytes) -> tuple[list[str], list[str]]:
