@@ -158,6 +158,73 @@ ERROR tests/test_orders.py::test_get - RuntimeError: no"""
     assert (error["file"], error["line"]) == ("tests/test_orders.py", None)
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_pytest_same_node_id_preserves_call_failure_and_teardown_error(tmp_path, reverse):
+    summary = [
+        "FAILED tests/test_export.py::test_export - AssertionError: call",
+        "ERROR tests/test_export.py::test_export - RuntimeError: teardown",
+    ]
+    if reverse:
+        summary.reverse()
+    report = (
+        "____ test_export ____\n"
+        "src/export.py:42: AssertionError: call\n"
+        "____ ERROR at teardown of test_export ____\n"
+        "tests/conftest.py:9: RuntimeError: teardown\n"
+        "=== short test summary info ===\n"
+        + "\n".join(summary)
+    )
+    signals = fs.parse_test_failures(report)
+    by_error = {s["error_type"]: s for s in signals}
+    assert len(signals) == 2
+    assert set(by_error) == {"AssertionError", "RuntimeError"}
+    assert by_error["AssertionError"]["test_id"] == "tests/test_export.py::test_export"
+    assert (by_error["AssertionError"]["file"], by_error["AssertionError"]["line"]) == ("src/export.py", 42)
+    assert by_error["RuntimeError"]["test_id"] == "tests/test_export.py::test_export"
+    assert (by_error["RuntimeError"]["file"], by_error["RuntimeError"]["line"]) == ("tests/test_export.py", None)
+
+    dup_report = report + "\n" + "\n".join(summary)
+    assert len(fs.parse_test_failures(dup_report)) == 2
+    saved = fs.ingest_failure_signals(tmp_path, test_output=dup_report, dry_run=False)
+    assert len({s["id"] for s in saved}) == 2
+    path = tmp_path / ".repobrain" / fs.DRAFTS_FILENAME
+    data = path.read_bytes()
+    assert fs.ingest_failure_signals(tmp_path, test_output=report, dry_run=False) == saved
+    assert path.read_bytes() == data
+    assert [s["occurrence_count"] for s in saved] == [1, 1]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_pytest_same_node_id_and_reason_keeps_distinct_persisted_ids(tmp_path, reverse):
+    lines = [
+        "FAILED tests/test_export.py::test_export - RuntimeError: cleanup unavailable",
+        "ERROR tests/test_export.py::test_export - RuntimeError: cleanup unavailable",
+    ]
+    if reverse:
+        lines.reverse()
+    report = "=== short test summary info ===\n" + "\n".join(lines)
+    signals = fs.parse_test_failures(report)
+    assert len(signals) == 2
+    assert len({s["failure_fingerprint"] for s in signals}) == 2
+
+    dup_report = report + "\n" + "\n".join(lines)
+    saved = fs.ingest_failure_signals(tmp_path, test_output=dup_report, dry_run=False)
+    assert len({s["id"] for s in saved}) == 2
+    path = tmp_path / ".repobrain" / fs.DRAFTS_FILENAME
+    data = path.read_bytes()
+    reimported = fs.ingest_failure_signals(tmp_path, test_output=report, dry_run=False)
+    assert {s["id"] for s in reimported} == {s["id"] for s in saved}
+    assert path.read_bytes() == data
+    assert [s["occurrence_count"] for s in reimported] == [1, 1]
+
+    # Single FAILED identity remains identical to the un-salted format.
+    single_failed = fs.parse_test_failures(
+        "FAILED tests/test_export.py::test_export - RuntimeError: cleanup unavailable"
+    )[0]
+    failed_entry = next(s for s in signals if s["failure_fingerprint"] == single_failed["failure_fingerprint"])
+    assert failed_entry == single_failed
+
+
 def test_pytest_trace_ends_at_the_next_heading_or_report_section():
     long_id = "test_long[" + "x" * 80 + "]"
     report = f"""____ test_get ____

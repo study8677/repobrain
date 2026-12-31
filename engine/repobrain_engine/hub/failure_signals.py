@@ -59,7 +59,7 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def _failure(runner: str, test_id: str, details: str, *, file: str = "", line: int | None = None,
-             error: str = "") -> Row:
+             error: str = "", status: str = "") -> Row:
     locations = list(_LOCATION.finditer(details))
     if locations:
         frame = next((loc for loc in locations if not is_test_path(loc[1])), locations[0])
@@ -71,7 +71,10 @@ def _failure(runner: str, test_id: str, details: str, *, file: str = "", line: i
     test_id, error, file = _summary(test_id), _summary(error), _path(file)
     if not test_id:
         raise ValueError("Missing failing test id.")
-    fingerprint = _digest(test_id, error, file, _summary(reason))[:24]
+    digest_fields = (test_id, error, file, _summary(reason))
+    if status:
+        digest_fields = (*digest_fields, status)
+    fingerprint = _digest(*digest_fields)[:24]
     return {"source_kind": "test_failure", "runner": runner, "test_id": test_id, "file": file, "line": line,
                 "error_type": error, "failure_fingerprint": fingerprint}
 
@@ -213,8 +216,12 @@ def parse_test_failures(output: str) -> list[Row]:
             kind, file, title = "vitest", suite, label.strip().removeprefix("> ")
         else:
             kind, file = "jest", suite
-        row = _failure(kind, title, details, file=file)
-        key = (kind, title, file)
+        pytest_status = header["pytest"] or ""
+        # Keep existing single-failure FAILED fingerprints unchanged; salt ERROR
+        # so a teardown/setup error with the same node ID and reason gets its own identity.
+        status_tag = pytest_status if pytest_status == "ERROR" else ""
+        row = _failure(kind, title, details, file=file, status=status_tag)
+        key = (kind, title, file, pytest_status)
         if key not in rows or row["line"] is not None:
             rows[key] = row
     return list(rows.values())
