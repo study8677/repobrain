@@ -451,7 +451,7 @@ def test_newline_normalized_token_estimate_consistent_across_line_endings(tmp_pa
         loaded = load_module_files(pkg, tmp_path / f"small_{tag}", grouping_only=True)
         assert len(loaded) == 1
         small_tokens.append(loaded[0].raw_tokens)
-        assert loaded[0].content == fpath.read_text(encoding="utf-8", newline="")
+        assert loaded[0].content == fpath.read_bytes().decode("utf-8")
     assert len(set(small_tokens)) == 1
 
     # At the 50,000-token threshold: 50,000 * 4 = 200,000 logical chars (10,000 lines of 19 'a' + '\n').
