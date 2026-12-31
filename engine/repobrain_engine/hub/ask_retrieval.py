@@ -144,19 +144,38 @@ def _find_function_defs(workspace: Path, identifiers: list[str]) -> list[dict[st
 
 def _find_call_sites(workspace: Path, func_name: str, limit: int = 12) -> list[str]:
     """Find call sites for a function name."""
-    pattern = re.compile(rf"\b{re.escape(func_name)}\s*\(")
+    import ast as _ast
+
+    if not func_name or limit <= 0:
+        return []
     calls: list[str] = []
     for fpath in _iter_python_files(workspace):
         try:
             rel = fpath.relative_to(workspace)
-            lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
-        except (OSError, ValueError):
+            source = fpath.read_text(encoding="utf-8", errors="replace")
+            tree = _ast.parse(source)
+        except (OSError, SyntaxError, ValueError):
             continue
-        for i, line in enumerate(lines, start=1):
-            if pattern.search(line) and not line.lstrip().startswith(("def ", "async def ")):
-                calls.append(f"{rel}:{i}: {line.strip()}")
-                if len(calls) >= limit:
-                    return calls
+        lines = source.splitlines()
+        matched_lines: set[int] = set()
+        for node in _ast.walk(tree):
+            if not isinstance(node, _ast.Call):
+                continue
+            func = node.func
+            if isinstance(func, _ast.Name):
+                callee = func.id
+                lineno = int(getattr(func, "lineno", node.lineno))
+            elif isinstance(func, _ast.Attribute):
+                callee = func.attr
+                lineno = int(getattr(func, "end_lineno", None) or getattr(func, "lineno", node.lineno))
+            else:
+                continue
+            if callee == func_name and 1 <= lineno <= len(lines):
+                matched_lines.add(lineno)
+        for lineno in sorted(matched_lines):
+            calls.append(f"{rel}:{lineno}: {lines[lineno - 1].strip()}")
+            if len(calls) >= limit:
+                return calls
     return calls
 
 

@@ -1,0 +1,116 @@
+"""Offline regression tests for AST-based Python call-site retrieval (#531)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from repobrain_engine.hub.ask_retrieval import _find_call_sites
+
+
+def test_excludes_comments_docstrings_and_strings_before_applying_limit(tmp_path: Path) -> None:
+    sample = tmp_path / "pkg" / "widget.py"
+    sample.parent.mkdir(parents=True)
+    sample.write_text(
+        '''"""Example usage:
+    orbit_flux(1)
+    client.orbit_flux(2)
+    """
+
+# Example comment: orbit_flux(3)
+# Another comment: svc.orbit_flux(4)
+DOC_A = "orbit_flux(5)"
+DOC_B = 'svc.orbit_flux(6)'
+DOC_C = f"hint: orbit_flux(7)"
+DOC_D = """
+orbit_flux(8)
+"""
+
+
+def orbit_flux(val: int) -> int:
+    return val + 1
+
+
+async def async_wrapper(val: int) -> int:
+    return orbit_flux(val)
+
+
+def run_all(svc):
+    first = orbit_flux(10)
+    second = svc.orbit_flux(
+        20,
+    )
+    return first, second
+''',
+        encoding="utf-8",
+    )
+
+    # Eight example lines precede the real calls; a limit of 3 must return only real calls.
+    calls = _find_call_sites(tmp_path, "orbit_flux", limit=3)
+    rel = Path("pkg") / "widget.py"
+    assert calls == [
+        f"{rel}:21: return orbit_flux(val)",
+        f"{rel}:25: first = orbit_flux(10)",
+        f"{rel}:26: second = svc.orbit_flux(",
+    ]
+
+
+def test_recognizes_multiline_direct_and_attribute_calls_in_stable_order(tmp_path: Path) -> None:
+    mod_a = tmp_path / "a_mod.py"
+    mod_b = tmp_path / "b_mod.py"
+    mod_a.write_text(
+        """def alpha(hub):
+    val = (
+        hub
+        .spark_relay(
+            1,
+            2,
+        )
+    )
+    return (
+        spark_relay
+        (val)
+    )
+""",
+        encoding="utf-8",
+    )
+    mod_b.write_text(
+        """def beta():
+    return spark_relay(0)
+""",
+        encoding="utf-8",
+    )
+
+    calls = _find_call_sites(tmp_path, "spark_relay", limit=10)
+    assert calls == [
+        "a_mod.py:4: .spark_relay(",
+        "a_mod.py:10: spark_relay",
+        "b_mod.py:2: return spark_relay(0)",
+    ]
+
+    capped = _find_call_sites(tmp_path, "spark_relay", limit=2)
+    assert capped == [
+        "a_mod.py:4: .spark_relay(",
+        "a_mod.py:10: spark_relay",
+    ]
+
+
+def test_malformed_python_source_is_skipped_without_text_fallback(tmp_path: Path) -> None:
+    broken = tmp_path / "broken.py"
+    valid = tmp_path / "valid.py"
+    broken.write_text(
+        """def bad(
+    # quartz_pulse(1)
+    quartz_pulse(2)
+""",
+        encoding="utf-8",
+    )
+    valid.write_text(
+        """# quartz_pulse(99)
+def ok():
+    return quartz_pulse(3)
+""",
+        encoding="utf-8",
+    )
+
+    calls = _find_call_sites(tmp_path, "quartz_pulse", limit=5)
+    assert calls == ["valid.py:3: return quartz_pulse(3)"]
