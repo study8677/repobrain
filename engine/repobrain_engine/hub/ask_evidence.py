@@ -144,12 +144,11 @@ async def _evidence_reply(settings: Settings, question: str, context: str) -> An
             )
         return as_answer(response)
 
-    from agents import Agent
-    from .agents import create_model
+    from .agents import create_agent, create_model
 
     async def reply() -> AnswerResult:
         result = await _run_with_optional_stream(
-            agent=Agent(name="EvidenceReader", instructions=_INSTRUCTIONS, model=create_model(settings)),
+            agent=create_agent(name="EvidenceReader", instructions=_INSTRUCTIONS, model=create_model(settings)),
             prompt=f"Question: {question}\n\n{context}",
             max_turns=1,
             timeout=float(os.environ.get("RB_ASK_TIMEOUT_SECONDS", "240")),

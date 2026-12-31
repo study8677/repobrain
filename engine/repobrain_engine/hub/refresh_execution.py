@@ -155,8 +155,9 @@ async def generate_group(
     semaphore: asyncio.Semaphore,
 ) -> str:
     """Generate and durably write one group before callers checkpoint success."""
-    from agents import Agent, Runner
+    from agents import Runner
 
+    from .agents import create_agent
     from .group_facts import facts_enabled, validate_group_document, write_group_document
 
     async with semaphore:
@@ -176,7 +177,7 @@ async def generate_group(
 
         content = extract_document(workspace, module, group_name, group, content)
         if content.rules():
-            reviewer = Agent(name="ClaimReviewer", model=agent.model, instructions=REVIEW_INSTRUCTIONS)
+            reviewer = create_agent(name="ClaimReviewer", model=agent.model, instructions=REVIEW_INSTRUCTIONS)
             async with semaphore:
                 verdict = await _run_with_retry(
                     Runner.run,

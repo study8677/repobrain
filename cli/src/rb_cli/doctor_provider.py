@@ -18,6 +18,7 @@ from dotenv import dotenv_values
 
 _FIELDS = {
     "OPENAI_BASE_URL",
+    "OPENAI_API_BASE",
     "OPENAI_API_KEY",
     "OPENAI_MODEL",
     "RB_HOST_RUNNER",
@@ -28,11 +29,17 @@ _FIELDS = {
 
 
 def _provider_values(source: Mapping[str, str | None]) -> dict[str, str]:
-    return {
+    values = {
         key.upper(): value
         for key, value in source.items()
         if key.upper() in _FIELDS and value is not None
     }
+    # Resolve aliases per source so a process override also wins over .env.
+    if "OPENAI_API_BASE" in values:
+        alias = values.pop("OPENAI_API_BASE")
+        if not values.get("OPENAI_BASE_URL", "").strip():
+            values["OPENAI_BASE_URL"] = alias
+    return values
 
 
 def read_user_env_defaults(home: Path | None = None) -> dict[str, str]:
@@ -128,8 +135,6 @@ def provider_routes(values: dict[str, str]) -> Routes:
         refresh = "scan-only"
     elif scan not in {"0", "false", "no", "off", "n", "f"}:
         problem = "invalid RB_REFRESH_SCAN_ONLY"
-    if "api" in {ask, refresh} and not values.get("OPENAI_MODEL", "default").strip():
-        problem = "empty OPENAI_MODEL"
     return Routes(ask, refresh, problem)
 
 

@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from repobrain_engine.config import OPENAI_URL, get_settings, is_openai_endpoint
+
 from ._utils import redact_secrets
 from .agent_prompts import (
     _ARCHITECTURE_REVIEWER_INSTRUCTIONS,
@@ -33,36 +35,81 @@ if TYPE_CHECKING:
 _NO_API_KEY = "no-key-required"
 
 
+# Tool and reasoning capabilities vary even within a GPT-6 release.
+# https://developers.openai.com/api/docs/guides/latest-model/gpt-6-astra
+# https://developers.openai.com/api/docs/guides/deployment-checklist
+_CHAT_TOOLS_WITHOUT_REASONING = {"gpt-6-luna", "gpt-6-sol"}
+_REASONING_REQUIRED = {
+    "gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra",
+}
+_GPT6_MODELS = _CHAT_TOOLS_WITHOUT_REASONING | _REASONING_REQUIRED | {"gpt-6.1-terra"}
+
+
+def _use_responses(model: str, base_url: str, effort: str) -> bool:
+    """Choose a tool-capable route for the effective provider."""
+    if not is_openai_endpoint(base_url):
+        return False
+    if model in _GPT6_MODELS:
+        if effort == "minimal" or (effort == "none" and model in _REASONING_REQUIRED):
+            raise ValueError(
+                f"{model} does not support RB_REASONING_EFFORT={effort}. Use low or leave it unset."
+            )
+        # Key-only OpenAI has always used Responses, even with reasoning off.
+        return not (base_url and effort == "none" and model in _CHAT_TOOLS_WITHOUT_REASONING)
+    return not base_url
+
+
 def create_model(settings: Settings) -> Model | HostRunnerModel:
-    """Bind credentials and endpoint to this operation, including on failover."""
+    """Bind the endpoint, credentials and request options together, including on failover."""
     from repobrain_engine.hub._providers import current_provider_override
 
     override = current_provider_override()
-    if override is not None or settings.OPENAI_BASE_URL:
-        from agents.extensions.models.litellm_model import LitellmModel
+    base_url = override.base_url if override else settings.OPENAI_BASE_URL
+    name = override.model if override else settings.OPENAI_MODEL
+    key = override.api_key if override else settings.OPENAI_API_KEY
+    effort = getattr(settings, "RB_REASONING_EFFORT", "")
 
-        custom_base_url = override.base_url if override else settings.OPENAI_BASE_URL
-        api_key = (override.api_key if override else settings.OPENAI_API_KEY) or None
-        if api_key is None and custom_base_url:
-            # The OpenAI client refuses to send a request without a key, so a
-            # blank key ("Leave blank if not required") failed with "Missing
-            # credentials" before reaching a keyless server such as Ollama or
-            # vLLM. Such servers ignore the value; one that needs a key still
-            # rejects the request.
-            api_key = _NO_API_KEY
+    if is_openai_endpoint(base_url) and key:
+        name = name.removeprefix("openai/")
+        if "/" in name:
+            raise ValueError("Set OPENAI_BASE_URL to the provider's endpoint for a provider-qualified model.")
 
-        return LitellmModel(
-            model=f"openai/{override.model if override else settings.OPENAI_MODEL}",
-            base_url=custom_base_url or "https://api.openai.com/v1",
-            api_key=api_key,
-        )
-
-    if settings.OPENAI_API_KEY:
+    if key and _use_responses(name, base_url, effort):
         from agents import OpenAIResponsesModel
         from openai import AsyncOpenAI
+        from openai.types.shared import Reasoning
 
-        client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY, base_url="https://api.openai.com/v1")
-        return OpenAIResponsesModel(model=settings.OPENAI_MODEL, openai_client=client)
+        client = AsyncOpenAI(api_key=key, base_url=OPENAI_URL)
+        model = OpenAIResponsesModel(model=name, openai_client=client)
+        model.rb_model_settings = {
+            "store": False,
+            "reasoning": Reasoning(effort=effort) if effort else None,
+        }
+        return model
+
+    if override is not None or base_url:
+        from agents.extensions.models.litellm_model import LitellmModel
+
+        # Keyless compatible servers ignore the placeholder required by the SDK.
+        model = LitellmModel(
+            model=f"openai/{name}",
+            base_url=base_url or OPENAI_URL,
+            api_key=key or (_NO_API_KEY if base_url else None),
+        )
+        if is_openai_endpoint(base_url):
+            # LiteLLM passes store through extra_args, including on automatic redirects.
+            extra_args = {"store": False}
+        else:
+            # LiteLLM otherwise rewrites tool requests with active reasoning to
+            # /responses based on the model name, even on third-party gateways.
+            extra_args = {"_skip_responses_api_bridge": True}
+            if effort:
+                extra_args["allowed_openai_params"] = ["reasoning_effort"]
+        model.rb_model_settings = {
+            "extra_args": extra_args,
+            "extra_body": {"reasoning_effort": effort} if effort else None,
+        }
+        return model
 
     # No API key configured — drive a local headless CLI if requested.
     from repobrain_engine.hub.host_runner import (
@@ -90,33 +137,21 @@ def create_model(settings: Settings) -> Model | HostRunnerModel:
     )
 
 
-def _import_agent():
-    """Import Agent class with a helpful error message."""
+def create_agent(*, model, **kwargs):
+    """Give each agent its own SDK settings from the model bound to this request."""
     try:
-        from agents import Agent
-        return Agent
+        from agents import Agent, ModelSettings
     except ImportError:
         raise ImportError(
             "OpenAI Agent SDK not found. Install: pip install repobrain-engine"
         ) from None
 
-
-def _get_model_settings_kwargs() -> dict:
-    """Build Agent kwargs carrying model_settings from RB_REASONING_EFFORT.
-
-    ``extra_body`` is the SDK escape hatch for request body fields that are
-    not first-class ``Agent`` constructor arguments.
-    Common values: low, medium, high (for o1/o3 models)
-    Returns empty dict if env var is not set (for SDK compatibility).
-    """
-    import os
-
-    from agents import ModelSettings
-
-    effort = os.environ.get("RB_REASONING_EFFORT", "").strip()
-    if effort:
-        return {"model_settings": ModelSettings(extra_body={"reasoning_effort": effort})}
-    return {}
+    options = getattr(model, "rb_model_settings", None)
+    if options is not None:
+        kwargs["model_settings"] = ModelSettings(**options)
+    elif isinstance(model, str) and (effort := get_settings().RB_REASONING_EFFORT):
+        kwargs["model_settings"] = ModelSettings(extra_body={"reasoning_effort": effort})
+    return Agent(model=model, **kwargs)
 
 
 def build_refresh_swarm(model: str):
@@ -130,29 +165,24 @@ def build_refresh_swarm(model: str):
     Returns:
         The entry-point Agent (ScanAnalyst). Pass it to Runner.run().
     """
-    Agent = _import_agent()
-
-    convention_writer = Agent(
+    convention_writer = create_agent(
         name="ConventionWriter",
         instructions=_CONVENTION_WRITER_INSTRUCTIONS,
         model=model,
-        **_get_model_settings_kwargs(),
     )
 
-    architecture_reviewer = Agent(
+    architecture_reviewer = create_agent(
         name="ArchitectureReviewer",
         instructions=_ARCHITECTURE_REVIEWER_INSTRUCTIONS,
         model=model,
         handoffs=[convention_writer],
-        **_get_model_settings_kwargs(),
     )
 
-    scan_analyst = Agent(
+    scan_analyst = create_agent(
         name="ScanAnalyst",
         instructions=_SCAN_ANALYST_INSTRUCTIONS,
         model=model,
         handoffs=[architecture_reviewer],
-        **_get_model_settings_kwargs(),
     )
 
     return scan_analyst
@@ -172,12 +202,10 @@ def build_single_turn_convention_agent(model):
     Returns:
         A single Agent that emits the conventions Markdown in one turn.
     """
-    Agent = _import_agent()
-    return Agent(
+    return create_agent(
         name="ConventionWriterSingleTurn",
         instructions=_SINGLE_TURN_CONVENTION_INSTRUCTIONS,
         model=model,
-        **_get_model_settings_kwargs(),
     )
 
 
@@ -267,8 +295,6 @@ def build_refresh_module_swarm(
         List of (module_name, Agent) tuples. Run each agent with
         Runner.run() to trigger self-learning.
     """
-    Agent = _import_agent()
-
     from repobrain_engine.hub.ask_tools import (
         create_ask_tools,
         create_write_tools,
@@ -297,12 +323,11 @@ def build_refresh_module_swarm(
             structure=structure,
         )
 
-        agent = Agent(
+        agent = create_agent(
             name=f"RefreshModule_{mod}",
             instructions=instructions,
             model=model,
             tools=_wrap_tools(all_tools),
-            **_get_model_settings_kwargs(),
         )
         agents_list.append((mod, agent))
 
@@ -333,9 +358,6 @@ def build_refresh_module_swarm_v2(
         List of ``(module_name, group_entries)`` tuples where each
         ``group_entries`` item is ``(group_name, FileGroup, Agent)``.
     """
-    Agent = _import_agent()
-
-    from repobrain_engine.config import get_settings
     from repobrain_engine.hub.module_grouping import (
         format_group_context,
         group_files,
@@ -380,11 +402,10 @@ def build_refresh_module_swarm_v2(
                     token_count=group.total_tokens,
                     file_context=redact_secrets(format_group_context(group)),
                 )
-            agent = Agent(
+            agent = create_agent(
                 name=f"RefreshModule_{mod}_sub{i}_{group.name}",
                 instructions=instructions,
                 model=model,
-                **_get_model_settings_kwargs(),
             )
             group_entries.append((group.name, group, agent))
 
@@ -403,8 +424,6 @@ def build_refresh_git_agent(model: str, workspace: Path):
     Returns:
         The GitAgent. Run with Runner.run() to trigger self-learning.
     """
-    Agent = _import_agent()
-
     from repobrain_engine.hub.ask_tools import (
         create_git_tools,
         create_git_write_tools,
@@ -418,12 +437,11 @@ def build_refresh_git_agent(model: str, workspace: Path):
 
     instructions = _REFRESH_GIT_INSTRUCTIONS.format(git_data=git_data)
 
-    return Agent(
+    return create_agent(
         name="RefreshGitAgent",
         instructions=instructions,
         model=model,
         tools=_wrap_tools(all_tools),
-        **_get_model_settings_kwargs(),
     )
 
 
@@ -466,17 +484,14 @@ def build_ask_swarm(
     Returns:
         The entry-point Agent (Router). Pass it to Runner.run().
     """
-    Agent = _import_agent()
-
     if workspace is None:
-        return Agent(
+        return create_agent(
             name="AskAgent",
             instructions=(
                 "Answer the user's question about the project based on "
                 "the provided context.  Be concise and cite file paths."
             ),
             model=model,
-            **_get_model_settings_kwargs(),
         )
 
     from repobrain_engine.hub.ask_tools import (
@@ -516,7 +531,7 @@ def build_ask_swarm(
         mod_tools.update(shared_skill_tools)
         wrapped = _wrap_tools(mod_tools)
 
-        agent = Agent(
+        agent = create_agent(
             name=f"Module_{mod}",
             instructions=_MODULE_AGENT_INSTRUCTIONS_TEMPLATE.format(
                 module=mod,
@@ -525,7 +540,6 @@ def build_ask_swarm(
             ),
             model=model,
             tools=wrapped + wrapped_mcp,
-            **_get_model_settings_kwargs(),
         )
         workers.append(agent)
 
@@ -539,18 +553,17 @@ def build_ask_swarm(
     if "git_file_history" in ask_tools:
         git_all_tools["git_file_history"] = ask_tools["git_file_history"]
 
-    git_agent = Agent(
+    git_agent = create_agent(
         name="GitAgent",
         instructions=_GIT_AGENT_INSTRUCTIONS.format(knowledge=git_knowledge),
         model=model,
         tools=_wrap_tools(git_all_tools) + wrapped_mcp,
-        **_get_model_settings_kwargs(),
     )
     workers.append(git_agent)
 
     # Build full-project fallback worker
     structure = inventory.note("structure.md") or "(No saved map. Inspect current source.)"
-    full_worker = Agent(
+    full_worker = create_agent(
         name="Module_full_project",
         instructions=_MODULE_AGENT_INSTRUCTIONS_TEMPLATE.format(
             module="entire project",
@@ -559,19 +572,17 @@ def build_ask_swarm(
         ),
         model=model,
         tools=_wrap_tools(ask_tools) + wrapped_mcp,
-        **_get_model_settings_kwargs(),
     )
     workers.append(full_worker)
 
     router_instructions = _router_instructions(
         [worker.name for worker in workers], inventory, structure, skill_docs, mcp_capability_note,
     )
-    router = Agent(
+    router = create_agent(
         name="Router",
         instructions=router_instructions,
         model=model,
         handoffs=workers,
-        **_get_model_settings_kwargs(),
     )
 
     # Star topology: workers hand off back to Router only.
