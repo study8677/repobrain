@@ -345,3 +345,42 @@ def test_engine_path_errors_are_json(command, args, invalid, capsys):
     captured = capsys.readouterr()
     assert failure.value.code and not captured.out and "Traceback" not in captured.err
     assert json.loads(captured.err)["error"]
+
+
+@pytest.mark.parametrize("history", [
+    "{}", "null", "[]", "[null]", "[", '[{"id":"baseline"}]',
+    '[{"id":"baseline","content":"old","evidence_files":[null]}]',
+    '[{"id":"baseline","content":"different","evidence_files":[]}]',
+])
+def test_broken_convention_history_preserves_both_files_and_does_not_checkpoint(tmp_path, history):
+    from repobrain_engine.hub.contracts import ChangeRecord
+    from repobrain_engine.hub.incremental_artifacts import IncrementalExecutionError, update_related_artifacts
+
+    root = tmp_path / ".repobrain"
+    markdown = root / "conventions.md"
+    entries = root / "convention_entries.json"
+    atomic_write_text(markdown, "# Old\n\nDo not round totals.\n")
+    atomic_write_text(entries, history)
+    before = markdown.read_bytes(), entries.read_bytes()
+    change = ChangeRecord(change_type="modified", path="package.json")
+    with pytest.raises(IncrementalExecutionError, match="convention_entries.json"):
+        update_related_artifacts(tmp_path, {}, [change], ["conventions"])
+    assert (markdown.read_bytes(), entries.read_bytes()) == before
+    assert not (root / "artifact_progress.json").exists()
+
+
+def test_incremental_conventions_bootstrap_and_valid_history(tmp_path):
+    from repobrain_engine.hub.contracts import ChangeRecord
+    from repobrain_engine.hub.incremental_artifacts import update_related_artifacts
+
+    root = tmp_path / ".repobrain"
+    markdown = root / "conventions.md"
+    atomic_write_text(markdown, "# Old\n\nDo not round totals.\n")
+    for path in ("package.json", "pyproject.toml"):
+        (root / "artifact_progress.json").unlink(missing_ok=True)
+        change = ChangeRecord(change_type="modified", path=path)
+        update_related_artifacts(tmp_path, {}, [change], ["conventions"])
+        assert "conventions" in json.loads((root / "artifact_progress.json").read_bytes())["completed"]
+    text = markdown.read_text(encoding="utf-8")
+    assert "Do not round totals." in text and "package.json" in text and "pyproject.toml" in text
+    assert len(json.loads((root / "convention_entries.json").read_bytes())) == 3

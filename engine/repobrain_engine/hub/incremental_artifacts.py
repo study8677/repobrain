@@ -312,17 +312,49 @@ def _patch_knowledge_graph(
 def _append_convention_change_entry(root: Path, changes: list[ChangeRecord]) -> None:
     """Record only convention-relevant committed changes without rewriting old entries."""
     path = root / "convention_entries.json"
+    markdown = root / "conventions.md"
+
+    def render(rows: list[dict]) -> str:
+        lines = ["# Project Conventions", ""]
+        for row in rows:
+            if content := row["content"].strip():
+                lines.extend((content, ""))
+        return "\n".join(lines)
+
     try:
-        entries = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(entries, list):
-            entries = []
-    except (OSError, ValueError, TypeError):
-        baseline = ""
+        previous = markdown.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        previous = ""
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        entries = [{"id": "baseline", "content": previous, "evidence_files": []}]
+    else:
         try:
-            baseline = (root / "conventions.md").read_text(encoding="utf-8")
-        except OSError:
-            pass
-        entries = [{"id": "baseline", "content": baseline, "evidence_files": []}]
+            entries = json.loads(raw)
+            if not isinstance(entries, list) or not entries:
+                raise ValueError("expected a non-empty list")
+            seen = set()
+            for index, entry in enumerate(entries):
+                if (not isinstance(entry, dict)
+                        or not isinstance(entry.get("id"), str) or not entry["id"].strip()
+                        or entry["id"] in seen
+                        or not isinstance(entry.get("content"), str)
+                        or not isinstance(entry.get("evidence_files"), list)
+                        or not all(isinstance(item, str) and item.strip() for item in entry["evidence_files"])):
+                    raise ValueError(f"invalid or duplicate entry at index {index}")
+                seen.add(entry["id"])
+            json.dumps(entries, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            # Refuse stale metadata left by a full rebuild or a manual edit.
+            if previous.strip() and previous.strip() not in (
+                render(entries).strip(), entries[0]["content"].strip()
+            ):
+                raise ValueError("history does not match conventions.md")
+        except (ValueError, RecursionError) as exc:
+            raise IncrementalExecutionError(
+                f"Invalid {path}: {exc}. Restore convention_entries.json or move it "
+                "aside to rebuild from the existing conventions.md."
+            ) from exc
     relevant = sorted({change.path for change in changes})
     entry_id = "commit:" + hashlib.sha256("\n".join(relevant).encode("utf-8")).hexdigest()[:12]
     entries = [entry for entry in entries if entry.get("id") != entry_id]
@@ -334,10 +366,4 @@ def _append_convention_change_entry(root: Path, changes: list[ChangeRecord]) -> 
         }
     )
     atomic_write_json(path, entries)
-    rendered = ["# Project Conventions", ""]
-    for entry in entries:
-        content = str(entry.get("content", "")).strip()
-        if content:
-            rendered.append(content)
-            rendered.append("")
-    atomic_write_text(root / "conventions.md", "\n".join(rendered))
+    atomic_write_text(markdown, render(entries))
