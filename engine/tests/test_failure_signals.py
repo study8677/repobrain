@@ -55,6 +55,128 @@ FAILED tests/test_app.py::test_a[2] - TypeError: invalid"""
     assert not fs.parse_test_failures("1 passed, 1 skipped, 1 xfailed")
 
 
+@pytest.mark.parametrize("trace", [True, False])
+@pytest.mark.parametrize("ids", [
+    ("test_title[Budget - Q1]", "test_title[Budget - Q2]"),
+    ("TestReport::test_title[Budget - Q1]", "TestReport::test_title[Budget - Q2]"),
+    ("test_title[x[0] - y]", "test_title[x[0] - z]"),
+])
+def test_pytest_ids_keep_separators_in_parameters(tmp_path, ids, trace):
+    reason = "AssertionError: assert [1] - [2] == [3]"
+    report = "\n".join(
+        [f"____ {name.replace('::', '.')} ____\nsrc/title.py:{line}: AssertionError"
+         for line, name in enumerate(ids, 5) if trace]
+        + ["=========== short test summary info ==========="]
+        + [f"FAILED tests/test_title.py::{name} - {reason}" for name in ids])
+    signals = fs.parse_test_failures(report)
+    assert [s["test_id"] for s in signals] == [f"tests/test_title.py::{name}" for name in ids]
+    assert [s["line"] for s in signals] == ([5, 6] if trace else [None, None])
+    assert {s["error_type"] for s in signals} == {"AssertionError"}
+
+    saved = fs.ingest_failure_signals(tmp_path, test_output=report, dry_run=False)
+    assert len({s["id"] for s in saved}) == 2
+    path = tmp_path / ".repobrain" / fs.DRAFTS_FILENAME
+    data = path.read_bytes()
+    assert fs.ingest_failure_signals(tmp_path, test_output=report, dry_run=False) == saved
+    assert path.read_bytes() == data
+    assert [s["occurrence_count"] for s in saved] == [1, 1]
+
+
+@pytest.mark.parametrize("name", ["test_title[a]", "test_title[[]", "test_title[]]", "test_title[]"])
+def test_pytest_reason_with_brackets_is_not_part_of_the_id(name):
+    signal, = fs.parse_test_failures(f"FAILED tests/test_a.py::{name} - assert [1] - x[0] - y")
+    assert signal["test_id"] == f"tests/test_a.py::{name}"
+
+
+def test_pytest_heading_settles_an_ambiguous_id():
+    line = "FAILED tests/test_a.py::test_title[a] - b] - ValueError: no"
+    assert fs.parse_test_failures(line)[0]["test_id"] == "tests/test_a.py::test_title[a]"
+    signal, = fs.parse_test_failures("____ test_title[a] - b] ____\napp.py:4: ValueError\n" + line)
+    assert (signal["test_id"], signal["line"]) == ("tests/test_a.py::test_title[a] - b]", 4)
+
+
+SAME_NAME = """=================== FAILURES ===================
+___________________ test_get ___________________
+
+    def test_get():
+>       fetch()
+
+{a}:5:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+src/users.py:11: ValueError
+___________________ test_get ___________________
+
+    def test_get():
+>       load()
+
+{b}:7:
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+src/orders.py:22: ValueError
+=========== short test summary info ===========
+FAILED tests/test_users.py::test_get - ValueError: no
+FAILED tests/test_orders.py::test_get - ValueError: no"""
+
+
+@pytest.mark.parametrize(("a", "b", "expected"), [
+    ("tests/test_users.py", "tests/test_orders.py", [("src/users.py", 11), ("src/orders.py", 22)]),
+    ("tests/test_orders.py", "tests/test_users.py", [("src/orders.py", 22), ("src/users.py", 11)]),
+    # Nothing shows the module, so neither test gets a source location.
+    ("helpers.py", "helpers.py", [("tests/test_users.py", None), ("tests/test_orders.py", None)]),
+    ("tests/test_users.py", "helpers.py", [("src/users.py", 11), ("tests/test_orders.py", None)]),
+])
+def test_pytest_same_name_in_two_modules(a, b, expected):
+    signals = fs.parse_test_failures(SAME_NAME.format(a=a, b=b))
+    assert [s["test_id"] for s in signals] == ["tests/test_users.py::test_get", "tests/test_orders.py::test_get"]
+    assert [(s["file"], s["line"]) for s in signals] == expected
+
+
+def test_pytest_same_name_in_two_modules_with_windows_paths():
+    report = SAME_NAME.format(a="tests/test_users.py", b="tests/test_orders.py").replace("/", "\\")
+    signals = fs.parse_test_failures(report)
+    assert [s["test_id"] for s in signals] == ["tests\\test_users.py::test_get", "tests\\test_orders.py::test_get"]
+    assert [(s["file"], s["line"]) for s in signals] == [("src/users.py", 11), ("src/orders.py", 22)]
+
+
+def test_pytest_trace_naming_both_modules_is_ambiguous():
+    report = SAME_NAME.format(a="tests/test_users.py", b="tests/test_orders.py").replace(
+        "src/orders.py:22", "tests/test_users.py:22")
+    users, orders = fs.parse_test_failures(report)
+    assert (users["file"], users["line"]) == ("src/users.py", 11)
+    assert (orders["file"], orders["line"]) == ("tests/test_orders.py", None)
+
+
+def test_pytest_setup_error_does_not_take_the_trace_of_a_failure():
+    report = """____ ERROR at setup of test_get ____
+tests/conftest.py:3: RuntimeError
+____ test_get ____
+src/users.py:11: ValueError
+=== short test summary info ===
+FAILED tests/test_users.py::test_get - ValueError: no
+ERROR tests/test_orders.py::test_get - RuntimeError: no"""
+    failed, error = fs.parse_test_failures(report)
+    assert (failed["file"], failed["line"]) == ("src/users.py", 11)
+    assert (error["file"], error["line"]) == ("tests/test_orders.py", None)
+
+
+def test_pytest_trace_ends_at_the_next_heading_or_report_section():
+    long_id = "test_long[" + "x" * 80 + "]"
+    report = f"""____ test_get ____
+tests/test_users.py:4: AssertionError
+_ {long_id} _
+src/long.py:9: ValueError
+____ test_ip[::1] ____
+tests/test_users.py:8: AssertionError
+=== warnings summary ===
+  src/legacy.py:30: DeprecationWarning: old
+=== short test summary info ===
+FAILED tests/test_users.py::test_get - assert 0
+FAILED tests/test_users.py::{long_id} - ValueError: no
+FAILED tests/test_users.py::test_ip[::1] - assert 0"""
+    signals = fs.parse_test_failures(report)
+    assert [(s["file"], s["line"]) for s in signals] == [
+        ("tests/test_users.py", 4), ("src/long.py", 9), ("tests/test_users.py", 8)]
+
+
 def test_junit_failures_and_errors_ignore_skips_and_system_out():
     xml = """<testsuites xmlns="urn:test"><testsuite>
     <testcase name="pass"/><testcase name="skip"><skipped/></testcase>

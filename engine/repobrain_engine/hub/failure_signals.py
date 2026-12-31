@@ -111,14 +111,78 @@ _HEADER = re.compile(
 )
 
 
+# Long titles leave a single underscore on each side. "_ _ _" separates frames inside one trace.
+_TRACE_HEADING = re.compile(r"(?m)^_+ (?!_ )(.+?) _+$")
+_REPORT_SECTION = re.compile(r"(?m)^={3,} \S")
+_PYTEST_FRAME = re.compile(r"(?m)^(\S+\.py):\d+:")
+_PYTEST_PHASE = re.compile(r"^ERROR at (?:setup|teardown) of ")
+
+
+def _pytest_module(test_id: str) -> str:
+    """The test file with "/", as pytest prints backslashes on Windows."""
+    return test_id.partition("::")[0].replace("\\", "/")
+
+
+def _pytest_name(test_id: str) -> str:
+    """The name in a traceback heading: the node ID without its file. Parameters stay as written."""
+    name, bracket, params = test_id.partition("::")[2].partition("[")
+    return name.replace("::", ".") + bracket + params
+
+
+def _pytest_id(title: str, names: set[str]) -> str:
+    """Split the node ID from the reason. Both can contain " - " and brackets."""
+    plain = title.partition(" - ")[0]
+    file, _, test = plain.partition("::")
+    start = plain.find("[", len(file))
+    if start < 0:
+        return plain
+    ends = [m.end() for m in re.finditer(r"\](?= - |$)", title) if m.end() > start]
+    # A heading states the exact name.
+    prefix = test.partition("[")[0].replace("::", ".")
+    longest = max(map(len, names), default=0) - len(prefix)
+    known = [end for end in ends if end - start <= longest and prefix + title[start:end] in names]
+    if known:
+        return title[:known[-1]]
+    # Without one, prefer the end that closes every bracket of the ID.
+    depth, boundaries = 0, set(ends)
+    for bracket in re.finditer(r"[\[\]]", title[start:]):
+        depth += 1 if bracket[0] == "[" else -1
+        if depth <= 0 and start + bracket.end() in boundaries:
+            return title[:start + bracket.end()]
+    return title[:ends[0]] if ends else plain
+
+
+def _traces_by_module(traces: list[str], files: set[str]) -> Row:
+    """Link traces under one heading to test modules. Leave out a trace that doesn't show whose it is."""
+    if len(traces) == len(files) == 1:
+        return dict(zip(files, traces))
+    owned = {}
+    for trace in traces:
+        named = files.intersection(name.replace("\\", "/") for name in _PYTEST_FRAME.findall(trace))
+        if len(named) == 1:
+            owned[named.pop()] = trace
+    return owned
+
+
 def parse_test_failures(output: str) -> list[Row]:
     """Parse local pytest summaries, Jest/Vitest, Go, Cargo or JUnit output."""
     text = _ANSI.sub("", _bounded(output)).replace("\r", "")
     if text.lstrip().startswith("<"):
         return parse_junit_xml(text)
-    parts = re.split(r"(?m)^_{3,} (.+?) _{3,}$", text)
-    sections = dict(zip(parts[1::2], parts[2::2]))
+    parts = _TRACE_HEADING.split(text)
+    sections: dict[str, list[str]] = {}
+    for name, body in zip(parts[1::2], parts[2::2]):
+        sections.setdefault(name, []).append(_REPORT_SECTION.split(body, maxsplit=1)[0])
+    names = {_PYTEST_PHASE.sub("", name) for name in sections}
     headers = list(_HEADER.finditer(text))
+    pytest_ids = {i: _pytest_id(header["title"].strip(), names)
+                  for i, header in enumerate(headers) if header["pytest"]}
+    files: dict[str, set[str]] = {}
+    for i, test_id in pytest_ids.items():
+        if headers[i]["pytest"] == "FAILED":
+            files.setdefault(_pytest_name(test_id), set()).add(_pytest_module(test_id))
+    traces = {name: _traces_by_module(sections[name], modules)
+              for name, modules in files.items() if name in sections}
     rows = {}
     suite = ""
     for i, header in enumerate(headers):
@@ -127,12 +191,15 @@ def parse_test_failures(output: str) -> list[Row]:
         file = ""
         if header["pytest"]:
             kind = "pytest"
-            title, _, reason = title.partition(" - ")
-            file, _, test = title.partition("::")
-            trace = sections.get(test.replace("::", "."), "")
+            reason = title[len(pytest_ids[i]):].removeprefix(" - ")
+            title = pytest_ids[i]
+            file = _pytest_module(title)
+            # An ERROR is a setup or teardown failure. The trace under the plain name isn't its own.
+            trace = (traces.get(_pytest_name(title), {}).get(file, "")
+                     if header["pytest"] == "FAILED" else "")
             if not trace and i == 0 and not sections and len(headers) == 1:
                 trace = text[:header.start()]
-            details = reason + "\n" + trace.partition("=== short test summary")[0]
+            details = reason + "\n" + trace
         elif header["go"]:
             kind = "go"
             title = title.split()[0]
