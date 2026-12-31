@@ -494,19 +494,34 @@ def _collect(
     if matches:
         result.claims = add_claims(checkouts, matches, items, covered)
         add_test_locations(checkouts, items)
-    seen = set()
-    for _, (repo, path, line) in hits:
-        span = [(repo, path, n) for n in range(line, line + 3)]
-        if span[0] in covered or (words and any(position in covered for position in span[1:])):
-            continue
-        if words:
-            snippet = tuple(checkouts[repo].lines(path)[line - 1:line + 2])
-            key = (repo, path, snippet)
-            if key in seen:
-                continue
-            seen.add(key)
-        result.tail.append((checkouts[repo], path, line))
-        covered.update(span)
+    if words:
+        # Overlap and duplicate checks are file-local. Process each file in
+        # rank order, then emit in global order without pinning every match.
+        by_file: dict[tuple[str, str], list[int]] = {}
+        for _, (repo, path, line) in hits:
+            by_file.setdefault((repo, path), []).append(line)
+        selected = set()
+        for (repo, path), numbers in by_file.items():
+            lines = checkouts[repo].matches[path]
+            seen = set()
+            for line in numbers:
+                span = [(repo, path, n) for n in range(line, line + 3)]
+                if any(position in covered for position in span):
+                    continue
+                snippet = tuple(lines[line - 1:line + 2])
+                if snippet not in seen:
+                    seen.add(snippet)
+                    selected.add(span[0])
+                    covered.update(span)
+        result.tail.extend(
+            (checkouts[repo], path, line)
+            for _, (repo, path, line) in hits if (repo, path, line) in selected
+        )
+    else:
+        for _, (repo, path, line) in hits:
+            if (repo, path, line) not in covered:
+                result.tail.append((checkouts[repo], path, line))
+                covered.update((repo, path, n) for n in range(line, line + 3))
     return result
 
 

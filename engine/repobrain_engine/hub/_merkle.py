@@ -129,6 +129,34 @@ def build_tree(module_file_hashes: Mapping[str, Mapping[str, str]]) -> MerkleTre
     return MerkleTree(root=root, modules=modules)
 
 
+def _module_hashes(module_path: Path, workspace: Path) -> dict[str, str]:
+    """Mirror load_module_files eligibility without building semantic records."""
+    from ._source_paths import is_test_path
+    from ._utils import scan_file_allowed
+    from .module_grouping import SOURCE_EXTENSIONS, _MAX_FILE_TOKENS, _is_artifact
+
+    paths = module_path.iterdir() if module_path == workspace else module_path.rglob("*")
+    hashes = {}
+    # The loader uses len(decoded_text) // 4, after universal newline conversion.
+    too_large = (_MAX_FILE_TOKENS + 1) * 4
+    for path in sorted(paths):
+        if path.suffix.lower() not in SOURCE_EXTENSIONS:
+            continue
+        if not path.is_file() or not scan_file_allowed(path):
+            continue
+        relative = path.relative_to(workspace)
+        if _is_artifact(relative) or is_test_path(relative):
+            continue
+        try:
+            with path.open(encoding="utf-8", errors="replace") as stream:
+                content = stream.read(too_large)
+        except OSError:
+            continue  # Match the module loader's treatment of unreadable files.
+        if len(content) < too_large:
+            hashes[relative.as_posix()] = compute_content_hash(content)
+    return hashes
+
+
 def build_workspace_tree(workspace: Path) -> MerkleTree:
     """Build the content-hash tree for ``workspace``.
 
@@ -136,7 +164,6 @@ def build_workspace_tree(workspace: Path) -> MerkleTree:
     so a "changed module" here corresponds exactly to a unit refresh would
     regenerate.  Performs file reads only — no LLM, no network.
     """
-    from repobrain_engine.hub.module_grouping import load_module_files
     from repobrain_engine.hub.scanner import detect_modules, resolve_module_path
 
     module_file_hashes: dict[str, dict[str, str]] = {}
@@ -144,11 +171,7 @@ def build_workspace_tree(workspace: Path) -> MerkleTree:
         module_path = resolve_module_path(workspace, module_id)
         if module_path is None or not Path(module_path).is_dir():
             continue
-        files = load_module_files(module_path, workspace)
-        module_file_hashes[module_id] = {
-            source_file.rel_path: compute_content_hash(source_file.content)
-            for source_file in files if source_file.category != "test"
-        }
+        module_file_hashes[module_id] = _module_hashes(module_path, workspace)
     return build_tree(module_file_hashes)
 
 

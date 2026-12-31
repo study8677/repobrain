@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, MutableMapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -206,6 +206,40 @@ def _background(
         return snapshot, scan_only
 
 
+class _MatchedSources(MutableMapping[str, list[str]]):
+    """Keep search hits compact. Ranking borrows one file's lines at a time."""
+
+    def __init__(self) -> None:
+        self._sources: dict[str, bytes | list[str]] = {}
+
+    def add(self, path: str, text: str) -> None:
+        self._sources[path] = text.encode("utf-8")
+
+    def __getitem__(self, path: str) -> list[str]:
+        source = self._sources[path]
+        if isinstance(source, list):
+            return source
+        lines = source.decode("utf-8").splitlines()
+        if lines:
+            lines[0] = lines[0].removeprefix("\ufeff")
+        return lines
+
+    def __setitem__(self, path: str, lines: list[str]) -> None:
+        self._sources[path] = lines
+
+    def __delitem__(self, path: str) -> None:
+        del self._sources[path]
+
+    def __contains__(self, path: object) -> bool:
+        return path in self._sources
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._sources)
+
+    def __len__(self) -> int:
+        return len(self._sources)
+
+
 @dataclass
 class Checkout:
     name: str
@@ -216,7 +250,7 @@ class Checkout:
     snapshot: dict
     scan_only: bool
     records: list[dict] = field(default_factory=list)
-    matches: dict[str, list[str]] = field(default_factory=dict)
+    matches: MutableMapping[str, list[str]] = field(default_factory=dict)
     skipped: int = 0
     digests: dict[str, str] = field(default_factory=dict)
     cached_rows: dict[str, list[dict]] = field(default_factory=dict)
@@ -249,15 +283,13 @@ class Checkout:
             if text is None:
                 raise ValueError(f"Source unavailable or excluded: {path}")
             self.matches[path] = text.splitlines()
-        return self._normalize_lines(path)
-
-    def _normalize_lines(self, path: str) -> list[str]:
-        # Search, lazy reads and fact lookups all populate matches. Strip once
-        # in place, retaining the signature for source identity checks.
+        # Pin expanded lines for evidence and identity checks. Lazy reads and
+        # fact lookups may supply unnormalized lists directly.
         lines = self.matches[path]
         if lines and lines[0].startswith("\ufeff") and path not in self._bom_paths:
             self._bom_paths.add(path)
             lines[0] = lines[0][1:]
+        self.matches[path] = lines
         return lines
 
     def _original_lines(self, path: str) -> list[str]:
@@ -330,8 +362,9 @@ def load_checkout(
         ).split("\0")
     )
     files = {p for p in files if p and eligible(p)}
+    matches = _MatchedSources()
     repo = Checkout(
-        name, root, head, files, worktree_is_dirty(root), snapshot, scan_only
+        name, root, head, files, worktree_is_dirty(root), snapshot, scan_only, matches=matches
     )
     if snapshot.get("_facts_invalid"):
         repo.analysis = "invalid"
@@ -402,8 +435,9 @@ def load_checkout(
             repo.skipped += 1
             continue
         if path in hits:
-            repo.matches[path] = text.splitlines()
-            repo._normalize_lines(path)
+            matches.add(path, text)
+            if text.startswith("\ufeff"):
+                repo._bom_paths.add(path)
         if analyze:
             repo.records.extend(
                 dict(r, repo=name, path=path) for r in _extract(path, text)
