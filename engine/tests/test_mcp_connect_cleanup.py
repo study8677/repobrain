@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import types
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from repobrain_engine.config import MCPServerConfig
@@ -182,3 +185,108 @@ async def test_shutdown_still_exits_transport_when_session_exit_raises() -> None
 
     await manager.shutdown()
     assert events == ["session.exit", "transport.exit"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "session_error_type",
+    [None, RuntimeError, asyncio.CancelledError, KeyboardInterrupt],
+)
+async def test_close_connection_mocked_lifecycle(session_error_type) -> None:
+    order: list[str] = []
+    session_error = (
+        session_error_type("session exit failed") if session_error_type else None
+    )
+
+    async def close_session(*args):
+        order.append("session")
+        if session_error is not None:
+            raise session_error
+
+    async def close_transport(*args):
+        order.append("transport")
+
+    session = SimpleNamespace(
+        __aenter__=AsyncMock(), __aexit__=AsyncMock(side_effect=close_session)
+    )
+    transport = SimpleNamespace(
+        __aenter__=AsyncMock(), __aexit__=AsyncMock(side_effect=close_transport)
+    )
+    connection = MCPServerConnection(
+        config=MCPServerConfig(name="mock", transport="stdio", command="unused"),
+        session=session,
+        _client_cm=transport,
+        connected=True,
+    )
+    manager = MCPClientManager()
+
+    if session_error is None:
+        await manager._close_connection(connection)
+    else:
+        with pytest.raises(session_error_type) as raised:
+            await manager._close_connection(connection)
+        assert raised.value is session_error
+
+    assert order == ["session", "transport"]
+    session.__aexit__.assert_awaited_once_with(None, None, None)
+    transport.__aexit__.assert_awaited_once_with(None, None, None)
+    session.__aenter__.assert_not_awaited()
+    transport.__aenter__.assert_not_awaited()
+    assert not connection.connected
+    assert connection.session is None
+    assert connection._client_cm is None
+
+    await manager._close_connection(connection)
+    assert order == ["session", "transport"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "session_error_type,transport_error_type,suppress_errors",
+    [
+        (asyncio.CancelledError, RuntimeError, False),
+        (asyncio.CancelledError, RuntimeError, True),
+        (RuntimeError, asyncio.CancelledError, False),
+        (RuntimeError, asyncio.CancelledError, True),
+        (None, asyncio.CancelledError, True),
+    ],
+)
+async def test_close_connection_preserves_cancellation_with_other_errors(
+    session_error_type, transport_error_type, suppress_errors
+) -> None:
+    order: list[str] = []
+    session_error = (
+        session_error_type("session exit failed") if session_error_type else None
+    )
+    transport_error = transport_error_type("transport exit failed")
+
+    async def close_session(*args):
+        order.append("session")
+        if session_error is not None:
+            raise session_error
+
+    async def close_transport(*args):
+        order.append("transport")
+        raise transport_error
+
+    session = SimpleNamespace(__aexit__=AsyncMock(side_effect=close_session))
+    transport = SimpleNamespace(__aexit__=AsyncMock(side_effect=close_transport))
+    connection = MCPServerConnection(
+        config=MCPServerConfig(name="mock", transport="stdio", command="unused"),
+        session=session,
+        _client_cm=transport,
+        connected=True,
+    )
+
+    with pytest.raises(asyncio.CancelledError) as raised:
+        await MCPClientManager()._close_connection(
+            connection, suppress_errors=suppress_errors
+        )
+
+    expected = (
+        session_error
+        if isinstance(session_error, asyncio.CancelledError)
+        else transport_error
+    )
+    assert raised.value is expected
+    assert order == ["session", "transport"]

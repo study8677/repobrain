@@ -474,21 +474,24 @@ Input Schema:
         connection.write_stream = None
         connection.connected = False
 
-        first_error: Exception | None = None
-        if session is not None:
-            try:
-                await session.__aexit__(None, None, None)
-            except Exception as exc:
-                first_error = exc
-        if client_cm is not None:
-            try:
-                await client_cm.__aexit__(None, None, None)
-            except Exception as exc:
-                if first_error is None:
-                    first_error = exc
+        # Capture BaseException as well so cancellation during the session exit
+        # does not skip closing the transport. Cancellation must still propagate.
+        errors: list[BaseException] = []
+        for context in (session, client_cm):
+            if context is not None:
+                try:
+                    await context.__aexit__(None, None, None)
+                except BaseException as exc:
+                    errors.append(exc)
 
-        if first_error is not None and not suppress_errors:
-            raise first_error
+        if errors:
+            # Prefer cancellation or another BaseException over an ordinary error,
+            # otherwise preserve the first error in cleanup order.
+            first_error = next(
+                (exc for exc in errors if not isinstance(exc, Exception)), errors[0]
+            )
+            if not suppress_errors or not isinstance(first_error, Exception):
+                raise first_error
 
     async def shutdown(self) -> None:
         """
