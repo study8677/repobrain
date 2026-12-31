@@ -28,12 +28,12 @@ Seeds `.repobrain/rules.md`, `.repobrain/pitfalls.jsonl` (active pitfalls, a 2-h
 - **Chinese keyword queries** (`退款结算金额浮点舍入失真与网关重试防重放幂等键约束`, `MCP 服务多租户串号与环境变量污染风险`, `状态快照原地覆写导致断电半截损坏`)
 - **Unseeded clean-module negative query** (`src/health/ping.py` `liveness_probe`) verifying **0.0% distractor pollution**
 - **Tier priority ordering**: verifies `graduated_to_guardrail` (`[GUARDRAIL]`) > `active` (`[PITFALL]`) > `needs_review` (`[NEEDS_REVIEW - SOURCE DRIFTED]`) > `expired` (`[EXPIRED]`).
-- **End-to-end `rb-context` (`query_context`) top-priority injection (6 probes across `context.v1` & `context.v2`)**: verifies `living_knowledge` is packed first right after `schema` (`priority="highest"`) across file hints, symbol anchors, English tasks, pure-Chinese zero-code-hit tasks, and tight character budgets (`budget=3500` over 90 flooded code hits).
+- **End-to-end `rb-context` (`query_context`) top-priority injection (6 probes across `context.v1` & `context.v2`)** checks that one-off reports stay out of context. After a second observation of each report, including distractors, the probes verify that `living_knowledge` follows `schema` with `priority="highest"` across file hints, symbols, English and Chinese tasks, and a tight budget of 3,500 characters over 90 code hits.
 
 ### Suite B — Post-Edit Drift Detection Accuracy
 Anchors 4 pitfalls (including a graduated guardrail) and 3 decisions (including a multi-file decision) to source lines, symbols, quotes, and CRLF-normalized file SHA-256 digests:
-- **Unchanged & CRLF checkout normalization**: 7 baseline anchored records + `\n` -> `\r\n` (`autocrlf`) conversion + 2 untouched records post-edit must remain `active` with **0.0% false drift**.
-- **Modified anchor files**: benign refactor, symbol/quote-deleting refactor, and partial 1-of-2 anchor modification must immediately flip to `needs_review` with `reason="changed"` and surface `[NEEDS_REVIEW]` freshness warnings.
+- **Unchanged declarations** must remain fresh after CRLF conversion and unrelated additions elsewhere in the file, with **0.0% false drift**.
+- **Modified declarations** must trigger `needs_review` with `reason="changed"` and surface `[NEEDS_REVIEW]` freshness warnings. Cases cover changing a handler while retaining its quote, removing a symbol and quote, and changing one of two anchored declarations.
 - **Deleted anchor files**: removed source files immediately flip anchored pitfalls and decisions to `needs_review` with `reason="missing"`.
 - **Re-baselining (`rebaseline_anchors`)**: valid refactors restore `active` / `graduated_to_guardrail`, while broken symbol/quote spans and missing files deterministically raise `ValueError` / `FileNotFoundError`.
 

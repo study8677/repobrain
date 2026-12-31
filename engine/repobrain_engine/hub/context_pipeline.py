@@ -115,7 +115,7 @@ def _terms(task: str, anchors: list[str], *, bounded_task: bool = False) -> list
 
 def _normalized_file_path(value: str) -> str:
     path = value.split(":", 1)[1] if ":" in value else value
-    path = path.strip()
+    path = path.strip().replace("\\", "/")
     while path.startswith("./"):
         path = path[2:].strip()
     if not path:
@@ -614,7 +614,9 @@ def query_context(
     living_roots = [repo.root for repo in checkouts.values()]
     if project_root is not None:
         living_roots.append(project_root)
-    query = (task, anchors, files, impact, expand)
+    # A cursor issued before the first-page selection change must not
+    # resume at an offset computed under a different packing policy.
+    query = (task, anchors, files, impact, expand, "recurring-evidence-v2")
     page = Page.for_query(scope, checkouts, query, cursor, living_roots=living_roots) if rich else None
     if expand:
         result = EvidenceSet(items=_expand(checkouts, expand))

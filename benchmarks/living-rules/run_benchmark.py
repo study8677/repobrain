@@ -369,11 +369,13 @@ def run_suite_a(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
             scope=["src/mcp"],
             now=seed_now,
         )
-    # Trigger drift on tier-drifted only
-    atomic_write_text(
-        tier_ws / "src/mcp/handlers.py",
-        (tier_ws / "src/mcp/handlers.py").read_text(encoding="utf-8") + "\n# harmless edit\n",
-    )
+    # A comment outside the declaration must not demote the handler.
+    handler = tier_ws / "src/mcp/handlers.py"
+    source = handler.read_text(encoding="utf-8") + "\n# harmless edit\n"
+    atomic_write_text(handler, source)
+    if any(p["is_drifted"] for p in load_pitfalls(tier_ws, now=eval_now)):
+        failures.append("tier_priority_order: unrelated comment caused symbol drift")
+    atomic_write_text(handler, source.replace("REQUEST_CTX.reset(reset_tok)", "pass"))
     ranked = query_living_knowledge(tier_ws, paths=["src/mcp/handlers.py"], now=eval_now)
     tier_order = [p["id"] for p in ranked["pitfalls"]]
     expected_tier_order = ["tier-guardrail", "tier-active", "tier-drifted", "tier-expired"]
@@ -429,6 +431,21 @@ def run_suite_a(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
     ]
     e2e_ok = 0
     e2e_total = len(e2e_probes) + 1  # +1 for tight-budget flooded code evidence probe
+
+    # Direct queries above include first reports. Context only surfaces
+    # recurring reports and authorized guardrails. Exercise both states and
+    # repeat distractors too, so they remain eligible for the pollution checks.
+    single_ids = {p["pitfall_id"] for p in spec["pitfalls"] if not p.get("graduate")}
+    for probe_id, kwargs, _, _ in e2e_probes:
+        initial = query_context(ws, **kwargs).get("living_knowledge", {})
+        if single_ids.intersection(p["id"] for p in initial.get("pitfalls", [])):
+            failures.append(f"{probe_id}: context included a one-off pitfall")
+    for p in spec["pitfalls"]:
+        if p["pitfall_id"] in single_ids:
+            record_pitfall(
+                ws, pitfall_id=p["pitfall_id"], title=p["title"], symptom=p["symptom"],
+                prevention_rule=p["prevention_rule"], scope=p.get("scope"), now=eval_now,
+            )
 
     for probe_id, kwargs, exp_p, exp_d in e2e_probes:
         doc = query_context(ws, **kwargs)
@@ -730,6 +747,17 @@ def run_suite_b(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
         ws / "src/mcp/handlers.py",
         handlers_src + "\ndef is_authenticated() -> bool:\n    return REQUEST_CTX.get() is not None\n",
     )
+    storage_src = (ws / "src/storage/state.py").read_text(encoding="utf-8")
+    atomic_write_text(ws / "src/storage/state.py", storage_src + "\nDEFAULT_SUFFIX = \".tmp\"\n")
+    for rec in [*load_pitfalls(ws, now=eval_now), *load_decisions(ws, now=eval_now)]:
+        if rec["id"] in ("b-modified-graduated", "b-multi-anchor-partial-edit"):
+            unchanged_total += 1
+            if not rec["is_fresh"]:
+                unchanged_fp += 1
+                failures.append(f"{rec['id']}: unrelated edit caused symbol drift")
+
+    # Now change the handler itself while preserving its quoted reset call.
+    atomic_write_text(ws / "src/mcp/handlers.py", handlers_src.replace("if ctx else", "if ctx and token else"))
     # 2) Breaking refactor on src/payments/refund.py (removes anchored symbol issue_refund & quote ROUND_HALF_UP)
     atomic_write_text(
         ws / "src/payments/refund.py",
@@ -739,8 +767,7 @@ def run_suite_b(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
         "    return amount_cents\n",
     )
     # 3) Partial edit on multi-anchor decision (touch src/storage/state.py only, keep symbol/quote intact)
-    storage_src = (ws / "src/storage/state.py").read_text(encoding="utf-8")
-    atomic_write_text(ws / "src/storage/state.py", storage_src + "\nDEFAULT_SUFFIX = \".tmp\"\n")
+    atomic_write_text(ws / "src/storage/state.py", storage_src.replace('".tmp"', '".pending"'))
     # 4) Delete src/analytics/export_csv.py and src/health/ping.py
     (ws / "src/analytics/export_csv.py").unlink()
     (ws / "src/health/ping.py").unlink()

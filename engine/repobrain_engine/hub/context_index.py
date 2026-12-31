@@ -4,19 +4,25 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Mapping
 
-from ._constants import SOURCE_CODE_EXTS, SKIP_DIRS
-from ._utils import redact_secrets, run_git, worktree_is_dirty
+from ._constants import SKIP_DIRS, SOURCE_CODE_EXTS
+from ._utils import (
+    linked_directory,
+    read_source_bytes,
+    redact_secrets,
+    run_git,
+    worktree_is_dirty,
+)
 from .context_extraction import EVENT_SCOPE_FIELDS
 from .context_relations import extract_relations
 from .storage import control_root, use_knowledge_root
 from .versions import workspace_head
 
 # Bump whenever extraction semantics change, including previously empty results.
-_INDEX_VERSION = 17
+_INDEX_VERSION = 19
 _MAX_BYTES = 2 * 1024 * 1024
 _EXTENSIONS = SOURCE_CODE_EXTS | {
     ".proto",
@@ -55,19 +61,22 @@ def eligible(path: str) -> bool:
 
 def read_source(root: Path, path: str) -> str | None:
     """Skip binary, oversized, deleted and linked entries. Never follow nested roots."""
+    if not eligible(path):
+        return None
     file = root / path
-    if not eligible(path) or not file.is_file() or file.is_symlink():
+    try:
+        parent = root
+        for part in file.relative_to(root).parts[:-1]:
+            parent /= part
+            if linked_directory(parent) or (parent / ".git").exists():
+                return None
+        raw = read_source_bytes(root, file, _MAX_BYTES)
+    except (FileNotFoundError, NotADirectoryError):
         return None
-    for parent in file.parents:
-        if parent == root:
-            break
-        if parent.is_symlink() or (parent / ".git").exists():
-            return None
-    if file.stat().st_size > _MAX_BYTES:
+    if raw is None:
         return None
-    raw = file.read_bytes()
-    if b"\0" in raw:
-        return None
+    # Fact inputs must match module_grouping's decoded content, including a BOM.
+    # Only strip the signature when parsing contracts or displaying evidence.
     return raw.decode("utf-8", errors="replace")
 
 
@@ -136,13 +145,13 @@ def _git(root: Path, *args: str, allow_empty: bool = False) -> str:
 def _background(
     root: Path, head: str, *, analysis: bool = False, pinned: Path | None = None,
 ) -> tuple[dict, bool]:
-    from .versions import context_pointer
+    from .generation_snapshot import GROUPING_VERSION
     from .refresh_lifecycle import (
+        RECOVERY_SCHEMA_VERSION,
         load_baseline,
         read_json_object,
-        RECOVERY_SCHEMA_VERSION,
     )
-    from .generation_snapshot import GROUPING_VERSION
+    from .versions import context_pointer
 
     pointer = context_pointer(root, head)
     if pinned is not None:
@@ -169,12 +178,12 @@ def _background(
         prior = read_json_object(directory / "refresh_config.json")
         scan_only = bool(prior and prior.get("scan_only"))
         # Structural evidence can use either generation type without provider settings.
-        config = dict(
-            schema_version=RECOVERY_SCHEMA_VERSION,
-            grouping_version=GROUPING_VERSION,
-            fingerprint="",
-            scan_only=scan_only,
-        )
+        config = {
+            "schema_version": RECOVERY_SCHEMA_VERSION,
+            "grouping_version": GROUPING_VERSION,
+            "fingerprint": "",
+            "scan_only": scan_only,
+        }
         checked, snapshot = load_baseline(
             root, config, pointer=pointer, check_fingerprint=False
         )
@@ -213,22 +222,23 @@ class Checkout:
     changed: set[str] = field(default_factory=set)
     analysis: str = "absent"
     rejected_claims: int = 0
+    _bom_paths: set[str] = field(default_factory=set, init=False)
 
     def metadata(self) -> dict:
         base = self.snapshot.get("head_sha")
-        return dict(
-            id=self.name,
-            head=self.head,
-            knowledge_head=base,
-            state="source_only"
+        return {
+            "id": self.name,
+            "head": self.head,
+            "knowledge_head": base,
+            "state": "source_only"
             if not base
             else "indexed"
             if base == self.head
             else "ancestor",
-            dirty=self.dirty,
-            scan_only=self.scan_only,
-            skipped=self.skipped,
-        )
+            "dirty": self.dirty,
+            "scan_only": self.scan_only,
+            "skipped": self.skipped,
+        }
 
     def lines(self, path: str) -> list[str]:
         if path not in self.files:
@@ -238,14 +248,30 @@ class Checkout:
             if text is None:
                 raise ValueError(f"Source unavailable or excluded: {path}")
             self.matches[path] = text.splitlines()
-        return self.matches[path]
+        return self._normalize_lines(path)
+
+    def _normalize_lines(self, path: str) -> list[str]:
+        # Search, lazy reads and fact lookups all populate matches. Strip once
+        # in place, retaining the signature for source identity checks.
+        lines = self.matches[path]
+        if lines and lines[0].startswith("\ufeff") and path not in self._bom_paths:
+            self._bom_paths.add(path)
+            lines[0] = lines[0][1:]
+        return lines
+
+    def _original_lines(self, path: str) -> list[str]:
+        lines = self.lines(path)
+        if path in self._bom_paths:
+            lines = lines.copy()
+            lines[0] = "\ufeff" + lines[0]
+        return lines
 
     def reference(self, path: str, start: int, end: int) -> str:
         """Bind a stateless location to a checkout, a commit and current file contents."""
         prefix = f"{self.name}:{path}:{start}:{end}"
         if path not in self.digests:
             self.digests[path] = hashlib.sha256(
-                "\n".join(self.lines(path)).encode()
+                "\n".join(self._original_lines(path)).encode()
             ).hexdigest()
         value = "\0".join([str(self.root), self.head, prefix, self.digests[path]])
         return prefix + ":" + hashlib.sha256(value.encode()).hexdigest()[:24]
@@ -253,7 +279,7 @@ class Checkout:
     def verify_contracts(self, path: str) -> None:
         """A cached location can select a file but cannot override current source."""
         rows = self.cached_rows.pop(path, None)
-        if rows is not None and _extract(path, "\n".join(self.lines(path))) != rows:
+        if rows is not None and _extract(path, "\n".join(self._original_lines(path))) != rows:
             raise ValueError(
                 f"Contract index disagrees with source in {path}. Refresh the checkout."
             )
@@ -262,7 +288,7 @@ class Checkout:
         if workspace_head(self.root) != self.head:
             raise ValueError("HEAD changed during query. Retry.")
         for path in self.digests:
-            lines = self.matches[path]
+            lines = self._original_lines(path)
             now = read_source(self.root, path)
             if now is None or now.splitlines() != lines:
                 raise ValueError(f"Source changed during query: {path}. Retry.")
@@ -331,7 +357,7 @@ def load_checkout(
 
     cache = snapshot.get("context_index", {})
     if not isinstance(cache, dict):
-        raise ValueError("Invalid context index")
+        raise ValueError("Invalid context index")  # noqa: TRY004 - corrupt snapshot data
     cached = cache.get("version") == _INDEX_VERSION
     if cached and (
         not isinstance(cache.get("records"), dict)
@@ -376,6 +402,7 @@ def load_checkout(
             continue
         if path in hits:
             repo.matches[path] = text.splitlines()
+            repo._normalize_lines(path)
         if analyze:
             repo.records.extend(
                 dict(r, repo=name, path=path) for r in _extract(path, text)

@@ -1,21 +1,27 @@
 """Context building, routing parsing, and health notices for the ask pipeline."""
 from __future__ import annotations
 
-from datetime import datetime
 import json
 import logging
 import os
 import re
+from collections.abc import Sequence
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
+from repobrain_engine.hub._path_hints import _PATH_HINT_RE, _question_path_hints
 from repobrain_engine.hub._utils import redact_secrets
 from repobrain_engine.hub.living_knowledge import (
     DEFAULT_MAX_RULES_CHARS,
     query_living_knowledge,
     render_living_knowledge_markdown,
 )
-from repobrain_engine.hub.storage import control_root, knowledge_root, read_current_pointer
+from repobrain_engine.hub.storage import (
+    control_root,
+    knowledge_root,
+    read_current_pointer,
+)
 from repobrain_engine.hub.working_context import current_working_context
 
 logger = logging.getLogger(__name__)
@@ -77,7 +83,7 @@ def _host_routing_map(root: Path, documents: dict[str, Path]) -> str:
                 artifact = entry["artifact_path"]
                 summary = entry["summary"]
                 if not isinstance(artifact, str) or not isinstance(summary, str):
-                    raise ValueError("invalid index row")
+                    raise TypeError("invalid index row")
                 label = artifact.removeprefix("agents/")
                 if not artifact.startswith("agents/") or label not in documents or label in summaries:
                     raise ValueError("unexpected document label")
@@ -245,16 +251,6 @@ def _match_to_known_modules(
     return list(dict.fromkeys(selected)), missing
 
 
-_PATH_HINT_RE = re.compile(
-    r"(?<![:A-Za-z0-9_/-])(?:\./)?(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]*"
-    r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)?"
-)
-_GENERIC_PATH_ROOTS = frozenset(
-    {"src", "lib", "pkg", "app", "apps", "packages", "engine", "cli", "tests", "test"}
-)
-_MODULE_SUFFIXES = (
-    ".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs", ".java", ".rb"
-)
 _SYMBOL_HINT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
 _QUERY_STOPWORDS = frozenset(
     {
@@ -278,49 +274,14 @@ def _resolve_workspace_from_rb_dir(rb_dir: Path) -> Path:
     return resolved.parent
 
 
-def _extract_question_paths(question: str) -> list[str]:
+def _extract_question_paths(question: str, workspace: Path | None = None) -> list[str]:
     """Extract workspace-relative path or module prefixes mentioned in a question."""
-    if not question:
-        return []
-    hints: list[str] = []
-    for match in _PATH_HINT_RE.finditer(question):
-        raw = match.group(0).strip().rstrip(".,;:!?)'\"")
-        raw = re.sub(r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$", "", raw)
-        while raw.startswith("./"):
-            raw = raw[2:]
-        raw = raw.rstrip("/")
-        if not raw or ".." in raw.split("/") or "://" in raw or "//" in raw:
-            continue
-        if raw not in hints:
-            hints.append(raw)
-    return hints
+    return _question_path_hints(question, workspace)[0]
 
 
-def _sanitize_query_paths(question: str) -> str:
-    """Replace inline paths with non-generic segments so ``src/`` never matches every ``src/*`` record."""
-    if not question:
-        return ""
-
-    def _replace(match: re.Match[str]) -> str:
-        raw = match.group(0).strip().rstrip(".,;:!?)'\"")
-        raw = re.sub(r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$", "", raw)
-        if "://" in raw or "//" in raw or ".." in raw.split("/"):
-            return match.group(0)
-        parts = [p for p in raw.removeprefix("./").strip("/").split("/") if p]
-        useful: list[str] = []
-        for idx, part in enumerate(parts):
-            if idx == 0 and part.casefold() in _GENERIC_PATH_ROOTS:
-                continue
-            stem = part
-            for suffix in _MODULE_SUFFIXES:
-                if stem.endswith(suffix):
-                    stem = stem[: -len(suffix)]
-                    break
-            if stem and stem not in ("__init__", "index", "main"):
-                useful.append(stem)
-        return " ".join(useful)
-
-    return _PATH_HINT_RE.sub(_replace, question)
+def _sanitize_query_paths(question: str, workspace: Path | None = None) -> str:
+    """Replace inline paths with their non-generic segments for text scoring."""
+    return _question_path_hints(question, workspace)[1]
 
 
 def _extract_question_symbols(question: str) -> list[str]:
@@ -390,9 +351,10 @@ def _query_living_knowledge_for_ask(
     Returns ``(result, rendered_markdown)``.  Malformed stores raise
     :class:`LivingKnowledgeError` instead of being skipped silently.
     """
+    question_paths, sanitized_query = _question_path_hints(question, workspace)
     merged_paths: list[str] = []
-    for raw in (*(paths or ()), *_extract_question_paths(question)):
-        cleaned = str(raw).strip().removeprefix("./").rstrip("/")
+    for raw in (*(paths or ()), *question_paths):
+        cleaned = str(raw).strip().replace("\\", "/").removeprefix("./").rstrip("/")
         if cleaned and cleaned not in merged_paths:
             merged_paths.append(cleaned)
 
@@ -410,7 +372,6 @@ def _query_living_knowledge_for_ask(
     else:
         max_rules_chars = DEFAULT_MAX_RULES_CHARS
 
-    sanitized_query = _sanitize_query_paths(question)
     result = query_living_knowledge(
         workspace,
         query=sanitized_query,

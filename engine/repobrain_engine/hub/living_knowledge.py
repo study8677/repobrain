@@ -23,7 +23,9 @@ Freshness contract
 ------------------
 Every anchor stores the SHA-256 of its source file at record time (CRLF is
 normalised to LF before hashing so Windows ``autocrlf`` checkouts do not
-report false drift).  Each verified read recomputes those hashes and checks
+report false drift). Explicit Python declarations also carry a position-free
+AST digest so unrelated edits can relocate the verified span without a write.
+Each verified read recomputes the file hashes and checks
 ``expires_at``.  The persisted ``status`` is the *base* status; verified
 views expose the *effective* status in ``status`` with this precedence:
 
@@ -31,7 +33,7 @@ views expose the *effective* status in ``status`` with this precedence:
    ``expired``).  Date-only values (``YYYY-MM-DD``) stay valid through the
    end of that UTC day; datetimes must carry a timezone and expire at that
    instant.
-2. ``needs_review``  -- any anchor file changed, was deleted/moved, or the
+2. ``needs_review``  -- an anchored declaration or file changed, went missing, or the
    base status is ``needs_review``.
 3. the base status   -- ``graduated_to_guardrail``, ``advisory_reminder`` or ``active``.
 
@@ -90,6 +92,7 @@ from .guardrail_coverage import (
     compute_guardrail_gate_outcome,
     summarize_coverage,
 )
+from .living_anchors import AnchorSource, validate_declaration
 from .storage import (
     _release_lease_lock,
     _win_lock_file,
@@ -139,7 +142,11 @@ class LivingKnowledgeError(ValueError):
 # ---------------------------------------------------------------------------
 
 
-class Anchor(TypedDict):
+class _SymbolMetadata(TypedDict, total=False):
+    declaration: dict[str, Any]
+
+
+class Anchor(_SymbolMetadata):
     file: str  # workspace-relative POSIX path
     line: int | None  # inclusive 1-based start line (EvidenceSpan.start_line)
     end_line: int | None  # inclusive 1-based end line (EvidenceSpan.end_line)
@@ -374,6 +381,10 @@ def _control_text(root: Path, name: str) -> str:
 @contextmanager
 def _store_lock(root: Path, *, read_only: bool = False) -> Iterator[bool]:
     """Yield whether a lock was acquired. Readers never create the lock file."""
+    if not read_only:
+        # Validate the actual directory after mkdir, even if another writer
+        # created it first. The lock file itself may be busy on Windows.
+        _safe_control_path(root, directory=True).mkdir(parents=True, exist_ok=True)
     path = _safe_control_path(root, LOCK_FILENAME)
     flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     if read_only:
@@ -383,7 +394,6 @@ def _store_lock(root: Path, *, read_only: bool = False) -> Iterator[bool]:
             yield False
             return
     else:
-        path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(path, os.O_CREAT | os.O_RDWR | flags, 0o600)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -476,7 +486,7 @@ _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _ANCHOR_STRING_RE = re.compile(r"^(?P<file>.+?)(?::(?P<line>\d+)(?:-(?P<end>\d+))?)?$")
 _TEST_ONLY_ANCHORS = "Test-only anchors are excluded. Supply at least one production source file."
 _ANCHOR_INPUT_KEYS = frozenset(
-    {"file", "path", "line", "start_line", "end_line", "quote", "excerpt", "symbol", "sha256"}
+    {"file", "path", "line", "start_line", "end_line", "quote", "excerpt", "symbol", "sha256", "declaration"}
 )
 
 
@@ -598,7 +608,8 @@ def _int_line(value: object, field: str) -> int | None:
 
 def _build_anchors(root: Path, inputs: Sequence[object]) -> list[Anchor]:
     """An explicit test-only selection must never become an unanchored record."""
-    anchors = [anchor for raw in inputs if (anchor := _build_anchor(root, raw)) is not None]
+    sources: dict[str, AnchorSource] = {}
+    anchors = [anchor for raw in inputs if (anchor := _build_anchor(root, raw, sources)) is not None]
     if inputs and not anchors:
         raise ValueError(_TEST_ONLY_ANCHORS)
     return anchors
@@ -612,7 +623,7 @@ def _production_anchors(anchors: list[Anchor]) -> list[Anchor]:
     return production
 
 
-def _build_anchor(root: Path, raw: object) -> Anchor | None:
+def _build_anchor(root: Path, raw: object, sources: dict[str, AnchorSource]) -> Anchor | None:
     """Capture a production file's SHA-256, or exclude a test path before reading it.
 
     Accepts ``"path"``, ``"path:12"``, ``"path:12-20"``, an
@@ -666,8 +677,24 @@ def _build_anchor(root: Path, raw: object) -> Anchor | None:
     quote = _optional_text(data.get("quote", data.get("excerpt")), "Anchor quote")
     symbol = _optional_text(data.get("symbol"), "Anchor symbol")
 
+    if relative not in sources:
+        sources[relative] = AnchorSource(resolved.read_bytes())
+    source = sources[relative]
+    previous = data.get("declaration")
+    if previous is not None:
+        validate_declaration(previous, symbol)
+        if resolved.suffix.lower() not in PYTHON_SUFFIXES:
+            raise ValueError("Python declaration requires a Python source file.")
+    span = None
+    if symbol and resolved.suffix.lower() in PYTHON_SUFFIXES:
+        span = source.resolve(symbol, line, end_line, previous)
+        if span:
+            _reject_secret(span["declaration"]["qualified_name"], "Anchor symbol")
+        if previous:
+            # Human rebaseline must resolve the same owner, even after a move.
+            line, end_line = span["line"], span["end_line"]
     if line is not None or quote or symbol:
-        text = resolved.read_text(encoding="utf-8", errors="replace")
+        text = source.data.decode("utf-8", errors="replace")
         line_count = len(text.splitlines())
         if line is not None and end_line is not None and end_line > line_count:
             raise ValueError(
@@ -677,7 +704,13 @@ def _build_anchor(root: Path, raw: object) -> Anchor | None:
         where = f"{relative}:{line}-{end_line}" if line is not None else relative
         if quote and _squash(quote) not in _squash(region):
             raise ValueError(f"Anchor quote not found in {where}: {quote[:80]!r}")
-        if symbol and symbol not in region:
+        if span and quote and _squash(quote) not in _squash(_region(text, span["line"], span["end_line"])):
+            if previous or line is None:
+                raise ValueError(f"Anchor quote not found in declaration of {symbol!r}.")
+            # An explicit range may cite both a definition and its use. Keep
+            # the entire range under file validation, including the quote.
+            span = None
+        if symbol and not span and symbol not in region:
             raise ValueError(f"Anchor symbol {symbol!r} not found in {where}.")
 
     return {
@@ -686,7 +719,8 @@ def _build_anchor(root: Path, raw: object) -> Anchor | None:
         "end_line": end_line,
         "quote": _redact(quote),
         "symbol": _redact(symbol),
-        "sha256": file_sha256(resolved),
+        "sha256": source.sha256,
+        **(span or {}),
     }
 
 
@@ -703,6 +737,8 @@ def anchor_to_evidence_span(anchor: Mapping[str, Any]) -> EvidenceSpan | None:
 
 
 def _anchor_key(anchor: Mapping[str, Any]) -> tuple[Any, ...]:
+    if "declaration" in anchor:
+        return (anchor["file"], anchor["declaration"]["qualified_name"])
     return (anchor["file"], anchor.get("line"), anchor.get("end_line"), anchor.get("symbol") or "")
 
 
@@ -1217,6 +1253,13 @@ def _validate_stored_anchor(root: Path | None, raw: object, where: str) -> Ancho
     digest = raw.get("sha256")
     if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
         raise LivingKnowledgeError(f"{where}: anchor {relative} has no valid sha256.")
+    if "declaration" in raw:
+        try:
+            if PurePosixPath(relative).suffix.lower() not in PYTHON_SUFFIXES or not line or not end_line:
+                raise ValueError("Invalid Python declaration location.")
+            validate_declaration(raw["declaration"], raw.get("symbol"))
+        except ValueError as exc:
+            raise LivingKnowledgeError(f"{where}: {exc}") from None
     return {
         "file": relative,
         "line": line,
@@ -1224,6 +1267,7 @@ def _validate_stored_anchor(root: Path | None, raw: object, where: str) -> Ancho
         "quote": str(raw.get("quote") or ""),
         "symbol": str(raw.get("symbol") or ""),
         "sha256": digest,
+        **({"declaration": raw["declaration"]} if "declaration" in raw else {}),
     }
 
 
@@ -1694,24 +1738,30 @@ def _save_records(root: Path, store: _Store, *, dry_run: bool = False) -> None:
 
 
 def _check_anchor(
-    root: Path, anchor: Mapping[str, Any], index: StagedFiles | None = None,
+    root: Path, anchor: dict[str, Any], index: StagedFiles | None, sources: dict[str, AnchorSource],
 ) -> DriftDetail | None:
     relative = str(anchor["file"])
-    candidate = root / relative
-    if index is None and not is_safe_path(root, candidate.resolve()):
-        raise LivingKnowledgeError(f"Anchor path escapes the workspace: {relative!r}")
     expected = str(anchor["sha256"])
-    if index is None and not candidate.is_file():
-        return {
-            "file": relative,
-            "reason": "missing",
-            "expected_sha256": expected,
-            "actual_sha256": None,
-            "detail": f"anchor missing: {relative} was deleted or moved",
-        }
     try:
-        data = index.read(relative) if index else candidate.read_bytes()
-        actual = hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+        if relative not in sources:
+            if index is not None:
+                data = index.read(relative)
+            else:
+                candidate = (root / relative).resolve()
+                if not candidate.is_relative_to(root):
+                    raise LivingKnowledgeError(f"Anchor path escapes the workspace: {relative!r}")
+                if not candidate.is_file():
+                    return {
+                        "file": relative,
+                        "reason": "missing",
+                        "expected_sha256": expected,
+                        "actual_sha256": None,
+                        "detail": f"anchor missing: {relative} was deleted or moved",
+                    }
+                data = candidate.read_bytes()
+            sources[relative] = AnchorSource(data)
+        source = sources[relative]
+        actual = source.sha256
     except OSError as exc:
         return {
             "file": relative,
@@ -1721,12 +1771,31 @@ def _check_anchor(
             "detail": f"anchor unreadable: {relative} ({exc.__class__.__name__}: {exc})",
         }
     if actual == expected:
+        if "declaration" in anchor:
+            try:
+                source.locate_unchanged(anchor)
+            except ValueError as exc:
+                raise LivingKnowledgeError(f"Anchor {relative}: {exc}") from exc
         return None
     detail = f"anchor changed: {relative} (sha256 {expected[:12]} -> {actual[:12]})"
     quote, symbol = anchor.get("quote") or "", anchor.get("symbol") or ""
+    if "declaration" in anchor:
+        relocated = dict(anchor)
+        reason = source.check_symbol(relocated)
+        if reason is None and quote:
+            region = _region(
+                source.data.decode("utf-8", errors="replace"),
+                relocated["line"], relocated["end_line"],
+            )
+            if _squash(quote) not in _squash(region):
+                reason = "quoted evidence no longer present in declaration"
+        if reason is None:
+            anchor.update(relocated)
+            return None
+        detail += f"; {reason}"
     if quote or symbol:
         region = _region(
-            data.decode("utf-8", errors="replace"),
+            source.data.decode("utf-8", errors="replace"),
             anchor.get("line"),
             anchor.get("end_line"),
         )
@@ -1804,6 +1873,7 @@ def verify_record_freshness(
     half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
     now: datetime | None = None,
     index: StagedFiles | None = None,
+    _sources: dict[str, AnchorSource] | None = None,
 ) -> dict[str, Any]:
     """Return a verified copy of a pitfall/decision record.
 
@@ -1816,10 +1886,16 @@ def verify_record_freshness(
     moment = _utc_now(now)
     view = dict(record)
     base_status = str(record.get("base_status") or record.get("status") or "active")
-    anchors = record.get("anchors") or []
-    if index:
-        anchors = [anchor for anchor in anchors if anchor["file"] in index.paths]
-    drift = [d for d in (_check_anchor(root, a, index) for a in anchors) if d]
+    sources = _sources if _sources is not None else {}
+    anchors = [dict(a) for a in record.get("anchors") or []]
+    if anchors:
+        view["anchors"] = anchors
+    drift = []
+    for anchor in anchors:
+        if index and anchor["file"] not in index.paths:
+            continue
+        if issue := _check_anchor(root, anchor, index, sources):
+            drift.append(issue)
     reasons = [d["detail"] for d in drift]
     if base_status == "needs_review":
         reasons.append("marked needs_review in the store")
@@ -1873,8 +1949,12 @@ def load_pitfalls(
     records = _read_store(root, PITFALLS_FILENAME).records
     if not verify:
         return [dict(r) for r in records]
+    sources: dict[str, AnchorSource] = {}
     return [
-        {**verify_record_freshness(root, r, now=now, half_life_days=half_life_days), "source": f".repobrain/{PITFALLS_FILENAME}"}
+        {
+            **verify_record_freshness(root, r, now=now, half_life_days=half_life_days, _sources=sources),
+            "source": f".repobrain/{PITFALLS_FILENAME}",
+        }
         for r in records
     ]
 
@@ -1888,8 +1968,12 @@ def load_decisions(
     records = _read_store(root, DECISIONS_FILENAME).records
     if not verify:
         return [dict(r) for r in records]
+    sources: dict[str, AnchorSource] = {}
     return [
-        {**verify_record_freshness(root, r, now=now, half_life_days=half_life_days), "source": f".repobrain/{DECISIONS_FILENAME}"}
+        {
+            **verify_record_freshness(root, r, now=now, half_life_days=half_life_days, _sources=sources),
+            "source": f".repobrain/{DECISIONS_FILENAME}",
+        }
         for r in records
     ]
 
@@ -2037,11 +2121,12 @@ def diagnose_living_knowledge(
     anchor_counts = {"current": 0, "changed": 0, "missing": 0, "unreadable": 0}
     anchor_issues = []
     low_confidence, decayed = [], []
+    sources: dict[str, AnchorSource] = {}
     for store in (pitfalls, decisions):
         for record in store.records:
             try:
                 record["anchors"] = _production_anchors(record["anchors"])
-                view = verify_record_freshness(root, record, now=moment, half_life_days=half_life_days)
+                view = verify_record_freshness(root, record, now=moment, half_life_days=half_life_days, _sources=sources)
             except (OSError, LivingKnowledgeError, RuntimeError) as exc:
                 store.error(f"{record['id']}: {exc}")
                 continue
@@ -2751,10 +2836,11 @@ def check_guardrails(
     unsupported: list[_RuleScan] = []
     coverage: list[RuleCoverageRecord] = []
     commands: list[Guardrail] = []
+    sources: dict[str, AnchorSource] = {}
     for guardrail_id in sorted(specs):
         guardrail = specs[guardrail_id]
         record = raw.get(guardrail.get("pitfall_id") or "")
-        source = verify_record_freshness(root, record, now=now, index=index) if record else None
+        source = verify_record_freshness(root, record, now=now, index=index, _sources=sources) if record else None
         if source is not None and source["is_expired"]:
             warnings.append(
                 f"guardrail {guardrail_id}: source pitfall {source['id']} expired "
@@ -3016,13 +3102,16 @@ def has_authorized_guardrail(pitfall: Mapping[str, Any]) -> bool:
 
 
 def select_recurring_pitfalls(ranked: Sequence[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
-    """Keep every authorized guardrail and the first ``limit`` recurring pitfalls, in order."""
+    """Keep authorized rules, stale rule status and up to ``limit`` fresh recurring pitfalls."""
     selected: list[dict[str, Any]] = []
     remaining = max(0, limit)
     for pitfall in ranked:
-        if has_authorized_guardrail(pitfall):
+        if has_authorized_guardrail(pitfall) or (pitfall["was_graduated"] and not pitfall["is_fresh"]):
             selected.append(pitfall)
-        elif remaining and pitfall["recurrence_count"] >= GUARDRAIL_RECURRENCE_THRESHOLD:
+        elif (
+            remaining and pitfall["is_fresh"]
+            and pitfall["recurrence_count"] >= GUARDRAIL_RECURRENCE_THRESHOLD
+        ):
             selected.append(pitfall)
             remaining -= 1
     return selected
@@ -3041,6 +3130,7 @@ def query_living_knowledge(
     half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
     now: datetime | None = None,
     recurring_only: bool = False,
+    rule_paths: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Retrieve the highest-priority living knowledge for a task.
 
@@ -3050,9 +3140,11 @@ def query_living_knowledge(
     record matches.  Ordering: fresh graduated guardrails, fresh active items,
     ``needs_review``, ``expired``; then score; then id.  Every matched stale
     item yields a warning even when it falls outside the ``max_*`` limits.
-    With ``recurring_only``, pitfalls seen once are left out before the limit is
+    With ``recurring_only``, stale and one-off lessons are left out before the limit is
     applied, and pitfalls with an authorized guardrail (see
     :func:`has_authorized_guardrail`) neither need to recur nor count towards it.
+    When supplied, ``rule_paths`` restricts guardrails to concrete file hints
+    (excluding synthetic dotted module names used for relevance scoring).
     Oversized wildcard paths are ignored with a warning. Malformed stores
     raise ``LivingKnowledgeError`` with the offending file and line.
 
@@ -3066,7 +3158,7 @@ def query_living_knowledge(
     root = _workspace_root(workspace)
     moment = _utc_now(now)
     warnings: list[str] = []
-    path_list: list[str] = []
+    unique_paths: dict[str, None] = {}
     for index, raw in enumerate(paths or []):
         text = str(raw).strip()
         if len(text) > MAX_GLOB_CHARS and ("*" in text or "?" in text):
@@ -3076,8 +3168,9 @@ def query_living_knowledge(
             _, relative = _resolve_inside(root, raw, what="Query")
         except ValueError:
             relative = text.removeprefix("./").rstrip("/")  # Non-path module names.
-        if relative and relative not in path_list:
-            path_list.append(relative)
+        if relative:
+            unique_paths[relative] = None
+    path_list = list(unique_paths)
     symbol_list = _str_list(list(symbols or []), "symbols", case_insensitive=True)
     query_text = (query or "").strip()
     query_cf = query_text.casefold()
@@ -3092,9 +3185,10 @@ def query_living_knowledge(
 
     pitfalls, decisions, legacy, stored_guardrails, loaded = _read_snapshot(root, snapshot)
     _, legacy_only = _aligned_decisions(decisions, legacy)
+    sources: dict[str, AnchorSource] = {}
     for records, filename in ((pitfalls, PITFALLS_FILENAME), (decisions, DECISIONS_FILENAME)):
         for index, record in enumerate(records):
-            view = verify_record_freshness(root, record, now=moment, half_life_days=half_life_days)
+            view = verify_record_freshness(root, record, now=moment, half_life_days=half_life_days, _sources=sources)
             records[index] = {**view, "source": f".repobrain/{filename}"}
     for entry in legacy_only:
         view = verify_record_freshness(root, entry, now=moment, half_life_days=half_life_days)
@@ -3103,9 +3197,18 @@ def query_living_knowledge(
 
     min_score = 1 if len(query_tokens) == 1 and not path_list and not symbol_list else MIN_QUERY_SCORE
 
+    def applicable(rule: Mapping[str, Any]) -> bool:
+        return not rule_paths or any(
+            any(glob_match(path, g) for g in rule["scope_glob"])
+            and not any(glob_match(path, g) for g in rule["exclude_glob"])
+            for path in rule_paths
+        )
+
     def _rank(kind: str, records: list[dict[str, Any]], limit: int) -> tuple[list[dict[str, Any]], int]:
         matched = []
         for record in records:
+            if record.get("guardrail") and not applicable(record["guardrail"]):
+                continue
             if match_all:
                 score, reasons = 1, ["all"]
             else:
@@ -3113,7 +3216,10 @@ def query_living_knowledge(
                 if score < min_score:
                     continue
             matched.append({**record, "score": score, "match_reasons": reasons})
-        matched.sort(key=lambda r: (_tier(r), -r["score"], r["id"]))
+        if recurring_only and kind == "pitfall":
+            matched.sort(key=lambda r: (_tier(r), -r["score"], -r["confidence"], r["id"]))
+        else:
+            matched.sort(key=lambda r: (_tier(r), -r["score"], r["id"]))
         for record in matched:
             warning = _stale_warning(kind, record)
             if warning:
@@ -3136,6 +3242,8 @@ def query_living_knowledge(
     pitfall_ids = {p["id"] for p in pitfalls}
     for guardrail in stored_guardrails:
         if not guardrail["matcher"] or guardrail["id"] in seen_guardrails or guardrail.get("pitfall_id") in pitfall_ids:
+            continue
+        if not applicable(guardrail):
             continue
         matched_guardrail = match_all
         if not matched_guardrail and path_list:

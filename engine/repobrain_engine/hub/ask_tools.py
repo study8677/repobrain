@@ -20,11 +20,17 @@ import re
 import shutil
 import subprocess
 import threading
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable
 
 from repobrain_engine.hub._constants import SKIP_DIRS
-from repobrain_engine.hub._utils import is_safe_path, run_git, should_skip_dir
+from repobrain_engine.hub._utils import (
+    is_safe_path,
+    linked_directory,
+    read_source_bytes,
+    run_git,
+    should_skip_dir,
+)
 from repobrain_engine.hub.retrieval_graph import wrap_retrieval_tools
 from repobrain_engine.hub.storage import knowledge_root
 
@@ -34,6 +40,11 @@ _MAX_SEARCH_RESULTS = 50
 _MAX_READ_LINES = 200
 # Skip oversized files during Python fallback search.
 _MAX_SEARCH_FILE_BYTES = 2 * 1024 * 1024
+_MAX_FILE_PATTERN_CHARS = 4096
+# A globstar only crosses directories when it occupies a whole component.
+_GLOB_TOKEN = re.compile(
+    r"(?:^|(?<=[/{,]))\*\*(?:/|(?=$|[,}]))|(?P<star>\*+)|\[!?\]?[^\]]+\]|.", re.DOTALL
+)
 # Regex metacharacters where Git POSIX ERE diverges from Python's re module:
 # backslash escapes (\d, \w, \s, \b, \1, etc.), (?...) extensions, and lazy quantifiers.
 _GIT_ERE_UNSAFE_RE = re.compile(r"\\|\(\?|[+*?}]\?")
@@ -52,20 +63,80 @@ def _is_git_ere_compatible(pattern: str) -> bool:
     return _GIT_ERE_UNSAFE_RE.search(pattern) is None
 
 
-def _normalize_match_line(raw_line: str) -> str:
-    clean = raw_line.rstrip("\r\n").removeprefix("./").removeprefix(".\\")
-    if not clean:
-        return ""
-    head, sep, tail = clean.partition(":")
-    if sep and "\\" in head:
-        return f"{head.replace(chr(92), '/')}:{tail}"
-    return clean
+def _compile_file_pattern(pattern: str) -> Callable[[str], bool]:
+    """Match POSIX workspace paths without backtracking or expanding brace products."""
+    negate = pattern.startswith("!")
+    pattern = pattern.removeprefix("!").replace("\\", "/")
+    basename = "/" not in pattern
+    tokens = [
+        "*" if match["star"] else match[0]
+        for match in _GLOB_TOKEN.finditer(pattern.removeprefix("./").removeprefix("/"))
+    ]
+    depth = 0
+    for token in tokens:
+        depth += (token == "{") - (token == "}")
+        if depth < 0:
+            break
+    balanced = depth == 0
+
+    def matches(path: str) -> bool:
+        target = path.rpartition("/")[2] if basename else path
+        end = len(target)
+        # Each token visits each reachable offset at most once. At a comma,
+        # restart from the group's original offsets and union the branch ends.
+        offsets = {0}
+        groups: list[tuple[set[int], set[int]]] = []
+        for token in tokens:
+            if balanced and token == "{":
+                groups.append((offsets, set()))
+            elif groups and token == ",":
+                start, ends = groups[-1]
+                ends.update(offsets)
+                offsets = start
+            elif groups and token == "}":
+                ends = groups.pop()[1]
+                if ends:
+                    offsets = offsets | ends
+            elif not offsets:
+                if not groups:
+                    return negate
+            elif token == "**/":
+                offsets = offsets.union(i + 1 for i in range(min(offsets), end) if target[i] == "/")
+            elif token == "**":
+                offsets = set(range(min(offsets), end + 1))
+            elif token == "*":
+                # Preserve the shared starting offsets of nested brace groups.
+                if groups:
+                    offsets = offsets.copy()
+                for i in range(min(offsets), end):
+                    if i in offsets and target[i] != "/":
+                        offsets.add(i + 1)
+            elif token == "?" or token.startswith("["):
+                offsets = {
+                    i + 1 for i in offsets
+                    if i < end and target[i] != "/" and fnmatch.fnmatchcase(target[i], token)
+                }
+            else:
+                offsets = {i + 1 for i in offsets if i < end and target[i] == token}
+        return (end in offsets) != negate
+
+    return matches
+
+
+def _native_file_pattern(pattern: str) -> bool:
+    """Let both commands prune simple globs, keeping complex wildcards out of Git."""
+    return (
+        pattern != "*" and not pattern.startswith("/")
+        and not {".", ".."}.intersection(pattern.split("/"))
+        and pattern.count("*") <= 3 and re.fullmatch(r"[\w./*-]+", pattern) is not None
+    )
 
 
 def _stream_search_command(
     cmd: list[str],
     *,
     cwd: Path,
+    file_pattern: str,
     limit: int = _MAX_SEARCH_RESULTS,
     timeout: float = 15.0,
 ) -> tuple[int, list[str], bool] | None:
@@ -73,6 +144,7 @@ def _stream_search_command(
 
     Returns ``(returncode, matches, stopped_early)`` or ``None`` on OS/timeout failure.
     """
+    accepts = _compile_file_pattern(file_pattern) if file_pattern != "*" else None
     try:
         proc = subprocess.Popen(
             cmd,
@@ -103,17 +175,35 @@ def _stream_search_command(
 
     matches: list[str] = []
     stopped_early = False
+    previous_path = None
+    accepted = False
     try:
         assert proc.stdout is not None
         for raw_line in proc.stdout:
-            clean = _normalize_match_line(raw_line)
-            if clean:
-                matches.append(clean)
-                if len(matches) >= limit:
-                    stopped_early = True
-                    break
+            # Both commands delimit the filename with NUL. Git also uses NUL
+            # after the line number. Colons and quotes can belong to a path.
+            path, sep, rest = raw_line.rstrip("\r\n").partition("\0")
+            if not sep:
+                continue
+            path = path.replace(os.sep, "/").removeprefix("./")
+            if path != previous_path:
+                previous_path = path
+                accepted = not accepts or accepts(path)
+                if accepted and os.name == "nt":
+                    # Native walkers can treat junctions as ordinary directories.
+                    accepted = is_safe_path(cwd, cwd / path)
+            if not accepted:
+                continue
+            matches.append(path + ":" + rest.replace("\0", ":", 1))
+            if len(matches) >= limit:
+                stopped_early = True
+                break
+        if not stopped_early:
+            # EOF can precede process exit. Leave the timeout active until
+            # wait returns so a successful search isn't killed in that window.
+            proc.wait()
     except OSError:
-        pass
+        return None
     finally:
         timer.cancel()
         if proc.stdout is not None:
@@ -145,16 +235,20 @@ def _search_with_rg(ws: Path, query: str, file_pattern: str) -> list[str] | None
         return None
     base_cmd = [
         "rg",
+        "--no-config",
+        "--null",
+        "--with-filename",
         "--no-heading",
         "--line-number",
         "--color=never",
         "--ignore-case",
         "--no-ignore",
         "--hidden",
+        "--no-follow",
     ]
     # Place positive file_pattern first so trailing negative globs always win
     # (ripgrep evaluates globs in order, later rules override earlier ones).
-    if file_pattern != "*":
+    if _native_file_pattern(file_pattern):
         base_cmd.extend(["--glob", file_pattern])
     for skip_dir in sorted(SKIP_DIRS):
         base_cmd.extend(["--glob", f"!{skip_dir}/**", "--glob", f"!**/{skip_dir}/**"])
@@ -162,7 +256,7 @@ def _search_with_rg(ws: Path, query: str, file_pattern: str) -> list[str] | None
 
     extra = [] if _is_valid_python_regex(query) else ["--fixed-strings"]
     cmd = [*base_cmd, *extra, "--", query, "."]
-    outcome = _stream_search_command(cmd, cwd=ws)
+    outcome = _stream_search_command(cmd, cwd=ws, file_pattern=file_pattern)
     if outcome is None:
         return None
     returncode, matches, stopped_early = outcome
@@ -203,16 +297,17 @@ def _search_with_git_grep(ws: Path, query: str, file_pattern: str) -> list[str] 
         )
     ]
     exclusions.extend([":(exclude,glob)*.egg-info/**", ":(exclude,glob)**/*.egg-info/**"])
-    if file_pattern != "*":
-        pathspecs = ["--", f":(glob)**/{file_pattern}", f":(glob){file_pattern}", *exclusions]
+    if _native_file_pattern(file_pattern):
+        glob = file_pattern if "/" in file_pattern else f"**/{file_pattern}"
+        pathspecs = ["--", f":(glob){glob}", *exclusions]
     else:
         pathspecs = ["--", ".", *exclusions]
 
     cmd = [
-        "git", "-c", "core.quotePath=false", "grep", "-n", "-I", "-i",
+        "git", "grep", "-H", "-z", "-n", "-I", "-i", "--no-color", "--no-textconv",
         "--no-index", "--no-exclude-standard", mode_flag, "-e", query, *pathspecs,
     ]
-    outcome = _stream_search_command(cmd, cwd=ws)
+    outcome = _stream_search_command(cmd, cwd=ws, file_pattern=file_pattern)
     if outcome is None:
         return None
     returncode, matches, stopped_early = outcome
@@ -249,45 +344,51 @@ def create_ask_tools(workspace: Path) -> dict[str, Callable]:
 
         Args:
             query: Text or regex pattern to search for.
-            file_pattern: Glob pattern to filter files (e.g. "*.py").
+            file_pattern: Filename glob anywhere or workspace-relative path glob
+                (e.g. "*.py" or "src/**/*.{ts,tsx}").
 
         Returns:
             Matching lines formatted as ``file:line: content``.
         """
         if not query:
             return "Error: query must not be empty."
+        if "\0" in query or "\0" in file_pattern:
+            return "Error: query and file_pattern must not contain NUL."
+        if len(file_pattern) > _MAX_FILE_PATTERN_CHARS:
+            return f"Error: file_pattern exceeds {_MAX_FILE_PATTERN_CHARS} characters."
 
+        file_pattern = file_pattern.replace("\\", "/")
         matches = _search_with_rg(ws, query, file_pattern)
         if matches is None:
             matches = _search_with_git_grep(ws, query, file_pattern)
         if matches is None:
             matches = []
+            accepts = _compile_file_pattern(file_pattern) if file_pattern != "*" else None
             try:
                 pattern = re.compile(query, re.IGNORECASE)
             except re.error:
                 pattern = re.compile(re.escape(query), re.IGNORECASE)
 
-            for dirpath_str, dirnames, filenames in os.walk(ws):
+            for dirpath_str, dirnames, filenames in os.walk(ws, followlinks=False):
+                directory = Path(dirpath_str)
                 dirnames[:] = [
-                    d for d in dirnames if not should_skip_dir(d)
+                    d for d in dirnames if not should_skip_dir(d) and not linked_directory(directory / d)
                 ]
                 for fname in filenames:
-                    if file_pattern != "*" and not fnmatch.fnmatch(fname, file_pattern):
+                    fpath = directory / fname
+                    rel = fpath.relative_to(ws).as_posix()
+                    if accepts and not accepts(rel):
                         continue
-                    fpath = Path(dirpath_str) / fname
                     try:
-                        rel = fpath.relative_to(ws)
-                        if fpath.stat().st_size > _MAX_SEARCH_FILE_BYTES:
+                        data = read_source_bytes(ws, fpath, _MAX_SEARCH_FILE_BYTES)
+                        if data is None:
                             continue
-                        with fpath.open("rb") as fh:
-                            if b"\x00" in fh.read(2048):
-                                continue
-                        text = fpath.read_text(encoding="utf-8", errors="replace")
-                    except (OSError, ValueError):
+                        text = data.decode("utf-8", errors="replace")
+                    except (OSError, RuntimeError):
                         continue
                     for lineno, line in enumerate(text.splitlines(), 1):
                         if pattern.search(line):
-                            matches.append(f"{rel.as_posix()}:{lineno}: {line.rstrip()}")
+                            matches.append(f"{rel}:{lineno}: {line.rstrip()}")
                             if len(matches) >= _MAX_SEARCH_RESULTS:
                                 break
                     if len(matches) >= _MAX_SEARCH_RESULTS:

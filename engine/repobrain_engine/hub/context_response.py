@@ -7,16 +7,15 @@ import json
 import re
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from .context_index import Checkout, read_source
 from .context_evidence import EvidenceSet
+from .context_index import Checkout, read_source
 from .context_knowledge import living_knowledge_fingerprint_parts
-from .context_packing import MAX_BUDGET, _size, pack_living_knowledge
+from .context_packing import MAX_BUDGET, _size, pack_policy, pack_reminders
 from .fact_extraction import is_test_source
-
 
 _OVERSIZED = "Evidence that no page can hold was left out. Read those files directly."
 
@@ -28,9 +27,13 @@ class Page:
     depth: int = 2
     start: int = 0
     is_continuation: bool = False
+    # A later unit may be the only one that fits alongside first-page policy.
+    served: int | None = None
 
     def token(self, kind: str, start: int, *, depth: int | None = None) -> str:
         key = f"{kind}.{depth or self.depth}.{start}"
+        if kind == "evidence" and self.served is not None and start <= self.served:
+            key += f".{self.served}"
         checksum = hashlib.sha256(f"{self.fingerprint}/{key}".encode()).hexdigest()[:24]
         return f"{key}.{checksum}"
 
@@ -66,9 +69,10 @@ class Page:
         fingerprint = digest.hexdigest()
         if not cursor:
             return cls(fingerprint)
-        match = re.fullmatch(r"(repos|evidence|depth)\.([1-8])\.(\d{1,10})\.[a-f0-9]{24}", cursor)
+        match = re.fullmatch(r"(repos|evidence|depth)\.([1-8])\.(\d{1,10})(?:\.(\d{1,10}))?\.[a-f0-9]{24}", cursor)
         if match:
-            page = cls(fingerprint, match[1], int(match[2]), int(match[3]), is_continuation=True)
+            served = int(match[4]) if match[4] else None
+            page = cls(fingerprint, match[1], int(match[2]), int(match[3]), is_continuation=True, served=served)
             if page.token(page.kind, page.start) == cursor:
                 return page
         raise ValueError("Stale or mismatched continuation. Rerun the original query.")
@@ -79,16 +83,16 @@ def _coverage(states: list[dict], depth: int, more: bool, capped: bool) -> tuple
     analysis = Counter(r["analysis"] for r in states if "analysis" in r)
     skipped = sum(row.get("skipped", 0) for row in states)
     rejected = sum(row.get("rejected_claims", 0) for row in states)
-    coverage = dict(
-        selected=len(states),
-        inspected=len(states) - len(missing),
-        analysis=dict(analysis),
-        skipped=skipped,
-        rejected_claims=rejected,
-        depth=depth,
-        depth_limited=more,
-        omitted_repos=len(states),
-    )
+    coverage = {
+        "selected": len(states),
+        "inspected": len(states) - len(missing),
+        "analysis": dict(analysis),
+        "skipped": skipped,
+        "rejected_claims": rejected,
+        "depth": depth,
+        "depth_limited": more,
+        "omitted_repos": len(states),
+    }
     gaps = []
     if missing:
         gaps.append("Unavailable repositories: " + ", ".join(missing))
@@ -230,25 +234,25 @@ def pack_task(
         freshness_gap = _freshness_limitation(living_knowledge)
         if freshness_gap:
             gaps.append(freshness_gap)
-    out = dict(
-        schema="context.v2",
-        partial=coverage["inspected"] != len(states),
-        coverage=coverage,
-        repos=[],
-        matches=count,
-        link_limit_reached=capped,
-        evidence=[],
-        links=[],
-        impact=[],
-        claims=[],
-        checks=[],
-        limitations=gaps,
-        omitted=count,
-        omitted_links=len(links),
-        omitted_impact=len(effects),
-        omitted_claims=len(claims),
-        continuations={},
-    )
+    out = {
+        "schema": "context.v2",
+        "partial": coverage["inspected"] != len(states),
+        "coverage": coverage,
+        "repos": [],
+        "matches": count,
+        "link_limit_reached": capped,
+        "evidence": [],
+        "links": [],
+        "impact": [],
+        "claims": [],
+        "checks": [],
+        "limitations": gaps,
+        "omitted": count,
+        "omitted_links": len(links),
+        "omitted_impact": len(effects),
+        "omitted_claims": len(claims),
+        "continuations": {},
+    }
     if page.kind == "repos":
         return _details(out, page, states, budget)
     by_name = {r["id"]: r for r in states}
@@ -265,29 +269,60 @@ def pack_task(
     ]
     visible = {r["id"] for r in required}
     out["repos"].extend(required)
+    coverage["omitted_repos"] -= len(required)
     cursors = out["continuations"]
     if deeper and page.depth < 8:
         cursors["depth"] = page.token("depth", 0, depth=min(8, page.depth + 2))
-    if len(required) < len(states):
-        cursors["repos"] = page.token("repos", 0)
     if _size(out) > budget:
         raise ValueError("Budget too small for repository diagnostics. Increase --budget.")
 
     index_map = {}
     units = list(_units(items, links, effects, claims))
     length = len(units) + len(result.tail)
-    if length:
-        cursors["evidence"] = page.token("evidence", length)
-        gaps.append("Evidence page is incomplete. Use the continuation or increase --budget.")
+    # Cursors are provisional. A complete page can cost less than its shell
+    # with both continuations and the incomplete-page notice.
     if include_living:
-        out = pack_living_knowledge(out, living_knowledge, budget, has_evidence=bool(length))
-        cursors = out["continuations"]
-        gaps = out["limitations"]
+        out = pack_policy(out, living_knowledge, budget)
+    if len(required) < len(states):
+        cursors["repos"] = page.token("repos", 0)
+    if length:
+        cursors["evidence"] = page.token("evidence", page.start)
+        gaps.append("Evidence page is incomplete. Use the continuation or increase --budget.")
+    tail_room: dict[str, int] = {}
     for offset in range(page.start, length):
+        if offset == page.served:
+            continue
         if offset < len(units):
             field, row, keys = units[offset]
         else:
+            if include_living and not index_map and length > 1:
+                # Every remaining snippet needs its member and a continuation.
+                # Test the lower bound once per member before hashing/redacting
+                # thousands of lazy rows that cannot possibly fit.
+                checkout, path, line = result.tail[offset - len(units)]
+                name = checkout.name
+                if name not in tail_room:
+                    repos = out["repos"] if name in visible else [*out["repos"], by_name[name]]
+                    trial = dict(cursors)
+                    if len(repos) == len(states):
+                        trial.pop("repos", None)
+                    # Even an empty path and text require a checkout prefix,
+                    # two line numbers and the 24-character reference digest.
+                    minimum = {
+                        "repo": name, "path": "", "kind": "source", "lines": [1, 1],
+                        "ref": f"{name}::1:1:" + "0" * 24, "text": "",
+                    }
+                    tail_room[name] = budget - _size({
+                        **out, "repos": repos, "continuations": trial,
+                        "coverage": {**coverage, "omitted_repos": len(states) - len(repos)},
+                        "evidence": [minimum], "omitted": count - 1,
+                    })
+                # Path and both line numbers occur in the row and its ref.
+                # Escaping or a longer end line can only increase the cost.
+                if 2 * len(path) + 4 * (len(str(line)) - 1) > tail_room[name]:
+                    continue
             field, row, keys = "", {"index": len(items) + offset - len(units)}, ("index",)
+        first = include_living and not index_map
         positions = list(dict.fromkeys(row[key] for key in keys if row[key] not in index_map))
         extras = []
         for pos in positions:
@@ -301,7 +336,30 @@ def pack_task(
                 out["repos"].append(by_name[name])
         if field:
             out[field].append({**row, **{key: index_map[row[key]] for key in keys}})
-        size = _size(out)
+        # Charge only cursors and omission counts the committed unit needs.
+        # The final deferred unit may precede one already served with policy.
+        trial = dict(cursors)
+        if len(visible) == len(states):
+            trial.pop("repos", None)
+        following = offset + 1
+        if following == page.served:
+            following += 1
+        if first and offset != page.start:
+            trial["evidence"] = replace(page, served=offset).token("evidence", page.start)
+        elif following < length:
+            trial["evidence"] = page.token("evidence", following)
+        else:
+            trial.pop("evidence")
+        counts = {"omitted": count - len(out["evidence"])}
+        if field:
+            key = f"omitted_{field}"
+            counts[key] = out[key] - 1
+        trial_gaps = gaps if "evidence" in trial else gaps[:-1]
+        size = _size({
+            **out, **counts, "continuations": trial,
+            "coverage": {**coverage, "omitted_repos": len(states) - len(visible)},
+            "limitations": trial_gaps,
+        })
         if size > budget:
             if field:
                 out[field].pop()
@@ -312,10 +370,14 @@ def pack_task(
                 visible.remove(name)
                 out["repos"].pop()
             if not out["evidence"]:
+                if include_living:
+                    # Try the next complete unit. The cursor remembers the
+                    # winner so deferred units remain reachable exactly once.
+                    continue
                 # The next page starts without the notice, so judge the row without it.
                 noted = _OVERSIZED in gaps
-                fresh = size - (_size(_OVERSIZED) + 1 if noted else 0)
-                if include_living or fresh <= budget:
+                fresh = size - (_size(_OVERSIZED) + (len(trial_gaps) > 1) if noted else 0)
+                if fresh <= budget:
                     cursors["evidence"] = page.token("evidence", offset)
                     break
                 # A larger budget cannot help here, and a cursor would stop at the same row.
@@ -327,20 +389,32 @@ def pack_task(
                 raise ValueError(
                     "Budget too small for the next complete evidence row. Increase --budget."
                 )
-            cursors["evidence"] = page.token("evidence", offset)
             break
+        cursors.clear()
+        cursors.update(trial)
+        if "evidence" not in cursors:
+            gaps.pop()
+        out.update(counts)
+        coverage["omitted_repos"] = len(states) - len(visible)
+        # The first unit now includes every endpoint, remapped edge and
+        # required member. Only the remaining space may be spent on prose.
+        if first:
+            pack_reminders(out, living_knowledge, budget)
+            if offset != page.start:
+                break
         # Reserve relevant checks before optional prose can exhaust the page.
         if positions and (field or out["evidence"][-1]["kind"] == "test"):
             checks = _checks(out)
             if _size({**out, "checks": checks}) <= budget:
                 out["checks"] = checks
     else:
-        if cursors.pop("evidence", None) is not None:
+        if include_living and not index_map and length:
+            gaps[-1] = "No complete evidence fits with policy. Use the continuation."
+        elif cursors.pop("evidence", None) is not None:
             gaps.pop()
 
-    out["omitted"] -= len(out["evidence"])
-    for field in ("links", "impact", "claims"):
-        out[f"omitted_{field}"] -= len(out[field])
+    if include_living and not out["evidence"]:
+        pack_reminders(out, living_knowledge, budget)
     checks = _checks(out)
     if _size({**out, "checks": checks}) <= budget:
         out["checks"] = checks
@@ -355,7 +429,7 @@ def pack_task(
     if len(out["repos"]) == len(states):
         out["continuations"].pop("repos", None)
     out["repos"].sort(key=lambda r: r["id"])
-    coverage["omitted_repos"] -= len(out["repos"])
+    coverage["omitted_repos"] = len(states) - len(out["repos"])
     if _size(out) > budget:
         raise ValueError("Budget too small for response. Increase --budget.")
     return out

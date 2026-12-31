@@ -6,7 +6,6 @@ import json
 from collections import defaultdict
 from typing import Any
 
-
 MAX_BUDGET = 100000
 
 
@@ -80,7 +79,7 @@ def _compact_living_item(field: str, item: Any) -> Any | None:
     elif field == "guardrails":
         keep = (
             "id", "pitfall_id", "title", "matcher", "forbidden_calls", "forbidden_regex", "scope_glob",
-            "pitfall_status", "is_fresh", "repo",
+            "exclude_glob", "case_sensitive", "match_comments", "pitfall_status", "is_fresh", "repo",
         )
     else:
         return None
@@ -88,24 +87,11 @@ def _compact_living_item(field: str, item: Any) -> Any | None:
     return compact if len(compact) < len(item) else None
 
 
-def pack_living_knowledge(
-    out: dict,
-    living: dict[str, Any],
-    budget: int,
-    *,
-    has_evidence: bool = False,
-) -> dict:
-    """Pack living knowledge at highest priority before any code evidence.
+def pack_policy(out: dict, living: dict[str, Any], budget: int) -> dict:
+    """Reserve the smallest complete policy before considering any evidence.
 
-    Order inside ``living_knowledge``:
-      1. Explicit freshness warnings (``needs_review`` / ``expired``)
-      2. Fresh graduated guardrails (pitfalls + guardrail specs) and standalone guardrails
-      3. Fresh active pitfalls and advisory reminders
-      4. Fresh active decisions (including legacy ``decisions/log.md``)
-      5. Stale (``needs_review`` then ``expired``) pitfalls, decisions and drifted guardrails
-      6. Project rules (``.repobrain/rules.md``), cleanly truncated if needed
-
-    Always respects ``budget`` without raising unless even the empty shell cannot fit.
+    Linked matchers live on the pitfall. The guardrails array indexes them by
+    repository and ID. Standalone matchers carry their own scope and exclusions.
     """
     lk: dict[str, Any] = {
         "priority": "highest",
@@ -114,124 +100,80 @@ def pack_living_knowledge(
         "decisions": [],
         "rules": [],
         "warnings": [],
-        "omitted": 0,
+        "omitted": sum(len(living.get(key, [])) for key in ("decisions", "rules", "warnings"))
+        + sum(not p.get("guardrail") for p in living.get("pitfalls", [])),
     }
     packed = _insert_living_knowledge_top(out, lk)
-    if _size(packed) > budget:
+    linked = set()
+    for pitfall in living.get("pitfalls", []):
+        if not pitfall.get("guardrail"):
+            continue
+        linked.add((pitfall.get("repo"), pitfall["guardrail"]["id"]))
+        required = ("id", "repo", "tag", "priority", "status", "was_graduated", "guardrail")
+        lk["pitfalls"].append({k: pitfall[k] for k in required if k in pitfall})
+    for rule in living.get("guardrails", []):
+        if (rule.get("repo"), rule["id"]) in linked:
+            ref = {k: rule[k] for k in ("id", "repo", "pitfall_id", "pitfall_status", "is_fresh") if k in rule}
+            ref["enforced"] = rule.get("pitfall_status") != "expired"
+            lk["guardrails"].append(ref)
+        else:
+            lk["guardrails"].append(_compact_living_item("guardrails", rule) or rule)
+    size = _size(packed)
+    if size > budget:
         raise ValueError(
-            f"Budget too small for repository status and living knowledge ({_size(packed)} characters). "
+            f"Budget too small for repository status and living knowledge policy ({size} characters). "
             "Increase --budget."
         )
+    return packed
 
-    def _try_append(field: str, item: Any) -> bool:
+
+def pack_reminders(out: dict, living: dict[str, Any], budget: int) -> None:
+    """Use only space left after mandatory matchers and the first code unit."""
+    lk = out["living_knowledge"]
+    policy = {(p.get("repo"), p["id"]): p for p in living.get("pitfalls", []) if p.get("guardrail")}
+    standalone = {
+        (g.get("repo"), g["id"]): g for g in living.get("guardrails", []) if not g.get("pitfall_id")
+    }
+    optional = [p for p in living.get("pitfalls", []) if not p.get("guardrail")]
+    decisions = living.get("decisions", [])
+    rules = living.get("rules", [])
+    warnings = living.get("warnings", [])
+
+    def append(field: str, item: Any) -> None:
+        lk["omitted"] -= 1
         lk[field].append(item)
-        if _size(packed) <= budget:
-            return True
-        lk[field].pop()
+        if _size(out) <= budget:
+            return
         compact = _compact_living_item(field, item)
         if compact is not None:
-            lk[field].append(compact)
-            if _size(packed) <= budget:
-                return True
-            lk[field].pop()
+            lk[field][-1] = compact
+            if _size(out) <= budget:
+                return
+        lk[field].pop()
         lk["omitted"] += 1
-        return False
 
-    # 1. Freshness warnings first so stale/expired status is never hidden.
-    for warning in living.get("warnings") or []:
-        _try_append("warnings", warning)
+    for warning in warnings:
+        append("warnings", warning)
 
-    guardrails = list(living.get("guardrails") or [])
-    guardrail_by_key: dict[tuple[str | None, str], dict[str, Any]] = {
-        (g.get("repo"), str(g["id"])): g for g in guardrails
-    }
-    placed_guardrails: set[tuple[str | None, str]] = set()
+    # Restore optional review details when they fit, without duplicating matchers.
+    for field, originals in (("pitfalls", policy), ("guardrails", standalone)):
+        for index, compact in enumerate(lk[field]):
+            original = originals.get((compact.get("repo"), compact["id"]))
+            if original:
+                lk[field][index] = original
+                if _size(out) > budget:
+                    lk[field][index] = compact
 
-    pitfalls = list(living.get("pitfalls") or [])
-    decisions = list(living.get("decisions") or [])
-
-    # 2. Fresh graduated guardrails (highest priority). Pack each graduated pitfall
-    #    together with its matching guardrail entry so tight budgets keep both.
-    for pitfall in pitfalls:
-        if pitfall.get("status") != "graduated_to_guardrail":
-            continue
-        embedded = pitfall.get("guardrail")
-        matched_guardrail: dict[str, Any] | None = None
-        if isinstance(embedded, dict) and embedded.get("id"):
-            gkey = (pitfall.get("repo"), str(embedded["id"]))
-            if gkey in guardrail_by_key and gkey not in placed_guardrails:
-                placed_guardrails.add(gkey)
-                matched_guardrail = guardrail_by_key[gkey]
-        if matched_guardrail is None:
-            _try_append("pitfalls", pitfall)
-            continue
-        lk["pitfalls"].append(pitfall)
-        lk["guardrails"].append(matched_guardrail)
-        if _size(packed) <= budget:
-            continue
-        lk["pitfalls"].pop()
-        lk["guardrails"].pop()
-        compact_p = _compact_living_item("pitfalls", pitfall) or pitfall
-        compact_g = _compact_living_item("guardrails", matched_guardrail) or matched_guardrail
-        lk["pitfalls"].append(compact_p)
-        lk["guardrails"].append(compact_g)
-        if _size(packed) <= budget:
-            continue
-        # The embedded rule carries the same matcher and scope.
-        lk["guardrails"][-1] = {k: v for k, v in compact_g.items() if k == "id" or embedded.get(k) != v}
-        if _size(packed) <= budget:
-            continue
-        lk["pitfalls"].pop()
-        lk["guardrails"].pop()
-        _try_append("pitfalls", pitfall)
-        _try_append("guardrails", matched_guardrail)
-
-    for guardrail in guardrails:
-        gkey = (guardrail.get("repo"), str(guardrail["id"]))
-        if gkey in placed_guardrails or not guardrail.get("is_fresh", True):
-            continue
-        placed_guardrails.add(gkey)
-        _try_append("guardrails", guardrail)
-
-    # 3. Fresh active pitfalls and advisory reminders.
-    for pitfall in pitfalls:
-        if pitfall.get("status") in ("active", "advisory_reminder"):
-            _try_append("pitfalls", pitfall)
-
-    # 4. Fresh active decisions (structured + legacy log.md).
+    for pitfall in optional:
+        append("pitfalls", pitfall)
     for decision in decisions:
-        if decision.get("status") == "active":
-            _try_append("decisions", decision)
+        append("decisions", decision)
+    for rule in rules:
+        if _fit_rule_entry(out, lk, rule, budget):
+            lk["omitted"] -= 1
 
-    # 5. Stale items (needs_review, then expired) with explicit markers preserved.
-    for status in ("needs_review", "expired"):
-        for pitfall in pitfalls:
-            if pitfall.get("status") == status:
-                _try_append("pitfalls", pitfall)
-        for decision in decisions:
-            if decision.get("status") == status:
-                _try_append("decisions", decision)
-        if status == "needs_review":
-            for guardrail in guardrails:
-                gkey = (guardrail.get("repo"), str(guardrail["id"]))
-                if gkey not in placed_guardrails:
-                    placed_guardrails.add(gkey)
-                    _try_append("guardrails", guardrail)
-
-    # 6. Project rules (.repobrain/rules.md). Reserve modest evidence headroom on
-    #    generous budgets so a multi-KB rules.md does not starve all code hits.
-    rules = list(living.get("rules") or [])
-    if rules:
-        reserve = min(600, budget // 4) if (has_evidence and budget >= 2000) else 0
-        for rule in rules:
-            used_now = _size(packed)
-            target_limit = budget - reserve if used_now + reserve < budget else budget
-            if not _fit_rule_entry(packed, lk, rule, target_limit):
-                if target_limit < budget and _fit_rule_entry(packed, lk, rule, budget):
-                    continue
-                lk["omitted"] += 1
-
-    return packed
+    # Stale linked rules were reserved up front but must follow fresh reminders.
+    lk["pitfalls"].sort(key=lambda p: {"needs_review": 1, "expired": 2}.get(p["status"], 0))
 
 
 def _pack(
@@ -258,7 +200,10 @@ def _pack(
             f"Budget too small for repository status ({used} characters). Increase --budget."
         )
     if living_knowledge is not None:
-        out = pack_living_knowledge(out, living_knowledge, budget, has_evidence=bool(items))
+        out = pack_policy(out, living_knowledge, budget)
+        remaining = budget - _size(out)
+        reserve = next((cost for row in items if (cost := _size(row)) <= remaining), 0)
+        pack_reminders(out, living_knowledge, budget - reserve)
         used = _size(out)
     # Evidence IDs are positions within this response. Stable refs are only for expansion.
     by_index = {}

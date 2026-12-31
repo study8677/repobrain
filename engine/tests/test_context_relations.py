@@ -4,7 +4,6 @@ import json
 import re
 
 import pytest
-
 from repobrain_engine.hub.context_relations import (
     extract_relations,
     impact_relations,
@@ -551,6 +550,8 @@ message Response {}"""
         ': "pb.ShippingStub"',
         ": Optional[pb.ShippingStub]",
         ": pb.ShippingStub | None",
+        ': Annotated[\n        pb.ShippingStub,\n        "tracked",\n    ]',
+        ': (\n        Annotated[pb.ShippingStub, tag(name="ship")]\n        | None\n    )',
     ],
 )
 def test_python_stub_binding_uses_constructor_and_respects_scope(annotation):
@@ -568,9 +569,47 @@ def unrelated(client):
         *_rows("api", "shipping.proto", "service Shipping { rpc Track(A) returns (B); }"),
     ]
     client, _ = records
-    assert (client["role"], client["key"], client["line"]) == ("client", "Shipping/Track", 3)
+    assert (client["role"], client["key"], client["line"]) == (
+        "client", "Shipping/Track", 3 + annotation.count("\n")
+    )
+    assert (client["symbol"], client["owner"]) == ("ship", 1)
     [link] = link_relations(records)
     assert (link["source"], link["target"], link["confidence"]) == (0, 1, "candidate")
+
+
+def test_bom_preserves_function_ownership_and_isolates_python_stubs():
+    source = """def ship():
+    client = pb.ShippingStub(channel)
+    client.Track(req)
+    requests.get('/orders')
+
+def unrelated(client):
+    client.Local(req)
+"""
+    rows = extract_relations("client.py", "\ufeff" + source)
+    assert rows == extract_relations("client.py", source)
+    assert [(row["key"], row["symbol"], row["owner"]) for row in rows] == [
+        ("Shipping/Track", "ship", 1), ("GET /orders", "ship", 1)
+    ]
+
+
+def test_multiline_annotation_invalidates_only_the_reassigned_stub():
+    source = """client = pb.ShippingStub(channel)
+other = pb.ShopStub(channel)
+client: Annotated[
+    pb.ShippingStub,
+    "tracked",
+] = replacement
+client.Local(req)
+other.GetItem(req)
+client: Optional[
+    pb.ShippingStub
+] = pb.ReturnsStub(channel)
+client.Refund(req)
+"""
+    assert [row["key"] for row in extract_relations("client.py", source)] == [
+        "Shop/GetItem", "Returns/Refund"
+    ]
 
 
 def test_python_stub_annotation_alone_never_binds_a_client():
@@ -581,6 +620,42 @@ client: "Other" = other
 client.Track(request)
 """
     assert extract_relations("client.py", source) == []
+
+
+def test_python_stub_bindings_ignore_keywords_defaults_and_comparisons():
+    source = """def ship():
+    client: Annotated[
+        pb.ShippingStub, tag(client=True)
+    ] = pb.ShippingStub(channel)
+    log(client=other)
+    other: Annotated[
+        Local, tag(client=True)
+    ] = replacement
+    if client == expected:
+        client.Track(req)
+    log(client=pb.ShopStub(channel))
+    client.Status(req)
+
+def local(client=pb.ShopStub(channel)):
+    client.Local(req)
+"""
+    rows = extract_relations("client.py", "\ufeff" + source.replace("\n", "\r\n"))
+    assert [(r["key"], r["symbol"]) for r in rows] == [
+        ("Shipping/Track", "ship"), ("Shipping/Status", "ship"),
+    ]
+
+
+def test_annotated_stub_attributes_do_not_alias_bare_names():
+    source = """def ship(self, client):
+    self.client: Optional[
+        pb.ShippingStub
+    ] = pb.ShippingStub(channel)
+    client.Local(req)
+    self.client.Track(req)
+    self.client = other
+    self.client.Local(req)
+"""
+    assert [r["key"] for r in extract_relations("client.py", source)] == ["Shipping/Track"]
 
 
 def test_rpc_qualified_paths_prevent_collisions_and_disclose_declarations():
@@ -1230,6 +1305,87 @@ def test_event_ambiguity_counts_distinguish_equal_values_in_different_fields():
     assert [(e["source"], e["confidence"]) for e in edges] == [(0, "matched"), (1, "ambiguous")]
 
 
+@pytest.mark.parametrize(
+    ("path", "source"),
+    [
+        ("send.py", """bus.publish("orders.new", item, namespace="orders",
+            cluster="prod", broker="blue", **{"retry": 3})"""),
+        ("send.py", """bus.publish(topic="orders.new", **{"retry": 3},
+            **{"namespace": "orders", "cluster": "prod", "broker": "blue"})"""),
+        ("send.ts", """producer.send({topic: "orders.new", ...{retry: 3},
+            namespace: "orders", cluster: "prod", broker: "blue", messages: records})"""),
+        ("send.js", """bus.publish({...{topic: "orders.new", namespace: "orders"},
+            cluster: "prod", ...{"broker": "blue"}, ...{}},)"""),
+    ],
+)
+def test_static_event_options_retain_scope_and_exclude_other_brokers(path, source):
+    records = [
+        *_rows("api", path, source),
+        *_rows("jobs", "save.py", "subscribe('orders.new', namespace='orders', cluster='prod', broker='blue')"),
+        *_rows("other", "save.py", "subscribe('orders.new', namespace='orders', cluster='prod', broker='green')"),
+    ]
+    assert records[0]["scope"] == "namespace=orders, cluster=prod, broker=blue"
+    [edge] = link_relations(records)
+    assert (edge["source"], edge["target"], edge["confidence"]) == (0, 1, "matched")
+
+
+@pytest.mark.parametrize("options", [
+    "**opts", "**{key: 3}", "**{'retry': 3, **opts}", "**{'retry': 3} | opts",
+    r"**{'br\x6fker': 'green'}",
+])
+def test_unknown_python_unpack_cannot_confirm_event_scope(options):
+    source = f"publish('orders.new', item, broker='blue', {options})"
+    [row] = extract_relations("send.py", source)
+    assert row["broker"] == "" and "scope" not in row
+
+
+@pytest.mark.parametrize("spread", [
+    "...opts", "...{[key]: 3}", "...{retry: 3, ...opts}", "...{retry: 3} || opts",
+    r"...{'br\u006fker': 'green'}", "...{get broker() { return value }}",
+    "...{retry: 3}, get broker() { return value }", "...{retry: 3}, [key]: value",
+])
+def test_unknown_js_spread_cannot_confirm_event_topic(spread):
+    source = f"producer.send({{topic: 'orders.new', broker: 'blue', {spread}}})"
+    assert extract_relations("send.js", source) == []
+
+
+@pytest.mark.parametrize(("path", "source"), [
+    ("send.py", "publish('orders.new', broker='blue', **{'broker': 'green'})"),
+    ("send.ts", "producer.send({topic: 'orders.new', ...{broker: 'blue'}, broker: 'green'})"),
+])
+def test_duplicate_unpacked_event_field_is_unknown(path, source):
+    [row] = extract_relations(path, source)
+    assert row["broker"] == "" and "scope" not in row
+
+
+def test_unpacked_event_values_preserve_unknowns_and_broker_hygiene():
+    source = "publish('orders.new', namespace='orders', **{'broker': host})"
+    [row] = extract_relations("send.py", source)
+    assert row["namespace"] == "orders" and row["broker"] == ""
+    assert row["scope"] == "namespace=orders"
+    unsafe = "producer.send({topic: 'orders.new', ...{broker: 'amqp://user:pass@broker'}})"
+    assert extract_relations("send.js", unsafe) == []
+
+
+def test_event_options_require_literal_fields_and_keep_subscription_owner():
+    assert extract_relations("send.py", "publish({'topic': 'payload'})") == []
+    assert extract_relations("send.js", "producer.send({topic:'a'} || {topic:'b'})") == []
+    [row] = extract_relations("send.ts", "producer.send({topic:'orders', messages: data.items},)")
+    assert row["key"] == "orders"
+    [row] = extract_relations("send.py", "publish('orders', **{'broker': ['blue']})")
+    assert row["broker"] == "" and "scope" not in row
+    [row] = extract_relations("worker.py", """@bus.subscribe('orders',
+    **{'broker': 'blue'})
+def consume(event): pass
+""")
+    assert (row["symbol"], row["owner"], row["broker"]) == ("consume", 3, "blue")
+
+
+def test_event_unpack_does_not_relax_http_extraction():
+    assert extract_relations("client.ts", "fetch('/orders', {method: 'POST', ...{retry: 3}})") == []
+    assert extract_relations("api.py", "@app.route('/orders', methods=['POST'], **{'retry': 3})") == []
+
+
 def test_combined_event_scope_preserves_broker_url_hygiene():
     call = "publish('orders.new', item, namespace='orders', broker='amqp://{host}/v1?debug=true')"
     assert extract_relations("send.py", call.format(host="user:password@broker")) == []
@@ -1461,7 +1617,7 @@ def test_scoped_lookup_does_not_build_a_full_join(monkeypatch):
     from repobrain_engine.hub import context_relations as relations
 
     records = [
-        dict(repo="noise", path=f"{role}-{i}.py", kind="event", key="global", role=role)
+        {"repo": "noise", "path": f"{role}-{i}.py", "kind": "event", "key": "global", "role": role}
         for role in ("publisher", "subscriber")
         for i in range(1000)
     ]
@@ -1536,7 +1692,7 @@ def _routed_links(records):
             for j, other in enumerate(records)
             if other["role"] != "client" and other["repo"] == service
         ]
-        scoped = [dict(records[i], key=target)] + [records[j] for j in kept[1:]]
+        scoped = [dict(row, key=target)] + [records[j] for j in kept[1:]]
         links += [
             dict(link, source=kept[link["source"]], target=kept[link["target"]])
             for link in link_relations(scoped)
@@ -1684,7 +1840,7 @@ def _continuations(records, seeds, *, limit=512):
 
 def _refund_chain(*, notification=True, cycle=False):
     def row(repo, owner, kind, role, key):
-        return dict(repo=repo, path="main.py", owner=owner, kind=kind, role=role, key=key)
+        return {"repo": repo, "path": "main.py", "owner": owner, "kind": kind, "role": role, "key": key}
 
     # The normalized relations model the existing web -> API -> worker fixture.
     records = [
@@ -1832,25 +1988,35 @@ def test_literal_base_url_maps_to_the_prefixed_route_and_keeps_call_site(base):
     "client_text",
     [
         # An unrelated instance does not inherit another instance's prefix.
-        'const api = axios.create({ baseURL: "/v2" });\n'
-        "const client = axios.create();\n"
-        'export const refund = () => client.post("/refund");\n',
+        (
+            'const api = axios.create({ baseURL: "/v2" });\n'
+            "const client = axios.create();\n"
+            'export const refund = () => client.post("/refund");\n'
+        ),
         # Computed base URL.
-        "const api = axios.create({ baseURL: BASE });\n"
-        'export const refund = () => api.post("/refund");\n',
+        (
+            "const api = axios.create({ baseURL: BASE });\n"
+            'export const refund = () => api.post("/refund");\n'
+        ),
         # Template literal.
-        "const api = axios.create({ baseURL: `/${version}` });\n"
-        'export const refund = () => api.post("/refund");\n',
+        (
+            "const api = axios.create({ baseURL: `/${version}` });\n"
+            'export const refund = () => api.post("/refund");\n'
+        ),
         # Reassigned client.
-        'let api = axios.create({ baseURL: "/v2" });\n'
-        "api = axios.create();\n"
-        'export const refund = () => api.post("/refund");\n',
+        (
+            'let api = axios.create({ baseURL: "/v2" });\n'
+            "api = axios.create();\n"
+            'export const refund = () => api.post("/refund");\n'
+        ),
         # Shadowed client.
-        'const api = axios.create({ baseURL: "/v2" });\n'
-        "export function refund() {\n"
-        "    const api = axios.create();\n"
-        '    return api.post("/refund");\n'
-        "}\n",
+        (
+            'const api = axios.create({ baseURL: "/v2" });\n'
+            "export function refund() {\n"
+            "    const api = axios.create();\n"
+            '    return api.post("/refund");\n'
+            "}\n"
+        ),
     ],
 )
 def test_unresolved_or_unrelated_instance_keeps_the_unprefixed_key(client_text):

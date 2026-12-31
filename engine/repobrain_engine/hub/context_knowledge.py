@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ._path_hints import _GENERIC_PATH_ROOTS, _MODULE_SUFFIXES, _question_path_hints
 from ._utils import redact_secrets
 from .context_evidence import EvidenceSet, source_item
 from .context_index import Checkout, matching_paths, read_source
@@ -149,6 +150,8 @@ def _current(match: Match, repo: Checkout, inputs: dict, digests: dict) -> bool:
     span = claim.evidence[0]
     lines = repo.lines(span.file)
     excerpt = "\n".join(lines[span.start_line - 1 : span.end_line])
+    if span.start_line == 1 and span.excerpt.startswith("\ufeff") and span.file in repo._bom_paths:
+        excerpt = "\ufeff" + excerpt
     return bool(
         span.end_line <= len(lines)
         and span.excerpt
@@ -339,8 +342,6 @@ _LIVING_KNOWLEDGE_FILES = (
     GUARDRAILS_FILENAME,
     LEGACY_DECISIONS_RELPATH,
 )
-_PATH_HINT_RE = re.compile(r"(?<![:\w/])(?:\./)?(?:[\w.-]+/)+[\w.-]*")
-_MODULE_SUFFIXES = (".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs", ".java", ".rb")
 
 
 def _living_knowledge_paths(root: Path) -> list[Path]:
@@ -373,50 +374,6 @@ def living_knowledge_fingerprint_parts(roots: Iterable[Path]) -> list[tuple[str,
         seen.add(resolved)
         parts.extend(_read_snapshot(resolved, lambda resolved=resolved: _fingerprints(resolved)))
     return parts
-
-
-_GENERIC_PATH_ROOTS = frozenset({"src", "lib", "pkg", "app", "apps", "packages", "engine", "cli", "tests", "test"})
-
-
-def _extract_path_hints(task: str, anchors: Sequence[str]) -> list[str]:
-    """Extract workspace-relative path or directory prefixes mentioned in the query."""
-    hints: list[str] = []
-    for text in (task, *anchors):
-        if not text:
-            continue
-        for match in _PATH_HINT_RE.finditer(text):
-            raw = match.group(0).strip().rstrip(".,;:!?)'\"")
-            while raw.startswith("./"):
-                raw = raw[2:]
-            raw = raw.rstrip("/")
-            if not raw or ".." in raw.split("/") or "://" in raw:
-                continue
-            if raw not in hints:
-                hints.append(raw)
-    return hints
-
-
-def _sanitize_query_paths(text: str) -> str:
-    """Replace inline path prefixes with their non-generic segments so 'src/' does not match every src/ record."""
-    def _replace(match: re.Match[str]) -> str:
-        raw = match.group(0).strip().rstrip(".,;:!?)'\"")
-        if "://" in raw or ".." in raw.split("/"):
-            return match.group(0)
-        parts = [p for p in raw.removeprefix("./").strip("/").split("/") if p]
-        useful: list[str] = []
-        for idx, part in enumerate(parts):
-            if idx == 0 and part.casefold() in _GENERIC_PATH_ROOTS:
-                continue
-            stem = part
-            for suffix in _MODULE_SUFFIXES:
-                if stem.endswith(suffix):
-                    stem = stem[: -len(suffix)]
-                    break
-            if stem and stem not in ("__init__", "index", "main"):
-                useful.append(stem)
-        return " ".join(useful)
-
-    return _PATH_HINT_RE.sub(_replace, text)
 
 
 def _module_variants(path: str) -> list[str]:
@@ -512,6 +469,10 @@ def _shape_embedded_guardrail(guardrail: Mapping[str, Any]) -> dict[str, Any]:
         "id": str(guardrail["id"]),
         "scope_glob": list(guardrail.get("scope_glob") or []),
     }
+    if guardrail.get("case_sensitive") is False:
+        shaped["case_sensitive"] = False
+    if guardrail.get("match_comments"):
+        shaped["match_comments"] = True
     if guardrail.get("matcher"):
         shaped["matcher"] = guardrail["matcher"]
     if guardrail.get("forbidden_calls"):
@@ -614,6 +575,23 @@ def _shape_decision(item: Mapping[str, Any], *, repo: str | None) -> dict[str, A
     return shaped
 
 
+def _context_warnings(warnings: list[str]) -> list[str]:
+    """Summarize repeated diagnostics per store without hiding single IDs."""
+    groups: dict[str, list[str]] = {}
+    for warning in warnings:
+        match = re.match(r"^\[(EXPIRED|NEEDS_REVIEW)\] (pitfall|decision) ", warning)
+        key = match[0] if match else warning
+        groups.setdefault(key, []).append(warning)
+    result = []
+    for key, group in groups.items():
+        if len(group) == 1:
+            result.append(group[0])
+        else:
+            source = PITFALLS_FILENAME if "pitfall" in key else DECISIONS_FILENAME
+            result.append(f"{key}count={len(group)}. Review .repobrain/{source}")
+    return result
+
+
 def collect_living_knowledge(
     checkouts: Mapping[str, Checkout],
     *,
@@ -645,13 +623,7 @@ def collect_living_knowledge(
     if not targets:
         return None
 
-    hint_paths = _extract_path_hints(task, anchors)
-    query_parts = [
-        _sanitize_query_paths(part.strip())
-        for part in (task, *anchors)
-        if part and part.strip()
-    ]
-    query_text = " ".join(dict.fromkeys(p.strip() for p in query_parts if p.strip()))
+    query_parts = list(dict.fromkeys(part.strip() for part in (task, *anchors) if part and part.strip()))
     base_symbols = list(
         dict.fromkeys(
             s.strip()
@@ -660,16 +632,21 @@ def collect_living_knowledge(
         )
     )
 
-    paths_by_repo: dict[str, list[str]] = {name: [] for name in checkouts}
+    paths_by_repo: dict[str, dict[str, None]] = {name: {} for name in checkouts}
+    # Module aliases are for retrieval only. Never let tests.pay bypass a
+    # guardrail exclusion on tests/pay.py.
+    files_by_repo: dict[str, set[str]] = {name: set() for name in checkouts}
     symbols_by_repo: dict[str, list[str]] = {name: list(base_symbols) for name in checkouts}
 
-    def _add_path(repo_name: str, rel_path: str) -> None:
-        bucket = paths_by_repo.setdefault(repo_name, [])
-        if rel_path and rel_path not in bucket:
-            bucket.append(rel_path)
+    def _add_path(repo_name: str, rel_path: str, *, is_file: bool = True) -> None:
+        if is_file:
+            files_by_repo[repo_name].add(rel_path)
+        bucket = paths_by_repo[repo_name]
+        if not rel_path or rel_path in bucket:
+            return
+        bucket[rel_path] = None
         for variant in _module_variants(rel_path):
-            if variant not in bucket:
-                bucket.append(variant)
+            bucket[variant] = None
 
     def _add_symbol(repo_name: str, symbol: str) -> None:
         cleaned = symbol.strip()
@@ -702,9 +679,19 @@ def collect_living_knowledge(
         if repo_name in checkouts:
             for sym in syms:
                 _add_symbol(repo_name, sym)
-    for repo_name in checkouts:
-        for hint in hint_paths:
-            _add_path(repo_name, hint)
+
+    def query_hints(root: Path) -> tuple[list[str], str]:
+        hints = [_question_path_hints(part, root) for part in query_parts]
+        paths = list(dict.fromkeys(path for names, _ in hints for path in names))
+        text = " ".join(dict.fromkeys(q.strip() for _, q in hints if q.strip()))
+        return paths, text
+
+    queries = {}
+    for name, checkout in checkouts.items():
+        hints, queries[name] = query_hints(checkout.root)
+        for hint in hints:
+            if hint not in files_by_repo[name]:
+                _add_path(name, hint, is_file=hint in checkout.files)
 
     all_pitfalls: list[dict[str, Any]] = []
     all_decisions: list[dict[str, Any]] = []
@@ -715,14 +702,18 @@ def collect_living_knowledge(
     multi_target = len(checkouts) > 1 or project_root is not None
 
     for label, root, is_project in targets:
+        rule_paths: set[str] = set()
         if is_project:
+            hint_paths, query_text = query_hints(root)
             query_paths: list[str] = []
             for repo_name, checkout in sorted(checkouts.items()):
                 repo_root = checkout.root.expanduser().resolve()
-                for rel in paths_by_repo.get(repo_name, []):
+                for rel in paths_by_repo[repo_name]:
                     candidate = (repo_root / rel).resolve()
                     if ("/" in rel or candidate.exists()) and candidate.is_relative_to(root):
                         proj_rel = candidate.relative_to(root).as_posix()
+                        if rel in files_by_repo[repo_name]:
+                            rule_paths.add(proj_rel)
                         if proj_rel not in query_paths:
                             query_paths.append(proj_rel)
                     if rel not in query_paths:
@@ -736,8 +727,10 @@ def collect_living_knowledge(
                     if sym not in query_symbols:
                         query_symbols.append(sym)
         else:
-            query_paths = paths_by_repo.get(label, [])
+            query_text = queries[label]
+            query_paths = list(paths_by_repo[label])
             query_symbols = symbols_by_repo.get(label, base_symbols)
+            rule_paths = files_by_repo[label]
 
         res = query_living_knowledge(
             root,
@@ -747,6 +740,7 @@ def collect_living_knowledge(
             include_rules=True,
             max_pitfalls=MAX_CONTEXT_PITFALLS,
             recurring_only=True,
+            rule_paths=sorted(rule_paths),
         )
         repo_tag = label if multi_target else None
         for pitfall in res["pitfalls"]:
@@ -767,7 +761,7 @@ def collect_living_knowledge(
             if repo_tag is not None:
                 rule_entry["repo"] = repo_tag
             all_rules.append(rule_entry)
-        for warning in res["warnings"]:
+        for warning in _context_warnings(res["warnings"]):
             tagged = f"[{label}] {warning}" if multi_target else warning
             if tagged not in all_warnings:
                 all_warnings.append(tagged)
@@ -775,7 +769,9 @@ def collect_living_knowledge(
     if not (all_pitfalls or all_decisions or all_guardrails or all_rules or all_warnings):
         return None
 
-    all_pitfalls.sort(key=lambda r: (_status_rank(r), -r.get("score", 0), r.get("repo", ""), r["id"]))
+    all_pitfalls.sort(
+        key=lambda r: (_status_rank(r), -r["score"], -r["confidence"], r.get("repo", ""), r["id"])
+    )
     # Each root is already limited; apply the same limit to the combined list and
     # drop the guardrails that only came along with a pitfall left out here.
     kept_pitfalls = select_recurring_pitfalls(all_pitfalls, MAX_CONTEXT_PITFALLS)
