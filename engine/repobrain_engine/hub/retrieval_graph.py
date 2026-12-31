@@ -19,13 +19,16 @@ import inspect
 import json
 import os
 import re
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 from uuid import uuid4
 
 from repobrain_engine.hub._utils import env_int, redact_secrets
-from repobrain_engine.hub.storage import knowledge_root
+from repobrain_engine.hub.storage import (
+    atomic_write_json, atomic_write_text, graph_store_lock, knowledge_root,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -68,29 +71,12 @@ def _redact_jsonable(value: object) -> object:
     return value
 
 
-def _trim_file_to_last_lines(path: Path, max_lines: int) -> None:
-    """Keep only the most recent N lines in a text file."""
-    if max_lines <= 0 or not path.exists() or not path.is_file():
-        return
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return
-    if len(lines) <= (max_lines * 2):
-        return
-    trimmed = "\n".join(lines[-max_lines:]) + "\n"
-    try:
-        path.write_text(trimmed, encoding="utf-8")
-    except OSError:
-        return
-
-
 def _prune_retrieval_artifacts(out_dir: Path, max_retrievals: int) -> None:
     """Keep only the latest retrieval graph artifact groups (.json/.md/.mmd)."""
     if max_retrievals <= 0 or not out_dir.exists() or not out_dir.is_dir():
         return
 
-    json_files = sorted(out_dir.glob("*.json"))
+    json_files = sorted(out_dir.glob("*.json"), key=lambda p: p.stem.rsplit("_", 2)[-2:])
     if len(json_files) <= max_retrievals:
         return
 
@@ -99,11 +85,7 @@ def _prune_retrieval_artifacts(out_dir: Path, max_retrievals: int) -> None:
         base = jf.with_suffix("")
         for suffix in (".json", ".md", ".mmd"):
             target = base.with_suffix(suffix)
-            try:
-                if target.exists():
-                    target.unlink()
-            except OSError:
-                continue
+            target.unlink(missing_ok=True)
 
 
 def jsonable(value: object) -> object:
@@ -274,39 +256,43 @@ def record_retrieval_graph(
         "edges": edges,
     }
 
-    if mode == "full":
-        out_dir = knowledge_root(workspace) / "retrieval_graphs"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        safe_tool = re.sub(r"[^0-9A-Za-z_-]", "_", tool_name)
-        base = out_dir / f"{safe_tool}_{retrieval_id}"
-
-        (base.with_suffix(".json")).write_text(
-            json.dumps(graph, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        (base.with_suffix(".md")).write_text(
-            render_retrieval_graph_markdown(graph),
-            encoding="utf-8",
-        )
-        (base.with_suffix(".mmd")).write_text(
-            render_retrieval_graph_mermaid(graph),
-            encoding="utf-8",
-        )
-
-        max_artifacts = env_int("RB_RETRIEVAL_ARTIFACT_MAX_FILES", 300, minimum=1)
-        _prune_retrieval_artifacts(out_dir, max_artifacts)
-
-    _append_knowledge_graph_store(workspace, graph)
+    _append_knowledge_graph_store(workspace, graph, full=mode == "full")
 
 
-def _append_knowledge_graph_store(workspace: Path, graph: dict[str, object]) -> None:
-    """Append retrieval graph nodes/edges into normalized graph store files.
+def _retained_rows(path: Path, graph: dict, kind: str, limit: int) -> list[dict]:
+    """Bound memory even when a refresh exported a large initial graph."""
+    rows = deque(maxlen=limit)
+    if path.is_file():
+        with path.open(encoding="utf-8") as stream:
+            rows.extend(line for line in stream if line.strip())
+    additions = graph.get(kind + "s", [])
+    retained = [json.loads(line) for line in rows]
+    for item in additions:
+        retained.append({
+            "schema": f"repobrain-graph-{kind}-v1",
+            "retrieval_id": graph["retrieval_id"],
+            "tool_name": graph.get("tool_name", "unknown"),
+            kind: item,
+        })
+    return retained[-limit:]
 
-    This is the persistent graph layer consumed by Graph Skill.
-    """
-    graph_dir = knowledge_root(workspace) / "graph"
-    graph_dir.mkdir(parents=True, exist_ok=True)
 
+def _append_knowledge_graph_store(workspace: Path, graph: dict, *, full: bool = False) -> None:
+    """Serialize append, retention and latest-context publication as one operation."""
+    root = knowledge_root(workspace)
+    with graph_store_lock(root):
+        if full:
+            out_dir = root / "retrieval_graphs"
+            safe_tool = re.sub(r"[^0-9A-Za-z_-]", "_", graph["tool_name"])
+            base = out_dir / f"{safe_tool}_{graph['retrieval_id']}"
+            atomic_write_json(base.with_suffix(".json"), graph)
+            atomic_write_text(base.with_suffix(".md"), render_retrieval_graph_markdown(graph))
+            atomic_write_text(base.with_suffix(".mmd"), render_retrieval_graph_mermaid(graph))
+            _prune_retrieval_artifacts(out_dir, env_int("RB_RETRIEVAL_ARTIFACT_MAX_FILES", 300, minimum=1))
+        _update_store(root / "graph", graph)
+
+
+def _update_store(graph_dir: Path, graph: dict) -> None:
     nodes_file = graph_dir / "nodes.jsonl"
     edges_file = graph_dir / "edges.jsonl"
     latest_file = graph_dir / "latest_graph_context.md"
@@ -317,35 +303,19 @@ def _append_knowledge_graph_store(workspace: Path, graph: dict[str, object]) -> 
     raw_input = jsonable(graph.get("raw_input", {}))
     raw_output = str(graph.get("raw_output", ""))
 
-    nodes = graph.get("nodes", [])
-    if isinstance(nodes, list):
-        with nodes_file.open("a", encoding="utf-8") as fh:
-            for n in nodes:
-                if not isinstance(n, dict):
-                    continue
-                record = {
-                    "schema": "repobrain-graph-node-v1",
-                    "retrieval_id": retrieval_id,
-                    "tool_name": tool_name,
-                    "node": n,
-                }
-                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-        _trim_file_to_last_lines(nodes_file, max_rows)
-
-    edges = graph.get("edges", [])
-    if isinstance(edges, list):
-        with edges_file.open("a", encoding="utf-8") as fh:
-            for e in edges:
-                if not isinstance(e, dict):
-                    continue
-                record = {
-                    "schema": "repobrain-graph-edge-v1",
-                    "retrieval_id": retrieval_id,
-                    "tool_name": tool_name,
-                    "edge": e,
-                }
-                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-        _trim_file_to_last_lines(edges_file, max_rows)
+    nodes = _retained_rows(nodes_file, graph, "node", max_rows)
+    edges = _retained_rows(edges_file, graph, "edge", max_rows)
+    # Node and edge counts differ. Drop remnants of older retrievals already
+    # evicted from the other file so both views cover the same calls.
+    node_ids = {row["retrieval_id"] for row in nodes}
+    edge_ids = {row["retrieval_id"] for row in edges}
+    retained = node_ids & edge_ids if nodes and edges else node_ids | edge_ids
+    retained.add(retrieval_id)
+    for path, rows in ((nodes_file, nodes), (edges_file, edges)):
+        atomic_write_text(path, "".join(
+            json.dumps(row, ensure_ascii=False) + "\n"
+            for row in rows if row["retrieval_id"] in retained
+        ))
 
     latest_lines = [
         "# Latest Graph Context",
@@ -367,7 +337,7 @@ def _append_knowledge_graph_store(workspace: Path, graph: dict[str, object]) -> 
         f"- {nodes_file}",
         f"- {edges_file}",
     ]
-    latest_file.write_text("\n".join(latest_lines), encoding="utf-8")
+    atomic_write_text(latest_file, "\n".join(latest_lines))
 
 
 # ---------------------------------------------------------------------------

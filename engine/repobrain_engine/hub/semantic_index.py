@@ -7,6 +7,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from repobrain_engine.hub._constants import SKIP_DIRS, SOURCE_CODE_EXTS
+from repobrain_engine.hub._utils import MAX_SOURCE_BYTES, read_source_bytes
 from repobrain_engine.hub.language_adapters import FileSemantics, get_language_adapter
 
 
@@ -51,7 +52,15 @@ def analyze_source_file(
     adapter = get_language_adapter(abs_path)
     resolved_rel_path = rel_path or abs_path.relative_to(workspace).as_posix()
     if content is None:
-        content = abs_path.read_text(encoding="utf-8", errors="replace")
+        raw = read_source_bytes(workspace, abs_path, MAX_SOURCE_BYTES)
+        if raw is None:
+            raise ValueError(f"Ineligible semantic input: {resolved_rel_path}")
+        content = raw.decode("utf-8")
+    # Python and Go also have direct callers and handle the signature at
+    # their parser boundaries. Strip it exactly once for every adapter.
+    if adapter.name not in {"python", "go"}:
+        content = content.removeprefix("\ufeff")
+    content = content.replace("\r\n", "\n").replace("\r", "\n")
     return adapter.analyze(workspace, abs_path, resolved_rel_path, content)
 
 
@@ -83,7 +92,10 @@ def build_semantic_index(
         skip_dirs=skip_dirs,
     ):
         try:
-            files.append(analyze_source_file(root, abs_path, rel_path=rel_path))
+            raw = read_source_bytes(root, abs_path, MAX_SOURCE_BYTES)
+            if raw is None:
+                continue
+            files.append(analyze_source_file(root, abs_path, rel_path=rel_path, content=raw.decode("utf-8")))
         except OSError:
             continue
         count += 1

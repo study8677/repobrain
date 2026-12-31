@@ -35,6 +35,7 @@ class PythonLanguageAdapter:
             Extracted Python file semantics.
         """
         del workspace, abs_path
+        content = content.removeprefix("\ufeff")
         module_name = self._module_name(rel_path)
         package_name = (
             module_name[:-9]

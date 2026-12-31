@@ -14,7 +14,7 @@ import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Mapping
 
 from repobrain_engine.hub._constants import SOURCE_CODE_EXTS
 from repobrain_engine.hub.semantic_index import SemanticIndex, build_semantic_index
@@ -39,6 +39,27 @@ def _env_file_limit(name: str, default: int | None) -> int | None:
     if value <= 0:
         return None
     return value
+
+
+def validate_graph(graph: Mapping[str, object]) -> None:
+    """Require an unambiguous local node inventory and resolvable edges."""
+    nodes, edges = graph.get("nodes"), graph.get("edges")
+    if not isinstance(nodes, list) or not nodes or not isinstance(edges, list):
+        raise ValueError("Missing knowledge graph inventory.")
+    ids = set()
+    for node in nodes:
+        if (not isinstance(node, dict) or not isinstance(node.get("id"), str)
+                or not node["id"] or node["id"] in ids
+                or not isinstance(node.get("type"), str) or not node["type"]):
+            raise ValueError("Invalid or duplicate knowledge graph node.")
+        ids.add(node["id"])
+    for edge in edges:
+        if (not isinstance(edge, dict) or not isinstance(edge.get("type"), str)
+                or not edge["type"] or any(
+                    not isinstance(edge.get(key), str) or edge[key] not in ids
+                    for key in ("from", "to")
+                )):
+            raise ValueError("Invalid knowledge graph edge or missing endpoint.")
 
 
 def build_knowledge_graph(root: Path, report: "ScanReport") -> dict[str, object]:
@@ -116,7 +137,7 @@ def build_knowledge_graph(root: Path, report: "ScanReport") -> dict[str, object]
             continue
         node.update(file_semantics)
 
-    return {
+    graph = {
         "schema": "repobrain-knowledge-graph-v2",
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "workspace": str(root.resolve()),
@@ -141,6 +162,8 @@ def build_knowledge_graph(root: Path, report: "ScanReport") -> dict[str, object]
         "nodes": nodes,
         "edges": edges,
     }
+    validate_graph(graph)
+    return graph
 
 
 def _extract_semantic_edges(
@@ -162,6 +185,7 @@ def _extract_semantic_edges(
         rel_path
         for rel_path in sorted(report.file_metadata)
         if f"file:{rel_path}" in existing_file_ids
+        and not report.file_metadata[rel_path].get("is_binary")
         and Path(rel_path).suffix.lower() in SOURCE_CODE_EXTS
     ]
     semantic_file_limit = _env_file_limit(

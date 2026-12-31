@@ -19,7 +19,7 @@ from ._utils import redact_secrets, run_git
 from .storage import active_generation_root, atomic_write_json
 
 SNAPSHOT_SCHEMA_VERSION = 1
-GROUPING_VERSION = "functional-groups-v4"
+GROUPING_VERSION = "functional-groups-v5"
 
 
 class IncrementalRefreshError(RuntimeError):
@@ -138,21 +138,20 @@ def load_active_snapshot(workspace: Path) -> dict[str, object] | None:
 def _group_inventory(workspace: Path, previous: Mapping[str, object] | None = None) -> dict[str, object]:
     """Build stable Agent groups and typed group dependency edges."""
     from repobrain_engine.hub.module_grouping import group_files, load_module_files
-    from repobrain_engine.hub.scanner import detect_modules, resolve_module_path
+    from repobrain_engine.hub.scanner import discover_modules
 
     previous_groups = dict((previous or {}).get("groups", {}) or {})
     unused_previous = set(previous_groups)
     raw_groups: list[tuple[str, object]] = []
-    for module in detect_modules(workspace):
-        files = load_module_files(resolve_module_path(workspace, module), workspace)
+    for module in discover_modules(workspace):
+        files = load_module_files(workspace / module.directory, workspace, owned_paths=module.files)
         for group in group_files(files, workspace):
-            raw_groups.append((module, group))
+            raw_groups.append((module.identifier, group))
 
     module_groups: dict[str, list[str]] = defaultdict(list)
     for module, group in raw_groups:
         module_groups[module].append(group.name)
-    if previous is not None:
-        check_group_paths(module_groups)
+    check_group_paths(module_groups)
 
     groups: dict[str, dict[str, object]] = {}
     file_to_group: dict[str, str] = {}

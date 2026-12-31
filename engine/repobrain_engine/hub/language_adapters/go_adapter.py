@@ -72,6 +72,7 @@ class GoLanguageAdapter:
         Returns:
             Extracted Go file semantics.
         """
+        content = content.removeprefix("\ufeff")
         package_name = self._package_name(content)
         package_identity = self._package_identity(workspace, abs_path, rel_path)
         imports = self._extract_imports(content)
@@ -408,7 +409,7 @@ class GoLanguageAdapter:
             go_mod = current / "go.mod"
             if go_mod.is_file():
                 try:
-                    for line in go_mod.read_text(encoding="utf-8").splitlines():
+                    for line in go_mod.read_text(encoding="utf-8-sig").splitlines():
                         match = _GO_MOD_MODULE_RE.match(line)
                         if match:
                             if match["quoted"]:

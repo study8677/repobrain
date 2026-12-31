@@ -63,10 +63,11 @@ from repobrain_engine.hub.storage import (
     write_run_record,
 )
 
-from ._utils import redact_secrets
+from ._utils import is_source_text, redact_secrets
 from .refresh_execution import group_concurrency
 from .refresh_lifecycle import (
     generation_config,
+    load_incremental_recovery,
     publish_candidate,
     read_json_object,
     save_recovery,
@@ -103,7 +104,7 @@ def build_workspace_snapshot(
                 # A shared source may be summarized into several groups. Its
                 # original bytes also anchor the inherited facts of those groups.
                 path = workspace / rel_path.removeprefix("[summary] ")
-                content = path.read_text(encoding="utf-8", errors="replace")
+                content = path.read_bytes().decode("utf-8")
             hashed_lines.append(f"{rel_path}\0{_content_hash(content)}")
         group_hashes[group_id] = _content_hash("\n".join(sorted(hashed_lines)))
     merkle_root = _content_hash(
@@ -129,8 +130,10 @@ def build_workspace_snapshot(
 
 
 def _git_blob(workspace: Path, revision: str, path: str) -> str | None:
-    result = _run_git(workspace, ["show", f"{revision}:{path}"])
-    return result.stdout if result.returncode == 0 else None
+    result = _run_git(workspace, ["show", f"{revision}:{path}"], text=False)
+    if result.returncode or not is_source_text((result.stdout,)):
+        return None
+    return result.stdout.decode("utf-8")
 
 
 def _semantic_summary(workspace: Path, rel_path: str, content: str | None) -> tuple[list[str], str, list[str]]:
@@ -284,10 +287,13 @@ async def _execute_incremental(
             root, status, "module_docs",
             success="success" if plan.affected_group_ids else "skipped",
         ):
+            plan.validate_decisions()
             await execute_affected_groups(workspace, snapshot, plan.affected_group_ids, model, status)
-            for key, group in snapshot["groups"].items():
-                if key in plan.affected_group_ids and status.groups.get(key) != "success":
+            for key in plan.affected_group_ids:
+                expected = "success" if key in snapshot["groups"] else "skipped"
+                if status.groups.get(key) != expected:
                     raise IncrementalRefreshError(f"Missing successful completion of group {key}.")
+            for group in snapshot["groups"].values():
                 # Unaffected groups retain their verified artifacts.
                 status.modules[group["module"]] = "success"
 
@@ -313,11 +319,13 @@ async def _resume_failed_generation(
 ) -> RefreshStatus:
     """Reuse only valid checkpoints from the matching incremental task."""
     group_concurrency()
-    plan = ImpactPlan.model_validate_json((generation_root / "impact_plan.json").read_text(encoding="utf-8"))
-    snapshot = _load_snapshot_from_root(generation_root)
     recovery = read_json_object(generation_root / "resume.json")
-    if snapshot is None or recovery is None or not isinstance(recovery.get("config"), dict):
-        raise IncrementalRefreshError("Resumable generation is missing its snapshot or recovery configuration.")
+    if recovery is None:
+        raise IncrementalRefreshError("Missing incremental recovery journal.")
+    try:
+        plan, snapshot = load_incremental_recovery(generation_root, recovery)
+    except (OSError, ValueError, TypeError) as exc:
+        raise IncrementalRefreshError("Inconsistent incremental recovery. Replan the refresh.") from exc
     if model is None:
         from repobrain_engine.config import get_settings
 

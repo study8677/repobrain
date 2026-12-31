@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 
 from ._constants import SKIP_DIRS, SOURCE_CODE_EXTS
 from ._utils import (
+    MAX_SOURCE_BYTES,
     linked_directory,
     read_source_bytes,
     redact_secrets,
@@ -22,8 +23,8 @@ from .storage import control_root, use_knowledge_root
 from .versions import workspace_head
 
 # Bump whenever extraction semantics change, including previously empty results.
-_INDEX_VERSION = 19
-_MAX_BYTES = 2 * 1024 * 1024
+_INDEX_VERSION = 20
+_MAX_BYTES = MAX_SOURCE_BYTES
 _EXTENSIONS = SOURCE_CODE_EXTS | {
     ".proto",
     ".vue",  # Text-only evidence; excluded from static relation extraction (_EXTS).

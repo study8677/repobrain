@@ -68,7 +68,7 @@ def _numbered_sources(workspace: Path, group: FileGroup) -> str:
         if f.rel_path.startswith("[summary] "):
             continue
         source = read_source(workspace, f.rel_path)
-        if source is None or source.splitlines() != f.content.splitlines():
+        if source is None or source != f.content:
             raise ValueError(f"Changed or ineligible analysis input: {f.rel_path}")
         parts.append("File: " + f.rel_path)
         parts.extend(f"{i}|{line}" for i, line in enumerate(redact_secrets(source).splitlines(), 1))

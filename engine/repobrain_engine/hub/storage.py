@@ -299,13 +299,15 @@ def _try_prune_generation(entry: Path) -> bool:
 def use_knowledge_root(path: Path) -> Iterator[Path]:
     """Temporarily route all storage-aware readers/writers to ``path``.
 
-    When ``path`` is an existing generation directory under ``generations/``,
+    When ``path`` is a generation directory under ``generations/``,
     holds a blocking shared read lease so concurrent GC defers pruning it until
     every reader finishes.
     """
     resolved = path.expanduser().resolve()
     lease_fd: int | None = None
-    if resolved.is_dir() and resolved.parent.name == GENERATIONS_DIRNAME:
+    if resolved.parent.name == GENERATIONS_DIRNAME:
+        if not resolved.is_dir():
+            raise FileNotFoundError(f"Missing knowledge generation: {resolved.name}")
         lease_path = _generation_lease_path(resolved)
         lease_fd = os.open(lease_path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
@@ -374,17 +376,20 @@ def create_generation(
             raise FileNotFoundError(f"Missing source generation: {active}")
     else:
         active = active_generation_root(workspace) if clone_active else None
+    target.mkdir()
+    # Hide even a partially copied snapshot from legacy version discovery.
+    # save_recovery replaces this marker once the task inputs are durable.
+    atomic_write_json(target / "resume.json", {"invalidated": True})
     if active is not None:
-        shutil.copytree(
-            active,
-            target,
-            copy_function=_copy_generation_file,
-            ignore=shutil.ignore_patterns(_READ_LEASE_FILENAME),
-        )
-        # A candidate must never inherit its parent's publication receipt.
-        (target / "published.json").unlink(missing_ok=True)
-    else:
-        target.mkdir(parents=True)
+        # The retrieval store can still be changing in a published generation.
+        with graph_store_lock(active):
+            shutil.copytree(
+                active,
+                target,
+                dirs_exist_ok=True,
+                copy_function=_copy_generation_file,
+                ignore=shutil.ignore_patterns(_READ_LEASE_FILENAME, "published.json", "resume.json"),
+            )
     return target
 
 
@@ -393,6 +398,12 @@ def new_generation_id(head_sha: str | None) -> str:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     suffix = (head_sha or "no-head")[:12]
     return f"{stamp}-{suffix}"
+
+
+def _finish_publication(directory: Path, pointer: dict[str, object]) -> None:
+    """A receipt is evidence of a committed pointer, never an intent to commit."""
+    atomic_write_json(directory / "published.json", pointer)
+    (directory / "resume.json").unlink(missing_ok=True)
 
 
 def promote_generation(
@@ -420,8 +431,15 @@ def promote_generation(
     }
     root.mkdir(parents=True, exist_ok=True)
     pointer = root / CURRENT_FILENAME
-    atomic_write_json(generation_root / "published.json", payload)
+    # Repair a crash after a previous pointer switch before retiring that
+    # pointer. While it is current the generation is already authoritative.
+    prior = read_current_pointer(workspace)
+    if prior and prior["generation"] != generation:
+        previous = root / GENERATIONS_DIRNAME / str(prior["generation"])
+        if (previous / "resume.json").exists():
+            _finish_publication(previous, prior)
     atomic_write_json(pointer, payload)
+    _finish_publication(generation_root, payload)
     # Compatibility/diagnostic marker only.  Incremental truth comes from the
     # active generation pointer and its snapshot.
     atomic_write_text(root / ".last_refresh_sha", head_sha)
@@ -463,6 +481,26 @@ def _release_os_lock(fd: int) -> None:
         import fcntl
 
         fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextmanager
+def graph_store_lock(directory: Path) -> Iterator[None]:
+    """Serialize graph writers on a stable file outside replaceable generations."""
+    control = directory
+    if directory.parent.name == GENERATIONS_DIRNAME and directory.parent.parent.name == ".repobrain":
+        control = directory.parent.parent
+    control.mkdir(parents=True, exist_ok=True)
+    with (control / "graph.lock").open("a+b") as lock:
+        if os.name == "nt":
+            _win_lock_file(lock.fileno(), exclusive=True, non_blocking=False)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            _release_lease_lock(lock.fileno())
 
 
 @contextmanager
@@ -525,6 +563,21 @@ def _keep_generations_limit(override: int | None = None) -> int:
         return DEFAULT_KEEP_GENERATIONS
 
 
+def historical_generation(directory: Path) -> bool:
+    """Exclude unfinished tasks, including receipts left by older writers."""
+    if directory.name.startswith(_PRUNING_PREFIX) or (directory / "resume.json").exists():
+        return False
+    status = directory / "status.json"
+    if status.exists():
+        try:
+            data = json.loads(status.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(data, dict) or data.get("overall_status") != "success":
+            return False
+    return (directory / "published.json").is_file() or (directory / "snapshot.json").is_file()
+
+
 def prune_generations(workspace: Path, *, keep_published: int | None = None) -> list[str]:
     """Prune old generations beyond the retention limit to bound disk usage.
 
@@ -579,7 +632,7 @@ def prune_generations(workspace: Path, *, keep_published: int | None = None) -> 
             else:
                 invalid_or_stale.append(entry)
             continue
-        if (entry / "published.json").is_file() or (entry / "snapshot.json").is_file():
+        if historical_generation(entry):
             published.append(entry)
         else:
             invalid_or_stale.append(entry)

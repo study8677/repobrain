@@ -10,6 +10,7 @@ re-exported here for backward compatibility.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import mimetypes
 import os
@@ -29,7 +30,10 @@ from repobrain_engine.hub._constants import (
     WORKSPACE_ROOT_MODULE_ID,
 )
 from repobrain_engine.hub._source_paths import is_test_directory, is_test_path
-from repobrain_engine.hub._utils import env_float, env_int, is_safe_path, run_git, scan_file_allowed
+from repobrain_engine.hub._utils import (
+    MAX_SOURCE_BYTES, env_float, env_int, is_safe_path, is_source_text, linked_directory,
+    read_source_bytes, run_git, scan_file_allowed,
+)
 
 # ---------------------------------------------------------------------------
 # Re-exports for backward compatibility
@@ -177,6 +181,14 @@ def _classify_file(path: Path) -> tuple[str, str, bool]:
     ext = path.suffix.lower()
     mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
 
+    if ext in SOURCE_CODE_EXTS:
+        if not path.is_file():
+            return "other", mime, False
+        with path.open("rb") as source:
+            text = is_source_text(iter(lambda: source.read(64 * 1024), b""))
+        if not text:
+            return "binary", mime, True
+        return "code", mime, False
     if ext in LANG_MAP:
         return "code", mime, False
     if ext in DOCUMENTATION_EXTS:
@@ -210,17 +222,16 @@ def _update_scan_stats(
     report.file_count += 1
 
     ext = item.suffix.lower()
-    if ext in LANG_MAP:
-        lang = LANG_MAP[ext]
-        report.languages[lang] = report.languages.get(lang, 0) + 1
-
     try:
         size = item.stat().st_size
+        file_type, mime, is_binary = _classify_file(item)
     except OSError:
         report.unreadable_files += 1
         return
 
-    file_type, mime, is_binary = _classify_file(item)
+    if ext in LANG_MAP and not is_binary:
+        lang = LANG_MAP[ext]
+        report.languages[lang] = report.languages.get(lang, 0) + 1
     report.type_distribution[file_type] = report.type_distribution.get(file_type, 0) + 1
     if is_binary:
         report.binary_files += 1
@@ -337,8 +348,10 @@ def _read_file_head(path: Path, max_lines: int) -> str | None:
     if not scan_file_allowed(path):
         return None
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[:max_lines]
-        return "\n".join(lines)
+        raw = read_source_bytes(path.parent, path, MAX_SOURCE_BYTES)
+        if raw is None:
+            return None
+        return "\n".join(raw.decode("utf-8", errors="replace").splitlines()[:max_lines])
     except OSError:
         return None
 
@@ -592,253 +605,140 @@ _MODULE_SKIP_DIRS: frozenset[str] = frozenset({
     "artifacts", ".github", ".agent", ".agents",
 })
 
-# Extensions that count as real source code (not just .md/.json/.yml)
-_CODE_EXTS: frozenset[str] = SOURCE_CODE_EXTS
+_AUTO_SPLIT_THRESHOLD = 6
+_NON_MODULE_DIR_NAMES = frozenset({
+    "docs", "doc", "examples", "example", "samples", "scripts", "tools",
+})
+
+
+@dataclass(frozen=True)
+class Module:
+    """The directory and exact source ownership of a discovered module, relative to root."""
+
+    identifier: str
+    directory: Path
+    files: tuple[Path, ...]
+
+
+def _production_files(root: Path, directory: Path, skip: frozenset[str]) -> list[Path]:
+    from .module_grouping import read_module_source
+
+    files = []
+    for folder, dirs, names in os.walk(directory):
+        parent = Path(folder)
+        dirs[:] = [
+            d for d in dirs if d not in skip and not is_test_directory(d)
+            and not d.startswith(".") and not d.endswith(".egg-info")
+            and not linked_directory(parent / d)
+        ]
+        for name in names:
+            path = parent / name
+            if not is_test_path(name) and read_module_source(root, path) is not None:
+                files.append(path.relative_to(root))
+    return sorted(files)
 
 
 def list_root_module_files(root: Path) -> list[Path]:
-    """Return analyzable source files that live directly under *root*.
+    """Return analyzable production sources directly under the workspace root."""
+    from .module_grouping import read_module_source
 
-    Args:
-        root: Project root directory.
+    return [
+        path for path in sorted(root.iterdir())
+        if path.is_file() and not is_test_path(path.name)
+        and read_module_source(root, path) is not None
+    ]
 
-    Returns:
-        Sorted list of direct child files that count as source code.
-    """
-    files: list[Path] = []
-    try:
-        for item in sorted(root.iterdir()):
-            if not item.is_file() or not scan_file_allowed(item):
+
+def partition_module(top: Path, files: list[Path]) -> list[Module]:
+    """Split once, preserving files outside the selected children in their parent."""
+    threshold = env_int("RB_AUTO_SPLIT_THRESHOLD", _AUTO_SPLIT_THRESHOLD, minimum=1)
+
+    def children(parent: Path) -> dict[Path, list[Path]]:
+        grouped: dict[Path, list[Path]] = {}
+        for path in files:
+            if not path.is_relative_to(parent) or path.parent == parent:
                 continue
-            if item.name.startswith("."):
-                continue
-            if item.suffix.lower() in SOURCE_CODE_EXTS and not is_test_path(item.name):
-                files.append(item)
-    except OSError:
-        return []
-    return files
+            name = path.parts[len(parent.parts)]
+            grouped.setdefault(parent / name, []).append(path)
+        return grouped
 
+    direct = children(top)
+    split = {p: paths for p, paths in direct.items() if not p.name.startswith("_")}
+    if len(split) < threshold:
+        primary = [p for p in direct if p.name.lower() not in _NON_MODULE_DIR_NAMES]
+        split = {}
+        if len(primary) == 1:
+            split = {p: paths for p, paths in children(primary[0]).items() if not p.name.startswith("_")}
+            if len(split) < 3:
+                split = {}
 
-def _dir_has_code(directory: Path, venv_dirs: set[str]) -> bool:
-    """Only schedule modules with production code for document generation."""
-    if is_test_directory(directory.name):
-        return False
-    skip = _MODULE_SKIP_DIRS | venv_dirs
-    for dirpath_str, dirnames, filenames in os.walk(directory):
-        dirnames[:] = [
-            d for d in dirnames
-            if d not in skip and not is_test_directory(d)
-            and not d.startswith(".") and not d.endswith(".egg-info")
-        ]
-        for fname in filenames:
-            if (
-                Path(fname).suffix.lower() in _CODE_EXTS
-                and not is_test_path(fname)
-                and scan_file_allowed(Path(dirpath_str) / fname)
-            ):
-                return True
-    return False
-
-
-def detect_modules(root: Path) -> list[str]:
-    """Detect code modules using pure directory structure (language-agnostic).
-
-    Top-level directories are scanned first.  When a top-level directory
-    has many code-bearing sub-directories (≥ ``_AUTO_SPLIT_THRESHOLD``),
-    it is automatically split into sub-modules.
-
-    **Two-level resolution:** When a top-level directory contains exactly
-    one code-bearing child directory (e.g. ``engine/repobrain_engine/``),
-    the detection descends one level and checks for auto-split there.
-    This is fully language-agnostic — no ``__init__.py`` or any other
-    language-specific marker is required.
-
-    Only directories with production source files are treated as modules.
-
-    Args:
-        root: Project root directory.
-
-    Returns:
-        List of module identifiers.  Two-level modules use underscore
-        separators (e.g. ``"engine_hub"``) so they remain safe for
-        agent names and filesystem paths. A workspace-root source module
-        is represented by ``WORKSPACE_ROOT_MODULE_ID``.
-    """
-    skip = _MODULE_SKIP_DIRS.copy()
-    venv_dirs = _find_venv_dirs(root)
-    skip = skip | venv_dirs
-
-    modules: list[str] = []
-    try:
-        for item in sorted(root.iterdir()):
-            if not item.is_dir() or item.is_symlink():
-                continue
-            if item.name.startswith(".") or item.name in skip:
-                continue
-            if item.name.endswith(".egg-info"):
-                continue
-            if not _dir_has_code(item, venv_dirs):
-                continue
-
-            # Try auto-split at top level first
-            child_subs = _detect_sub_modules_any_lang(item, item.name, venv_dirs, skip)
-            if len(child_subs) >= _AUTO_SPLIT_THRESHOLD:
-                modules.extend(child_subs)
-                continue
-
-            # Two-level: if top dir has exactly one code-bearing child,
-            # descend one level and try auto-split there.
-            inner = _find_single_code_child(item, venv_dirs, skip)
-            if inner is not None:
-                deep_subs = _detect_sub_modules_any_lang(inner, item.name, venv_dirs, skip)
-                if len(deep_subs) >= 3:
-                    modules.extend(deep_subs)
-                    continue
-
-            # Fallback: treat entire top-level dir as one module
-            modules.append(item.name)
-    except OSError:
-        pass
-
-    if list_root_module_files(root):
-        modules.append(WORKSPACE_ROOT_MODULE_ID)
-
+    modules = [
+        Module(f"{top.name}_{child.name}", child, tuple(paths))
+        for child, paths in sorted(split.items())
+    ]
+    owned = {path for module in modules for path in module.files}
+    residual = tuple(path for path in files if path not in owned)
+    if residual:
+        modules.append(Module(top.name, top, residual))
     return modules
 
 
-#: When a top-level directory has this many or more code-bearing
-#: sub-directories, auto-split into sub-modules (language-agnostic).
-_AUTO_SPLIT_THRESHOLD = int(os.environ.get("RB_AUTO_SPLIT_THRESHOLD", "6"))
+def discover_modules(root: Path) -> list[Module]:
+    """Resolve directory boundaries once, before creating agents or naming artifacts."""
+    skip = _MODULE_SKIP_DIRS | _find_venv_dirs(root)
+    modules = []
+    for directory in sorted(root.iterdir()):
+        if (not directory.is_dir() or linked_directory(directory)
+                or directory.name.startswith(".") or directory.name.endswith(".egg-info")
+                or directory.name in skip or is_test_directory(directory.name)):
+            continue
+        files = _production_files(root, directory, skip)
+        modules.extend(partition_module(Path(directory.name), files))
+
+    # Keep direct names stable. Distinguish flattened paths which share an
+    # identifier with a direct directory or another split module.
+    direct = {m.identifier for m in modules if len(m.directory.parts) == 1}
+    used = {WORKSPACE_ROOT_MODULE_ID}
+    result = []
+    for module in modules:
+        name = module.identifier
+        if name in used or (name in direct and len(module.directory.parts) > 1):
+            suffix = hashlib.sha256(module.directory.as_posix().encode()).hexdigest()[:10]
+            name = f"{name}_{suffix}"
+            if name in used or name in direct:
+                raise ValueError(f"Module identifier collision for {module.directory}")
+        used.add(name)
+        result.append(Module(name, module.directory, module.files))
+    root_files = tuple(p.relative_to(root) for p in list_root_module_files(root))
+    if root_files:
+        result.append(Module(WORKSPACE_ROOT_MODULE_ID, Path("."), root_files))
+    return result
 
 
-_NON_MODULE_DIR_NAMES: frozenset[str] = frozenset({
-    "docs", "doc", "examples", "example", "samples",
-    "scripts", "tools",
-})
-"""Directory names that are not considered primary code modules when
-resolving two-level module structure (e.g. ``engine/tests/`` is not
-the main code package of ``engine/``)."""
-
-
-def _find_single_code_child(
-    top_dir: Path,
-    venv_dirs: set[str],
-    skip: set[str],
-) -> Path | None:
-    """Find the single primary code-bearing child directory inside *top_dir*.
-
-    Language-agnostic: checks for any directory containing source code,
-    not for any language-specific marker.  Directories whose names match
-    common non-module patterns (tests, docs, examples, etc.) are excluded
-    from candidate consideration.
-
-    Returns ``None`` if there are zero or multiple primary candidates.
-
-    Args:
-        top_dir: Parent directory to inspect.
-        venv_dirs: Virtual-environment directory names to skip.
-        skip: Additional directory names to skip.
-
-    Returns:
-        The single primary code-bearing child, or None.
-    """
-    candidates: list[Path] = []
-    try:
-        for child in top_dir.iterdir():
-            if not child.is_dir():
-                continue
-            if child.name.startswith(".") or child.name in skip:
-                continue
-            if child.name.lower() in _NON_MODULE_DIR_NAMES:
-                continue
-            if _dir_has_code(child, venv_dirs):
-                candidates.append(child)
-    except OSError:
-        return None
-    return candidates[0] if len(candidates) == 1 else None
-
-
-def _detect_sub_modules_any_lang(
-    parent_dir: Path,
-    parent_name: str,
-    venv_dirs: set[str],
-    skip: set[str],
-) -> list[str]:
-    """Detect sub-modules by scanning direct child directories for code.
-
-    Unlike :func:`_detect_sub_modules`, this is language-agnostic — it does
-    not require ``__init__.py`` or any inner package structure.  Used for
-    auto-splitting large directories (e.g. TypeScript ``extensions/``).
-
-    Returns module ids as ``"{parent}_{child}"`` (slash-free).
-    """
-    sub_modules: list[str] = []
-    try:
-        for child in sorted(parent_dir.iterdir()):
-            if not child.is_dir():
-                continue
-            if child.name.startswith(".") or child.name.startswith("_"):
-                continue
-            if child.name in skip:
-                continue
-            if _dir_has_code(child, venv_dirs):
-                sub_modules.append(f"{parent_name}_{child.name}")
-    except OSError:
-        pass
-    return sub_modules
+def detect_modules(root: Path) -> list[str]:
+    """Return stable, slash-free identifiers in discovery order."""
+    return [module.identifier for module in discover_modules(root)]
 
 
 def resolve_module_path(root: Path, module_id: str) -> Path:
-    """Resolve a module identifier to its filesystem directory.
-
-    For simple modules the path is ``root / module_id``.  For two-level
-    modules (``"parent_child"``) the path is resolved by scanning for
-    the single code-bearing inner directory (language-agnostic).
-
-    Args:
-        root: Project root directory.
-        module_id: Module identifier returned by :func:`detect_modules`.
-
-    Returns:
-        Absolute path to the module directory, or the workspace root for
-        ``WORKSPACE_ROOT_MODULE_ID``.
-    """
+    """Use the directory that produced a discovered identifier."""
     if module_id == WORKSPACE_ROOT_MODULE_ID:
         return root
+    for module in discover_modules(root):
+        if module.identifier == module_id:
+            return root / module.directory
 
-    # Simple case: top-level directory exists directly
-    direct = root / module_id
-    if direct.is_dir():
-        return direct
-
-    # Two-level case: "parent_child" → root/parent/<inner>/child
-    # OR direct auto-split: "parent_child" → root/parent/child.
-    # Parent directory names can themselves contain underscores
-    # (e.g. ``docs_src_additional_responses`` → ``docs_src/additional_responses``),
-    # so try the longest existing parent prefix first instead of splitting once.
-    if "_" in module_id:
-        parts = module_id.split("_")
-        venv_dirs = _find_venv_dirs(root)
-        skip = _MODULE_SKIP_DIRS | venv_dirs
-        for split_at in range(len(parts) - 1, 0, -1):
-            parent_name = "_".join(parts[:split_at])
-            child_name = "_".join(parts[split_at:])
-            parent_dir = root / parent_name
-            if not parent_dir.is_dir():
-                continue
-            # First try: single code-bearing inner dir
-            inner = _find_single_code_child(parent_dir, venv_dirs, skip)
-            if inner is not None:
-                child_dir = inner / child_name
-                if child_dir.is_dir():
-                    return child_dir
-            # Second try: direct child (extensions_slack → extensions/slack)
-            child_dir = parent_dir / child_name
-            if child_dir.is_dir():
-                return child_dir
-
-    # Fallback
-    return direct
+    # A caller may still hold a child id after a directory falls below the
+    # threshold. Only accept an unambiguous historical directory name.
+    matches = []
+    for parent in root.iterdir():
+        if parent.is_dir() and not linked_directory(parent) and module_id.startswith(parent.name + "_"):
+            child = parent / module_id[len(parent.name) + 1:]
+            if child.is_dir() and not linked_directory(child):
+                matches.append(child)
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous module identifier: {module_id}")
+    return matches[0] if matches else root / module_id
 
 
 def extract_git_insights(root: Path) -> str:
@@ -860,16 +760,17 @@ def extract_git_insights(root: Path) -> str:
     except FileNotFoundError:
         return ""
 
-    modules = detect_modules(root)
+    modules = discover_modules(root)
     if modules:
         freq_lines: list[str] = []
-        for mod in modules:
+        for module in modules:
+            mod = module.identifier
             if mod == WORKSPACE_ROOT_MODULE_ID:
                 # Only the files directly under the root, not every module.
                 pathspec = ":(glob)*"
             else:
                 # A split module's id ("engine_hub") is not its path.
-                pathspec = f"{resolve_module_path(root, mod).relative_to(root).as_posix()}/"
+                pathspec = f":(literal){module.directory.as_posix()}/"
             try:
                 result = run_git(
                     ["rev-list", "--count", "--since=3 months ago", "HEAD", "--", pathspec],

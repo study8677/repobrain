@@ -363,7 +363,7 @@ def build_refresh_module_swarm_v2(
         group_files,
         load_module_files,
     )
-    from repobrain_engine.hub.scanner import detect_modules, resolve_module_path
+    from repobrain_engine.hub.scanner import discover_modules
 
     from .fact_extraction import fact_prompt
     from .group_facts import facts_enabled
@@ -372,14 +372,13 @@ def build_refresh_module_swarm_v2(
     analyze_facts = facts_enabled(settings)
     target = settings.RB_MODULE_DOC_TARGET_CHARS
     template = _COMPACT_MODULE_TEMPLATE if target else _REFRESH_PRELOADED_INSTRUCTIONS_TEMPLATE
-    modules = detect_modules(workspace)
-    if modules_filter is not None:
-        modules = [m for m in modules if m in modules_filter]
     result: list = []
 
-    for mod in modules:
-        mod_path = resolve_module_path(workspace, mod)
-        files = load_module_files(mod_path, workspace)
+    for module in discover_modules(workspace):
+        mod = module.identifier
+        if modules_filter is not None and mod not in modules_filter:
+            continue
+        files = load_module_files(workspace / module.directory, workspace, owned_paths=module.files)
 
         if not files:
             continue

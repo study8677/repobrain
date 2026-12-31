@@ -5,6 +5,7 @@ scanner, ask_tools, host_runner, mcp_server, retrieval_graph, and pipelines.
 """
 from __future__ import annotations
 
+import codecs
 import os
 import re
 import stat
@@ -15,7 +16,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Literal, overload
 
-from repobrain_engine.hub._constants import SKIP_DIRS
+from repobrain_engine.hub._constants import SKIP_DIRS, SOURCE_CODE_EXTS
 
 # ---------------------------------------------------------------------------
 # Environment-variable helpers
@@ -91,6 +92,25 @@ def linked_directory(path: Path) -> bool:
     return bool(path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
+# Keep whitespace and Unicode line/record separators, which can occur in text.
+_NON_TEXT = re.compile(rb"[\x00-\x08\x0e-\x1b\x7f]")
+MAX_SOURCE_BYTES = 2 * 1024 * 1024
+
+
+def is_source_text(chunks: Iterable[bytes]) -> bool:
+    """Check the entire input, retaining BOMs and original line endings."""
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    try:
+        for data in chunks:
+            if _NON_TEXT.search(data):
+                return False
+            decoder.decode(data)
+        decoder.decode(b"", final=True)
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
 def read_source_bytes(
     root: Path, path: Path, limit: int, *, first_line_pattern: re.Pattern[bytes] | None = None,
 ) -> bytes | None:
@@ -120,7 +140,11 @@ def read_source_bytes(
         if b"\0" in head:
             return None
         data = head + stream.read(info.st_size + 1 - len(head))
-    return data if len(data) == info.st_size and b"\0" not in data else None
+    if len(data) != info.st_size or b"\0" in data:
+        return None
+    if path.suffix.lower() in SOURCE_CODE_EXTS and not is_source_text((data,)):
+        return None
+    return data
 
 
 _refresh_inputs: ContextVar[frozenset[Path] | None] = ContextVar("rb_refresh_inputs", default=None)

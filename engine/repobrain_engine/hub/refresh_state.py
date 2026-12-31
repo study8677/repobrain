@@ -216,6 +216,10 @@ def _refresh_artifact_valid(path: Path, *, allow_empty: bool = False) -> bool:
             return False
         if path.suffix == ".json":
             payload = json.loads(content)
+            if path.name == "knowledge_graph.json" and isinstance(payload, dict):
+                from .knowledge_graph import validate_graph
+
+                validate_graph(payload)
             required_type = list if path.name == "module_registry.json" else dict
             return isinstance(payload, required_type)
         if path.suffix == ".jsonl":
