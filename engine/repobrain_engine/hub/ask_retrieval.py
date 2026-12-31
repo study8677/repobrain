@@ -445,6 +445,9 @@ def _build_retrieval_semantic_answer(workspace: Path, question: str) -> str | No
         data = _read_shell_source(workspace, path)
         if data is not None:
             sh_sources.append((path, data))
+    # Use the same workspace-relative path order as _iter_python_files so the
+    # Ask call sites agree with the standalone query before the result cap.
+    py_files.sort(key=lambda p: p.relative_to(workspace).as_posix())
     py_sites = _CallSites(identifiers, limit=8)
     sh_sites = _CallSites(identifiers, limit=8, shell=True)
     py_defs = _find_function_defs(workspace, identifiers, files=py_files, sites=py_sites)

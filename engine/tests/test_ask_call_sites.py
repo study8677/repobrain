@@ -145,3 +145,83 @@ def test_reversed_filesystem_enumeration_stays_deterministic_under_tight_cap(
         f"{Path('a_pkg') / 'first.py'}:2: return prism_gate(1)",
         f"{Path('a_pkg') / 'second.py'}:2: return prism_gate(2)",
     ]
+
+
+def test_ask_and_standalone_call_sites_agree_under_the_same_cap(tmp_path: Path, monkeypatch) -> None:
+    """Ask's capped call sites match the standalone query across root and nested files."""
+    import os
+
+    from repobrain_engine.hub import ask_retrieval
+
+    (tmp_path / "z_root.py").write_text(
+        """def prism_gate(value):
+    return value
+
+def caller():
+    return prism_gate(0)
+    return prism_gate(1)
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "a_pkg" / "deep").mkdir(parents=True)
+    (tmp_path / "a_pkg" / "first.py").write_text(
+        """def caller():
+    return prism_gate(11)
+    return prism_gate(12)
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "a_pkg" / "deep" / "nested.py").write_text(
+        """def caller():
+    return prism_gate(21)
+    return prism_gate(22)
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "m_pkg").mkdir()
+    (tmp_path / "m_pkg" / "second.py").write_text(
+        """def caller():
+    return prism_gate(31)
+    return prism_gate(32)
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "z_pkg").mkdir()
+    (tmp_path / "z_pkg" / "last.py").write_text(
+        """def caller():
+    return prism_gate(41)
+    return prism_gate(42)
+""",
+        encoding="utf-8",
+    )
+
+    real_walk = os.walk
+
+    def reversed_walk(root, *args, **kwargs):
+        for dirpath, dirnames, filenames in reversed(list(real_walk(root, *args, **kwargs))):
+            yield dirpath, list(reversed(dirnames)), list(reversed(filenames))
+
+    monkeypatch.setattr(ask_retrieval.os, "walk", reversed_walk)
+
+    # Ask uses limit=8; enough genuine calls exist to reach that cap.
+    cap = 8
+    standalone = _find_call_sites(tmp_path, "prism_gate", limit=cap)
+    assert standalone == [
+        f"{Path('a_pkg') / 'deep' / 'nested.py'}:2: return prism_gate(21)",
+        f"{Path('a_pkg') / 'deep' / 'nested.py'}:3: return prism_gate(22)",
+        f"{Path('a_pkg') / 'first.py'}:2: return prism_gate(11)",
+        f"{Path('a_pkg') / 'first.py'}:3: return prism_gate(12)",
+        f"{Path('m_pkg') / 'second.py'}:2: return prism_gate(31)",
+        f"{Path('m_pkg') / 'second.py'}:3: return prism_gate(32)",
+        f"{Path('z_pkg') / 'last.py'}:2: return prism_gate(41)",
+        f"{Path('z_pkg') / 'last.py'}:3: return prism_gate(42)",
+    ]
+
+    answer = ask_retrieval._build_retrieval_semantic_answer(tmp_path, "Where is prism_gate used?")
+    assert answer is not None
+    ask_calls = [
+        line.removeprefix("  - ")
+        for line in answer.splitlines()
+        if line.startswith("  - ")
+    ]
+    assert ask_calls == standalone
