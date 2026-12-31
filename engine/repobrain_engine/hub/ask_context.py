@@ -1,13 +1,17 @@
 """Context building, routing parsing, and health notices for the ask pipeline."""
 from __future__ import annotations
 
-from datetime import datetime
 import json
 import logging
 import os
 import re
+from collections.abc import Sequence
+from datetime import datetime
+from functools import cache
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
+
+import regex
 
 from repobrain_engine.hub._utils import redact_secrets
 from repobrain_engine.hub.living_knowledge import (
@@ -15,7 +19,11 @@ from repobrain_engine.hub.living_knowledge import (
     query_living_knowledge,
     render_living_knowledge_markdown,
 )
-from repobrain_engine.hub.storage import control_root, knowledge_root, read_current_pointer
+from repobrain_engine.hub.storage import (
+    control_root,
+    knowledge_root,
+    read_current_pointer,
+)
 from repobrain_engine.hub.working_context import current_working_context
 
 logger = logging.getLogger(__name__)
@@ -77,7 +85,7 @@ def _host_routing_map(root: Path, documents: dict[str, Path]) -> str:
                 artifact = entry["artifact_path"]
                 summary = entry["summary"]
                 if not isinstance(artifact, str) or not isinstance(summary, str):
-                    raise ValueError("invalid index row")
+                    raise TypeError("invalid index row")
                 label = artifact.removeprefix("agents/")
                 if not artifact.startswith("agents/") or label not in documents or label in summaries:
                     raise ValueError("unexpected document label")
@@ -245,9 +253,16 @@ def _match_to_known_modules(
     return list(dict.fromkeys(selected)), missing
 
 
-_PATH_HINT_RE = re.compile(
-    r"(?<![:A-Za-z0-9_/-])(?:\./)?(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]*"
+# Keep combining marks in the spelling supplied by the user, including Indic
+# vowel signs. Capture line references separately so they never become hints.
+_PATH_CHARS = r"\p{L}\p{N}\p{M}\p{So}_\u200c\u200d.-"
+_PATH_HINT_RE = regex.compile(
+    rf"(?<![:/{_PATH_CHARS}])(?P<path>(?:[{_PATH_CHARS}]++/)+[{_PATH_CHARS}]*+)"
     r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)?"
+)
+_CJK_PREFIX = regex.compile(r"^[\p{Han}\p{Hiragana}\p{Katakana}]+")
+_CJK_SUFFIX = regex.compile(
+    r"\.[A-Za-z][A-Za-z0-9]*(?P<prose>[\p{Han}\p{Hiragana}\p{Katakana}][^/.]*)\Z"
 )
 _GENERIC_PATH_ROOTS = frozenset(
     {"src", "lib", "pkg", "app", "apps", "packages", "engine", "cli", "tests", "test"}
@@ -278,37 +293,66 @@ def _resolve_workspace_from_rb_dir(rb_dir: Path) -> Path:
     return resolved.parent
 
 
-def _extract_question_paths(question: str) -> list[str]:
-    """Extract workspace-relative path or module prefixes mentioned in a question."""
-    if not question:
-        return []
-    hints: list[str] = []
-    for match in _PATH_HINT_RE.finditer(question):
-        raw = match.group(0).strip().rstrip(".,;:!?)'\"")
-        raw = re.sub(r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$", "", raw)
-        while raw.startswith("./"):
-            raw = raw[2:]
-        raw = raw.rstrip("/")
-        if not raw or ".." in raw.split("/") or "://" in raw or "//" in raw:
-            continue
-        if raw not in hints:
-            hints.append(raw)
-    return hints
+def _question_path_hints(question: str, workspace: Path | None) -> tuple[list[str], str]:
+    """Extract and sanitize the same spans, probing only ambiguous CJK boundaries."""
+    hints: dict[str, None] = {}
 
+    @cache
+    def root_names() -> set[str]:
+        # When prose and the entire root share a script there is no lexical
+        # boundary. Read the names once instead of probing every possible cut.
+        if workspace is None:
+            return set()
+        try:
+            return {entry.name for entry in workspace.iterdir()}
+        except OSError as exc:
+            logger.debug("ask: unavailable workspace names (%s)", type(exc).__name__)
+            return set()
 
-def _sanitize_query_paths(question: str) -> str:
-    """Replace inline paths with non-generic segments so ``src/`` never matches every ``src/*`` record."""
-    if not question:
-        return ""
+    @cache
+    def exists(candidate: str) -> bool:
+        if workspace is None or ".." in candidate.split("/"):
+            return False
+        try:
+            # Strict resolution checks existence and containment in one pass.
+            target = (workspace / candidate).resolve(strict=True)
+            return target.is_relative_to(workspace.resolve())
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except (OSError, RuntimeError) as exc:
+            logger.debug("ask: unavailable path hint (%s)", type(exc).__name__)
+            return False
 
-    def _replace(match: re.Match[str]) -> str:
-        raw = match.group(0).strip().rstrip(".,;:!?)'\"")
-        raw = re.sub(r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)$", "", raw)
-        if "://" in raw or "//" in raw or ".." in raw.split("/"):
-            return match.group(0)
-        parts = [p for p in raw.removeprefix("./").strip("/").split("/") if p]
+    def replace(match: regex.Match) -> str:
+        raw = match["path"]
+        if ".." in raw.split("/") or "//" in raw:
+            return match[0]
+        raw = raw.rstrip(".")
+
+        # A real mixed-script name wins over an inferred prose boundary. Try
+        # each side independently when prose touches both ends of the path.
+        leading = _CJK_PREFIX.match(raw)
+        trailing = _CJK_SUFFIX.search(raw)
+        start = leading.end() if leading else 0
+        if start and raw[start] == "/":
+            first = raw[:start]
+            longest = max((name for name in root_names() if first.endswith(name)), key=len, default=first)
+            start -= len(longest)
+        end = trailing.start("prose") if trailing else len(raw)
+        if (start or trailing) and exists(raw):
+            start, end = 0, len(raw)
+        elif start and trailing:
+            if exists(raw[:end]):
+                start = 0
+            elif exists(raw[start:]):
+                end = len(raw)
+
+        path = re.sub(r"^(?:\./)+", "", raw[start:end]).rstrip("/")
+        if not path or ".." in path.split("/"):
+            return match[0]
+        hints[path] = None
         useful: list[str] = []
-        for idx, part in enumerate(parts):
+        for idx, part in enumerate(path.split("/")):
             if idx == 0 and part.casefold() in _GENERIC_PATH_ROOTS:
                 continue
             stem = part
@@ -318,9 +362,20 @@ def _sanitize_query_paths(question: str) -> str:
                     break
             if stem and stem not in ("__init__", "index", "main"):
                 useful.append(stem)
-        return " ".join(useful)
+        return raw[:start] + " ".join(useful) + raw[end:]
 
-    return _PATH_HINT_RE.sub(_replace, question)
+    sanitized = _PATH_HINT_RE.sub(replace, question)
+    return list(hints), sanitized
+
+
+def _extract_question_paths(question: str, workspace: Path | None = None) -> list[str]:
+    """Extract workspace-relative path or module prefixes mentioned in a question."""
+    return _question_path_hints(question, workspace)[0]
+
+
+def _sanitize_query_paths(question: str, workspace: Path | None = None) -> str:
+    """Replace inline paths with their non-generic segments for text scoring."""
+    return _question_path_hints(question, workspace)[1]
 
 
 def _extract_question_symbols(question: str) -> list[str]:
@@ -390,8 +445,9 @@ def _query_living_knowledge_for_ask(
     Returns ``(result, rendered_markdown)``.  Malformed stores raise
     :class:`LivingKnowledgeError` instead of being skipped silently.
     """
+    question_paths, sanitized_query = _question_path_hints(question, workspace)
     merged_paths: list[str] = []
-    for raw in (*(paths or ()), *_extract_question_paths(question)):
+    for raw in (*(paths or ()), *question_paths):
         cleaned = str(raw).strip().removeprefix("./").rstrip("/")
         if cleaned and cleaned not in merged_paths:
             merged_paths.append(cleaned)
@@ -410,7 +466,6 @@ def _query_living_knowledge_for_ask(
     else:
         max_rules_chars = DEFAULT_MAX_RULES_CHARS
 
-    sanitized_query = _sanitize_query_paths(question)
     result = query_living_knowledge(
         workspace,
         query=sanitized_query,
