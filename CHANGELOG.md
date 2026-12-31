@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Keep the full pytest node ID in captured failures when a parameter contains
+  ` - `, such as `test_title[Budget - Q1]`. Such failures used to be cut at the
+  separator and merged into one. When two modules have a test of the same name,
+  a traceback is linked to the module it names; if it names neither or both, the
+  source location is left out (#516).
 - Continue a `context.v2` query past a source line that is too long for the
   largest budget, such as a match in a minified bundle. The query used to end
   with "Increase --budget" even at the maximum, and the evidence after that line
