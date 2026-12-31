@@ -37,10 +37,13 @@ def _iter_python_files(workspace: Path) -> list[Path]:
     skip_dirs = SKIP_DIRS | {"data", "logs"}
     files: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(workspace):
-        dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".")]
-        for fname in filenames:
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in skip_dirs and not d.startswith(".")
+        )
+        for fname in sorted(filenames):
             if fname.endswith(".py"):
                 files.append(Path(dirpath) / fname)
+    files.sort(key=lambda p: p.relative_to(workspace).as_posix())
     return files
 
 

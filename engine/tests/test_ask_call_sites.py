@@ -114,3 +114,34 @@ def ok():
 
     calls = _find_call_sites(tmp_path, "quartz_pulse", limit=5)
     assert calls == ["valid.py:3: return quartz_pulse(3)"]
+
+
+def test_reversed_filesystem_enumeration_stays_deterministic_under_tight_cap(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import os
+
+    from repobrain_engine.hub import ask_retrieval
+
+    pkg_a = tmp_path / "a_pkg"
+    pkg_z = tmp_path / "z_pkg"
+    pkg_a.mkdir()
+    pkg_z.mkdir()
+    (pkg_a / "first.py").write_text("def run():\n    return prism_gate(1)\n", encoding="utf-8")
+    (pkg_a / "second.py").write_text("def run():\n    return prism_gate(2)\n", encoding="utf-8")
+    (pkg_z / "last.py").write_text("def run():\n    return prism_gate(3)\n", encoding="utf-8")
+
+    real_walk = os.walk
+
+    def reversed_walk(root, *args, **kwargs):
+        entries = list(real_walk(root, *args, **kwargs))
+        for dirpath, dirnames, filenames in reversed(entries):
+            yield dirpath, list(reversed(dirnames)), list(reversed(filenames))
+
+    monkeypatch.setattr(ask_retrieval.os, "walk", reversed_walk)
+
+    capped = _find_call_sites(tmp_path, "prism_gate", limit=2)
+    assert capped == [
+        f"{Path('a_pkg') / 'first.py'}:2: return prism_gate(1)",
+        f"{Path('a_pkg') / 'second.py'}:2: return prism_gate(2)",
+    ]
