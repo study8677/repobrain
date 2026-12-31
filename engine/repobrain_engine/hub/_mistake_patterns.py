@@ -1,4 +1,4 @@
-"""Conservative, line-executable lessons from adjacent removed/added expressions."""
+"""Infer conservative, distinguishing matchers from corrective replacements."""
 from __future__ import annotations
 
 import ast
@@ -189,16 +189,91 @@ def _analyze(removed: str, added: str) -> Mistake | None:
     return None
 
 
+# Keep quoted strings opaque. Compare tokens around a single substitution so that
+# identical punctuation in different assignments isn't evidence of a correction.
+_TOKEN = re.compile(
+    r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`"""
+    r"|--?[a-zA-Z][\w-]*|[\w$]+(?:(?:::|->|\?\.|\.)[\w$]+)*!?(?=\()"
+    r"|[\w$]+(?:(?:::|->|\?\.|\.)[\w$]+)*|===|!==|==|!=|>=|<=|<>|&&|\|\||\?\?|\S"
+)
+_OPERATORS = {"==", "===", "!=", "!==", "<", ">", ">=", "<=", "<>", "=", "&&", "||", "??",
+              "+", "-", "*", "/", "%", "-EQ", "-NE", "-GT", "-GE", "-LT", "-LE", "AND", "OR", "IS"}
+
+
+def _call_text(text: str, tokens: list[re.Match[str]], index: int) -> str:
+    """Keep the receiver and arguments when the line-based matcher can express both."""
+    depth = 0
+    for token in tokens[index + 1:]:
+        if token[0] == "(":
+            depth += 1
+        elif token[0] == ")":
+            depth -= 1
+            if not depth:
+                return text[tokens[index].start():token.end()]
+    return text[tokens[index].start():tokens[index + 1].end()]
+
+
+def _generic(removed: str, added: str) -> Mistake | None:
+    before, after = [list(_TOKEN.finditer(text)) for text in (removed, added)]
+    a, b = [[token[0] for token in tokens] for tokens in (before, after)]
+    if not a or not b or a == b:
+        return None
+    i = 0
+    while i < min(len(a), len(b)) and a[i] == b[i]:
+        i += 1
+    if i == len(a) or any(t in {"def", "function", "fn", "func", "class"} for t in a[:i]):
+        return None
+    if i and re.fullmatch(r"--?[a-zA-Z][\w-]*", a[i]) and a[i + 1:] == b[i:]:
+        return Mistake(a[i], added, rf"(?<!\S){re.escape(a[i])}(?![\w-])", 85, "flag")
+    if i == len(b):
+        return None
+    x, y = a[i], b[i]
+    if a[i + 1:] == b[i + 1:]:
+        if (i and i + 1 < len(a) and x.upper() in _OPERATORS and y.upper() in _OPERATORS
+                and re.match(r"""[\w$'"]""", a[i - 1])):
+            bad = removed[before[i - 1].start():before[i + 1].end()]
+            good = added[after[i - 1].start():after[i + 1].end()]
+            return Mistake(bad, good, _literal(bad), 80, "operator")
+        if i >= 2 and a[i - 1] in {"=", ":"} and {x.lower(), y.lower()} == {"true", "false"}:
+            bad = removed[before[i - 2].start():before[i].end()]
+            good = added[after[i - 2].start():after[i].end()]
+            return Mistake(bad, good, _literal(bad), 85, "flag")
+        if i and x.startswith("-") and y.startswith("-"):
+            return Mistake(x, y, rf"(?<!\S){re.escape(x)}(?![\w-])", 85, "flag")
+    if not all(re.match(r"[\w$]", name) and re.split(r"\.|::|->", name)[-1] not in _TRIVIAL
+               for name in (x, y)):
+        return None
+    if a[i + 1:i + 2] != ["("] or b[i + 1:i + 2] != ["("]:
+        # Shell command replacement with unchanged arguments.
+        if i == 0 and len(a) > 1 and a[1:] == b[1:] and re.match(r'[-"$\w]', a[1]):
+            return Mistake(removed, added, _literal(removed), 75, "call")
+        return None
+    bad, good = _call_text(removed, before, i), _call_text(added, after, i)
+    if removed[before[i].start() + len(bad):].strip() != added[after[i].start() + len(good):].strip():
+        return None
+    left, right = bad.partition("(")[2], good.partition("(")[2]
+    if left != right and not set(re.findall(r"\w+", left)).intersection(re.findall(r"\w+", right)):
+        return None
+    if bad.endswith(")") and "\n" not in bad and len(_literal(bad)) <= 1000:
+        return Mistake(bad, good, _literal(bad), 80, "call")
+    # A call prefix is executable even if the arguments span several lines.
+    bad = removed[before[i].start():before[i + 1].end()]
+    return Mistake(x + "(...)", y + "(...)", _literal(bad), 80, "call")
+
+
 def analyze_replacement(removed: str, added: str) -> Mistake | None:
     """Abstain on ambiguous, unbounded, secret-bearing or non-discriminating edits."""
     removed, added = removed.strip(), added.strip()
-    if not removed or not added or max(len(removed), len(added)) > 240:
+    if not removed or not added or max(len(removed), len(added)) > 16384:
         return None
     for line in (removed, added):
-        if not line.isprintable() or "`" in line or redact_secrets(line) != line:
+        if (line.startswith(("#", "//", "/*", "-- ")) or redact_secrets(line) != line
+                or any(not c.isprintable() and c not in "\n\r\t" for c in line)):
             return None
     match = _analyze(removed, added)
-    if (match and max(len(match.bad), len(match.good)) <= 120 and redact_secrets(match.regex) == match.regex
+    if not match or "\n" in match.bad or len(match.regex) > 1000:
+        match = _generic(removed, added) or match
+    if (match and len(match.regex) <= 1000 and redact_secrets(match.regex) == match.regex
             and re.search(match.regex, removed) and not re.search(match.regex, added)):
         return match
     return None

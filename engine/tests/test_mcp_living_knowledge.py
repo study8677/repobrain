@@ -348,6 +348,12 @@ async def test_log_mistake_mcp_is_workspace_scoped(tmp_path, monkeypatch, commit
     preview = await tool(from_diff="working", dry_run=True)
     assert preview["draft"]["kind"] == "timezone" and not (tmp_path / ".repobrain").exists()
     recorded = await tool(from_diff="working", test_failure="naive timestamp")
-    assert recorded["guardrail"]["forbidden_regex"] == preview["draft"]["candidate_forbidden_regex"]
+    assert recorded["guardrail"] is None and not recorded["recording"]["escalated"]
+    assert recorded["status"] == "candidate_draft" and recorded["enforcement"] == "advisory_only"
+    assert recorded["draft"]["candidate_forbidden_regex"] == preview["draft"]["candidate_forbidden_regex"]
     assert recorded["symptom"] == "naive timestamp"
-    assert (tmp_path / ".repobrain" / "pitfalls.jsonl").is_file()
+    control = tmp_path / ".repobrain"
+    assert json.loads((control / "pitfall_drafts.jsonl").read_text(encoding="utf-8")) == recorded["draft"]
+    assert not (control / "pitfalls.jsonl").exists() and not (control / "guardrails.json").exists()
+    check = server._tool_manager.get_tool("check_guardrails").fn
+    assert (await check())["status"] == "no_executable_guardrails"

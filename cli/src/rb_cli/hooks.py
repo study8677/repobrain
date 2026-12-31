@@ -14,9 +14,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from repobrain_engine.hub._utils import redact_secrets, run_git
+from repobrain_engine.hub.guardrail_coverage import (
+    CoverageSummary,
+    compute_guardrail_gate_outcome,
+)
 from repobrain_engine.hub.storage import atomic_write_text
 
-from .host_adapters import _read_template, _validate_path
+from rb_cli.host_adapters import _read_template, _validate_path
 
 _READINESS = {
     "git": "git_pre_commit_installed",
@@ -77,25 +81,106 @@ def _strip_block(text: str, start: str, end: str) -> tuple[str, bool]:
     return prefix + suffix.removeprefix("\r").removeprefix("\n"), True
 
 
+def _check_command(rb: str, options: str = "") -> str:
+    # Pin the interpreter too. Git and editor PATHs often omit the active venv.
+    python = shlex.quote(_safe_path(Path(sys.executable)))
+    script = shlex.quote(_safe_path(Path(__file__)))
+    return f"{python} {script} {rb} check-guardrails{options} --require-rules --json"
+
+
+def _run_check(command: list[str]) -> int:
+    """Require positive coverage evidence before forwarding success to a host."""
+    try:
+        proc = subprocess.run(
+            command, stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+            check=False,
+        )
+    except OSError as exc:
+        print(redact_secrets(f"Cannot run RepoBrain guardrails: {exc}"), file=sys.stderr)
+        return 2
+    try:
+        report = json.loads(proc.stdout)
+        if not isinstance(report, dict):
+            raise TypeError("Expected a JSON object")
+    except (json.JSONDecodeError, TypeError):
+        print("RepoBrain guardrail check returned no valid JSON coverage report.", file=sys.stderr)
+        return proc.returncode or 2
+
+    if "error" in report:
+        print(redact_secrets(report["error"]), file=sys.stderr)
+        return proc.returncode or 2
+    if not isinstance(report.get("warnings"), list) or not isinstance(report.get("violations"), list):
+        print("Incomplete guardrail report. Expected warnings and violations.", file=sys.stderr)
+        return proc.returncode or 2
+    for warning in report["warnings"]:
+        print(redact_secrets(f"Warning: {warning}"), file=sys.stderr)
+    for violation in report["violations"]:
+        print(redact_secrets(
+            f"{violation['file']}:{violation['line']} [{violation['guardrail_id']}] "
+            f"{violation['title']} ({violation['actual_backend']}) "
+            f"{violation.get('prevention_rule') or violation.get('message', '')}"
+        ), file=sys.stderr)
+        if violation.get("snippet"):
+            print(redact_secrets(f"  Snippet: {violation['snippet']}"), file=sys.stderr)
+    if report["violations"]:
+        return 1
+
+    status = report.get("status")
+    rules = report.get("checked_guardrails", 0)
+    files = report.get("checked_files", 0)
+    if (
+        proc.returncode or report.get("exit_code") != 0 or report.get("passed") is not True
+        or status not in ("PASS", "passed")
+    ):
+        print("Guardrails blocked. Check coverage and matcher backends.", file=sys.stderr)
+        if status not in ("PASS", "passed"):
+            print(redact_secrets(status), file=sys.stderr)
+        return proc.returncode or 2
+    if not isinstance(rules, int) or rules <= 0 or not isinstance(files, int) or files <= 0:
+        print("Zero guardrail coverage. Check rule scopes and missing matcher backends.", file=sys.stderr)
+        return 2
+    if "coverage_summary" in report:
+        try:
+            summary = CoverageSummary(**report["coverage_summary"])
+            outcome = compute_guardrail_gate_outcome([], summary, require_rules=True)
+        except (TypeError, ValueError) as exc:
+            print(redact_secrets(f"Invalid per-rule coverage summary: {exc}"), file=sys.stderr)
+            return 2
+        if outcome["passed"] and summary.total_active_rules == rules:
+            return 0
+        for warning in outcome["warnings"]:
+            print(redact_secrets(warning), file=sys.stderr)
+    print("Cannot verify complete per-rule coverage. Check skipped rules and matcher backends.", file=sys.stderr)
+    return 2
+
+
 def _shell_hook(text: str, rb: str, uninstall: bool, disabled: bool) -> str:
     start, end = f"# {_TAG}:start", f"# {_TAG}:end"
     generated = "#!/bin/sh\n# repobrain:generated-shell\n"
+    crlf_marker = "# repobrain:original-crlf\n"
     original, managed = _strip_block(text, start, end)
     if managed:
         original = original.removeprefix(generated)
+        if start + "\n" + crlf_marker in text:
+            original = original.replace("\r\n", "\n").replace("\n", "\r\n")
     if uninstall:
         return original
+    # A CR in the shebang becomes part of the interpreter name on POSIX.
+    # Normalize uniformly CRLF shell scripts only while the hook is installed.
+    crlf = "\r\n" in original and "\n" not in original.replace("\r\n", "")
+    if crlf:
+        original = original.replace("\r\n", "\n")
     header, body = generated, original
     if original.startswith("#!"):
         first, newline, body = original.partition("\n")
         if not newline or not _SHELL.fullmatch(first):
             raise ValueError("Unexpected pre-commit interpreter. Left it untouched.")
         header = first + newline
-    check = f"{rb} check-guardrails --staged"
+    check = _check_command(rb, " --staged")
     # Adding the execute bit must not activate a previously disabled script.
     stop = "exit 0 # repobrain:disabled-user-hook\n" if disabled else ""
     return (
-        f"{header}{start}\n"
+        f"{header}{start}\n{crlf_marker if crlf else ''}"
         f"if [ ! -x {rb} ]; then\n"
         "  echo 'RepoBrain executable missing. Re-run rb install-hooks --git.' >&2\n"
         "  exit 1\nfi\n"
@@ -116,9 +201,9 @@ def _codex(text: str, rb: str, uninstall: bool) -> str:
         "```sh\n"
         f"test -x {rb} || exit 1\n"
         f'{rb} context --task "$task" --json\n'
-        f"{rb} check-guardrails\n"
+        f"{_check_command(rb)} || exit $?\n"
         "```\n"
-        "Run the guardrail check before handoff and resolve failures.\n"
+        "Run the guardrail check before handoff. Stop on zero coverage, missing backends or violations.\n"
         f"{end}\n{original}"
     )
 
@@ -141,7 +226,8 @@ def _claude(text: str | None, rb: str, uninstall: bool) -> str | None:
     if not uninstall and settings.get("disableAllHooks"):
         raise ValueError("Claude settings disable all hooks.")
     tag = f" # {_TAG}"
-    command = f'{rb} check-guardrails --workspace "${{CLAUDE_PROJECT_DIR:?}}" >&2 || exit 2{tag}'
+    check = _check_command(rb, ' --workspace "${CLAUDE_PROJECT_DIR:?}"')
+    command = f"{check} >&2 || exit 2{tag}"
     wanted = {"matcher": _MATCHER, "hooks": [{"type": "command", "command": command}]}
     updated = []
     for group in groups:
@@ -276,14 +362,18 @@ def _plan(root: Path, target: str, rb: str, uninstall: bool) -> _Change:
     return _Change(root, path, content, mode, action)
 
 
+def _safe_path(path: Path) -> str:
+    value = path.absolute().as_posix()
+    if redact_secrets(value) != value or any(c in value for c in "\n\r"):
+        raise ValueError("Cannot safely embed the hook runner path.")
+    return value
+
+
 def _runner() -> str:
     path = resolve_rb()
     if not path:
         raise ValueError("Cannot find an executable rb. Install the CLI in the active environment.")
-    value = path.as_posix()
-    if redact_secrets(value) != value or any(c in value for c in "\n\r"):
-        raise ValueError("Cannot safely embed the rb executable path.")
-    return value
+    return _safe_path(path)
 
 
 def install_hooks(
@@ -325,3 +415,7 @@ def enforcement_readiness(root: Path) -> dict:
     if errors:
         report["errors"] = errors
     return report
+
+
+if __name__ == "__main__":
+    raise SystemExit(_run_check(sys.argv[1:]))

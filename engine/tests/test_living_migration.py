@@ -2,7 +2,6 @@ import json
 from pathlib import Path
 
 import pytest
-
 from repobrain_engine.hub import living_knowledge as lk
 from repobrain_engine.hub.storage import atomic_write_text
 
@@ -97,7 +96,7 @@ def test_failed_backup_does_not_replace_any_sources(tmp_path, monkeypatch):
 def test_ordinary_write_also_backs_up_only_affected_legacy_files(tmp_path):
     control = legacy_stores(tmp_path)
     before = snapshot(control)
-    args = dict(title="Shell", symptom="Breaks quoting", prevention_rule="Avoid shell")
+    args = {"title": "Shell", "symptom": "Breaks quoting", "prevention_rule": "Avoid shell"}
     lk.record_pitfall(tmp_path, **args, dry_run=True)
     assert before == snapshot(control)
     lk.record_pitfall(tmp_path, **args)
@@ -132,7 +131,9 @@ def test_migration_without_a_lock_has_no_preflight_side_effects(tmp_path, conten
     "decisions", "decisions/log.md", "living_knowledge.lock", "backups",
 ])
 def test_control_symlinks_never_read_or_replace_external_files(tmp_path, name):
-    from repobrain_engine.hub.context_knowledge import living_knowledge_fingerprint_parts
+    from repobrain_engine.hub.context_knowledge import (
+        living_knowledge_fingerprint_parts,
+    )
 
     root = tmp_path / "checkout"
     control = root / ".repobrain"
@@ -221,7 +222,8 @@ def test_first_writer_during_lockless_snapshot(tmp_path, monkeypatch, reader):
     elif reader == "diagnose":
         assert result["freshness"]["graduated"] == 1 and result["status"] != "error"
     elif reader == "check":
-        assert not result["warnings"] and result["checked_guardrails"] == 1
+        assert result["checked_guardrails"] == 1 and result["status"] == "uncovered_zero_files"
+        assert len(result["warnings"]) == 1 and "no files matched" in result["warnings"][0]
     else:
         assert result["files_changed"] == 0
 

@@ -218,7 +218,7 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
         instructions += (
             " Use ask_project for a separate model-generated answer. "
             "Use refresh_project to update the knowledge base when requested. "
-            "Use extract_pitfalls to preview Git lessons and log_mistake to record a verified fix. "
+            "Use extract_pitfalls to preview Git lessons and log_mistake to capture an advisory draft. "
             "Use record_pitfall, record_decision, and check_guardrails to manage "
             "and verify living project knowledge. Use diagnose_living_knowledge to inspect "
             "store integrity and freshness without writing."
@@ -471,7 +471,7 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
         dry_run: bool = False,
         ctx: Context = None,
     ) -> dict[str, Any]:
-        """Record one corrected mistake and its executable guardrail.
+        """Record a corrective diff as an advisory draft. Replay and approval are separate CLI actions.
 
         Choose from_diff ('staged' or 'working') or from_commit (SHA or HEAD).
         Include an optional test_failure summary. Use dry_run to preview.
@@ -537,9 +537,9 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
         target_paths. Set include_drifted=False to skip guardrails whose
         source pitfall anchors have drifted.
 
-        Returns structured JSON with status ("PASS"/"FAIL"/"no_executable_guardrails"), passed,
-        exit_code, checked_guardrails, checked_files, violations (with file,
-        line, snippet, prevention_rule, message), and warnings.
+        Returns status, passed, exit_code, checked_guardrails, checked_files,
+        rule_coverage, coverage_summary, violations with actual_backend, and warnings.
+        Missing or incomplete coverage is distinct from a clean PASS.
         """
         from repobrain_engine.hub.living_knowledge import (
             check_guardrails as _check_guardrails,

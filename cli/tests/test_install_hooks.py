@@ -7,15 +7,25 @@ import shutil
 import stat
 import subprocess
 import sys
+from dataclasses import asdict
 from pathlib import Path, PureWindowsPath
 from unittest.mock import patch
 
 import pytest
 from rb_cli import cli, hooks
 from repobrain_engine.hub._utils import run_git
+from repobrain_engine.hub.guardrail_coverage import (
+    RuleCoverageRecord,
+    summarize_coverage,
+)
 from repobrain_engine.hub.living_knowledge import record_pitfall
 from repobrain_engine.hub.storage import atomic_write_json, atomic_write_text
 from typer.testing import CliRunner
+
+_CLEAN = {
+    "status": "PASS", "passed": True, "exit_code": 0,
+    "checked_guardrails": 1, "checked_files": 1, "violations": [], "warnings": [],
+}
 
 
 def invoke(root, *options, command="install-hooks", code=0):
@@ -31,7 +41,15 @@ def project(tmp_path, monkeypatch):
     assert run_git(["init", "-q"], cwd=root).returncode == 0
     # Model the entry point in a venv with spaces and shell metacharacters.
     rb = tmp_path / "Sam's $tools" / "rb"
-    atomic_write_text(rb, '#!/bin/sh\necho "$@" >> calls\nexit "${RESULT:-0}"\n', mode=0o700)
+    record = RuleCoverageRecord("working", "regex", {"regex"}, 1, 1)
+    clean = {**_CLEAN, "coverage_summary": asdict(summarize_coverage([record]))}
+    atomic_write_text(
+        rb,
+        '#!/bin/sh\necho "$@" >> calls\n'
+        f"echo '{json.dumps(clean)}'\n"
+        'exit "${RESULT:-0}"\n',
+        mode=0o700, newline="",
+    )
     monkeypatch.setattr(sys, "argv", [str(rb)])
     return root, rb
 
@@ -61,8 +79,9 @@ def test_preview_install_repeat_and_uninstall_preserve_user_data(project, newlin
     assert all(v["action"] == "updated" for v in report["hooks"].values())
     assert report["executable"] == rb.as_posix()
     installed = git.read_bytes()
-    assert installed.startswith(f"#!/usr/bin/env bash{newline}# repobrain:guardrails:start\n".encode())
-    assert installed.endswith(f"# repobrain:guardrails:end\necho user{newline}exit 0".encode())
+    assert installed.startswith(b"#!/usr/bin/env bash\n# repobrain:guardrails:start\n")
+    assert installed.endswith(b"# repobrain:guardrails:end\necho user\nexit 0")
+    assert b"\r" not in installed
     if os.name != "nt":
         assert stat.S_IMODE(git.stat().st_mode) == 0o750
     assert agents.read_bytes().endswith(before[1][0])
@@ -70,7 +89,12 @@ def test_preview_install_repeat_and_uninstall_preserve_user_data(project, newlin
     assert f"test -x {runner}" in agents.read_text(encoding="utf-8")
     groups = json.loads(settings.read_bytes())["hooks"]["PostToolUse"]
     assert groups[0] == group and len(groups) == 2
-    assert f"{runner} check-guardrails" in groups[1]["hooks"][0]["command"]
+    assert f"{runner} check-guardrails --staged --require-rules --json" in git.read_text(encoding="utf-8")
+    assert f"{runner} check-guardrails --require-rules --json" in agents.read_text(encoding="utf-8")
+    command = groups[1]["hooks"][0]["command"]
+    assert f'{runner} check-guardrails --workspace "${{CLAUDE_PROJECT_DIR:?}}" --require-rules --json' in command
+    assert command.endswith("|| exit 2 # repobrain:guardrails")
+    assert settings.read_bytes().endswith(newline.encode())
     after = snapshot()
     assert all(v["action"] == "unchanged" for v in invoke(root, "--all")["hooks"].values())
     invoke(root, "--uninstall", "--all", "--dry-run")
@@ -108,16 +132,18 @@ def test_missing_executable_does_not_prevent_removal(project, monkeypatch):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell execution")
-def test_git_fails_closed_before_early_user_exit(project, monkeypatch):
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_git_fails_closed_before_early_user_exit(project, monkeypatch, newline):
     root, rb = project
     hook = root / ".git/hooks/pre-commit"
-    atomic_write_text(hook, "#!/bin/sh\necho ran > user\nexit 0\n", mode=0o700)
+    atomic_write_text(hook, "#!/bin/sh\necho ran > user\nexit 0\n", mode=0o700, newline=newline)
+    before = hook.read_bytes()
     monkeypatch.setenv("PATH", os.defpath)
     report = invoke(root, "--git")
     assert report["git_check"] == "staged"
     monkeypatch.setenv("RESULT", "9")
     assert run_git(["hook", "run", "pre-commit"], cwd=root).returncode != 0
-    expected = "check-guardrails --staged"
+    expected = "check-guardrails --staged --require-rules --json"
     assert (root / "calls").read_text().splitlines() == [expected]
     assert not (root / "user").exists()
     monkeypatch.setenv("RESULT", "0")
@@ -126,6 +152,8 @@ def test_git_fails_closed_before_early_user_exit(project, monkeypatch):
     rb.unlink()
     result = run_git(["hook", "run", "pre-commit"], cwd=root)
     assert result.returncode == 1 and "executable missing" in result.stderr
+    invoke(root, "--git", "--uninstall")
+    assert hook.read_bytes() == before
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell execution")
@@ -330,3 +358,142 @@ def test_user_commands_added_to_managed_claude_group_survive_removal(project):
     invoke(root, "--claude", "--uninstall")
     groups = json.loads(path.read_bytes())["hooks"]["PostToolUse"]
     assert groups[0]["hooks"] == [custom]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell and shebang execution")
+def test_six_non_python_files_block_all_hosts_even_without_rb_on_path(project, monkeypatch):
+    root, rb = project
+    atomic_write_text(rb, f"#!{sys.executable}\nfrom rb_cli.cli import app\napp()\n", mode=0o700)
+    monkeypatch.setenv("PATH", os.defpath)
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(root))
+    invoke(root, "--all")
+    for suffix in ("js", "tsx", "go", "rs", "java", "rb"):
+        atomic_write_text(root / f"app.{suffix}", "round(value)\n")
+    assert run_git(["add", "--", "app.*"], cwd=root).returncode == 0
+    rules = [{"id": "no-round", "matcher": "ast_call", "forbidden_calls": ["round"]}]
+    path = root / ".repobrain/guardrails.json"
+    atomic_write_json(path, {"schema_version": 2, "guardrails": rules})
+
+    settings = json.loads((root / ".claude/settings.json").read_bytes())
+    claude = settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+    codex = next(line for line in (root / "AGENTS.md").read_text().splitlines() if "check-guardrails" in line)
+    results = [run_git(["hook", "run", "pre-commit"], cwd=root)]
+    for command in (claude, codex):
+        results.append(subprocess.run(
+            ["/bin/sh", "-c", command], cwd=root, text=True, encoding="utf-8",
+            errors="replace", capture_output=True, check=False,
+        ))
+    for result in results:
+        assert result.returncode != 0
+        for suffix in ("js", "tsx", "go", "rs", "java", "rb"):
+            assert f"app.{suffix}:1 [no-round]" in result.stderr
+        assert result.stderr.count("(universal_lexer)") == 6
+        assert "PASS" not in result.stdout + result.stderr
+
+    # A clean second rule cannot hide the six violations.
+    rules.append({"id": "working", "forbidden_regex": "disallowed"})
+    atomic_write_json(path, {"schema_version": 2, "guardrails": rules})
+    result = run_git(["hook", "run", "pre-commit"], cwd=root)
+    assert result.returncode != 0 and result.stderr.count("[no-round]") == 6
+    assert "PASS" not in result.stderr
+
+    # Both rules actually run on the staged clean files.
+    for suffix in ("js", "tsx", "go", "rs", "java", "rb"):
+        atomic_write_text(root / f"app.{suffix}", 'safe("round(value)")\n')
+    assert run_git(["add", "--", "app.*"], cwd=root).returncode == 0
+    result = run_git(["hook", "run", "pre-commit"], cwd=root)
+    assert result.returncode == 0, result.stderr
+    rules[0]["scope_glob"] = ["*.py"]
+    atomic_write_json(path, {"schema_version": 2, "guardrails": rules})
+    result = run_git(["hook", "run", "pre-commit"], cwd=root)
+    assert result.returncode != 0 and "no-round (uncovered_zero_files)" in result.stderr
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shebang execution")
+def test_real_git_hook_requires_rules_and_does_not_run_commands(project):
+    root, rb = project
+    atomic_write_text(rb, f"#!{sys.executable}\nfrom rb_cli.cli import app\napp()\n", mode=0o700)
+    invoke(root, "--git")
+    result = run_git(["hook", "run", "pre-commit"], cwd=root)
+    assert result.returncode != 0 and "no_executable_guardrails" in result.stderr
+    atomic_write_json(root / ".repobrain/guardrails.json", {
+        "schema_version": 2,
+        "guardrails": [
+            {"id": "working", "forbidden_regex": "disallowed"},
+            {"id": "external", "matcher": "command", "command": "touch ran"},
+        ],
+    })
+    atomic_write_text(root / "app.py", "safe()\n")
+    assert run_git(["add", "app.py"], cwd=root).returncode == 0
+    result = run_git(["hook", "run", "pre-commit"], cwd=root)
+    assert result.returncode != 0 and "command skipped" in result.stderr
+    assert not (root / "ran").exists()
+
+
+@pytest.mark.parametrize("changes,diagnostic", [
+    ({}, "Cannot verify complete per-rule coverage"),
+    ({"checked_files": 0}, "Zero guardrail coverage"),
+    ({"status": "coverage_gap", "passed": False, "exit_code": 2,
+      "warnings": ["no-round: unsupported_matcher, backend missing"]}, "backend missing"),
+    ({"status": "uncovered_zero_files", "passed": False}, "uncovered_zero_files"),
+    ({"warnings": ["skipped big.js: too large"]}, "skipped big.js"),
+    ({"status": "passed", "coverage_summary": {"has_coverage_gaps": True}}, "per-rule coverage"),
+])
+def test_hook_refuses_incomplete_results_even_on_process_success(changes, diagnostic, capsys):
+    payload = json.dumps({**_CLEAN, **changes}) + "\r\n"
+    with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout=payload)):
+        assert hooks._run_check(["rb", "check-guardrails", "--require-rules", "--json"]) == 2
+    assert diagnostic in capsys.readouterr().err
+
+
+def test_hook_refuses_missing_json_report(capsys):
+    with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout="")):
+        assert hooks._run_check(["rb", "check-guardrails", "--require-rules", "--json"]) == 2
+    assert "no valid JSON" in capsys.readouterr().err
+
+
+def test_windows_path_runner_and_crlf_settings(project, monkeypatch):
+    root, rb = project
+    scripts = rb.parent / "Scripts"
+    scripts.mkdir()
+    entry = rb.rename(scripts / "rb.EXE")
+    monkeypatch.setattr(sys, "argv", ["rb"])
+    monkeypatch.setattr(sys, "executable", str(root / "Python tools" / "python.exe"))
+    monkeypatch.setattr(hooks.shutil, "which", lambda name: str(entry) if name == "rb" else None)
+    settings = root / ".claude/settings.json"
+    atomic_write_text(settings, '{"env": {"KEY": "preserve"}}\n', newline="\r\n")
+    invoke(root, "--all")
+    commands = [
+        (root / ".git/hooks/pre-commit").read_text(encoding="utf-8"),
+        (root / "AGENTS.md").read_text(encoding="utf-8"),
+        json.loads(settings.read_bytes())["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
+    ]
+    assert b"\r\n" in settings.read_bytes() and b"\r" not in (root / ".git/hooks/pre-commit").read_bytes()
+    for text in commands:
+        line = next(line for line in text.splitlines() if "check-guardrails" in line)
+        args = shlex.split(line)
+        assert args[0] == Path(sys.executable).as_posix()
+        assert args[args.index("check-guardrails") - 1] == entry.as_posix()
+        assert "--require-rules" in args and "--json" in args
+
+
+@pytest.mark.parametrize("status", ["PASS", "passed"])
+@pytest.mark.parametrize("second_covered", [False, True])
+def test_hook_checks_per_rule_evidence_even_on_reported_success(status, second_covered, capsys):
+    first = RuleCoverageRecord("working", "regex", {"regex"}, 6, 6)
+    second = (
+        RuleCoverageRecord("second", "ast_call", {"regex"}, 6, 6)
+        if second_covered else RuleCoverageRecord("second", "ast_call", applicable_files_count=6)
+    )
+    report = {
+        **_CLEAN,
+        "status": status,
+        "checked_guardrails": 2,
+        "checked_files": 6,
+        "coverage_summary": asdict(summarize_coverage([first, second])),
+    }
+    with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps(report))):
+        result = hooks._run_check(["rb", "check-guardrails", "--require-rules", "--json"])
+    assert result == (0 if second_covered else 2)
+    if not second_covered:
+        assert "second" in capsys.readouterr().err

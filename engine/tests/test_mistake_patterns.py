@@ -60,3 +60,40 @@ def test_boundary_examples_are_skipped_when_identifier_matches_a_secret(monkeypa
 ])
 def test_no_concrete_replacement(before, after):
     assert analyze_replacement(before, after) is None
+
+
+@pytest.mark.parametrize(("before", "after", "kind"), [
+    ("const n: number = parseInt(raw);", "const n: number = Number(raw);", "call"),
+    ("await db?.query(sql);", "await db?.querySafe(sql);", "call"),
+    ("buf, err := ioutil.ReadAll(r)", "buf, err := io.ReadAll(r)", "call"),
+    ("let v = unsafe_read!(bytes)?;", "let v = checked_read!(bytes)?;", "call"),
+    ("let data = fs::read(path)?;", "let data = fs::read_to_string(path)?;", "call"),
+    ("String body = req.getBody();", "String body = req.safeBody();", "call"),
+    ("auto n = ptr->count(x);", "auto n = ptr->safeCount(x);", "call"),
+    ("SELECT AVG(price) FROM items", "SELECT SUM(price) FROM items", "call"),
+    ("SELECT * FROM a WHERE id <> 0;", "SELECT * FROM a WHERE id > 0;", "operator"),
+    ('if [ "$n" -gt 5 ]; then', 'if [ "$n" -ge 5 ]; then', "operator"),
+    ("if (i < n) return a[i];", "if (i <= n) return a[i];", "operator"),
+    ("const cfg = {strict: false};", "const cfg = {strict: true};", "flag"),
+    ('curl --insecure "$url"', 'curl --fail "$url"', "flag"),
+    ('curl -k "$url"', 'curl "$url"', "flag"),
+    ("const x = parse(\n   raw,\n   opts\n);", "const x = parseSafe(raw, opts);", "call"),
+    ("value = fetch(" + "x" * 350 + ")", "value = fetch_safe(" + "x" * 350 + ")", "call"),
+])
+def test_generic_replacements(before, after, kind):
+    candidate = analyze_replacement(before, after)
+    assert candidate and candidate.kind == kind
+    assert re.search(candidate.regex, before)
+    assert not re.search(candidate.regex, after)
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    ("// x = unsafe(x);", "// x = safe(x);"),
+    ("-- SELECT AVG(x)", "-- SELECT SUM(x)"),
+    ('const label = "a == b";', 'const label = "a === b";'),
+    ("let x = read(a)?;", "let x = write(b)?;"),
+    ("run(\n  token='sk-live1234567890'\n)", "safe_run(x)"),
+    ("foo(\n\tdata\n)", "foo(data)"),
+])
+def test_generic_abstentions(before, after):
+    assert analyze_replacement(before, after) is None

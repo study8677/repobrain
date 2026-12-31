@@ -1,7 +1,6 @@
-"""Extract review drafts and explicitly record mistakes from corrective Git hunks."""
+"""Extract review-only candidates from corrective Git hunks."""
 from __future__ import annotations
 
-import json
 import re
 import tokenize
 from collections.abc import Iterator
@@ -16,9 +15,24 @@ from ._guardrail_matchers import PYTHON_SUFFIXES, Source
 from ._mistake_patterns import Mistake, analyze_replacement
 from ._source_paths import is_test_path
 from ._utils import redact_secrets, run_git, should_skip_dir
-from .storage import atomic_write_text
+from .failure_signals import (
+    DRAFTS_FILENAME,
+    _capture,
+    approve_candidate_rule,
+    candidate_draft,
+    incident_fingerprint,
+    ingest_failure_signals,
+    parse_test_failures,
+    read_blob,
+    verify_candidate_replay,
+)
 
-DRAFTS_FILENAME = "pitfall_drafts.jsonl"
+__all__ = [
+    "DRAFTS_FILENAME", "approve_candidate_rule", "diff_candidate", "extract_pitfalls",
+    "incident_fingerprint", "ingest_failure_signals", "log_mistake", "verify_candidate_replay",
+]
+
+_EXTENSIONS = SOURCE_CODE_EXTS | {".sql", ".bash", ".zsh", ".cc", ".cxx", ".mjs", ".cjs", ".mts", ".cts"}
 _FIX = re.compile(r"^(?:fix(?:es|ed)?|bug[ -]?fix|hot[ -]?fix)\b", re.IGNORECASE)
 
 
@@ -32,29 +46,17 @@ def _git(root: Path, *args: str) -> str:
     return result.stdout
 
 
-def _snapshot(root: Path, name: str, revision: str | None) -> Source:
-    if revision is None:
-        return Source(name, (root / name).read_bytes())
-    try:
-        blob = run_git(["cat-file", "blob", f"{revision}:{name}"], cwd=root, binary=True)
-    except TimeoutExpired:
-        raise RuntimeError("git cat-file timed out.") from None
-    if blob.returncode:
-        raise RuntimeError(redact_secrets(blob.stderr.decode("utf-8", errors="replace").strip()))
-    return Source(name, blob.stdout)
-
-
 def _production_path(name: str) -> bool:
     path = PurePosixPath(name)
     if (not name.isprintable() or name != name.strip() or name.startswith("~") or name != redact_secrets(name)
             or path.is_absolute() or ".." in path.parts or any(ch in name for ch in "\\:*?\ufffd")
-            or path.suffix.lower() not in SOURCE_CODE_EXTS):
+            or path.suffix.lower() not in _EXTENSIONS):
         return False
     return not is_test_path(path) and not any(should_skip_dir(part) for part in path.parts[:-1])
 
 
 _PATCH = (
-    "--unified=3", "--numstat", "-z", "--no-color", "--no-renames", "--no-ext-diff",
+    "--full-index", "--unified=3", "--numstat", "-z", "--no-color", "--no-renames", "--no-ext-diff",
     "--no-textconv", "--diff-filter=AM",
 )
 
@@ -66,25 +68,37 @@ def _workspace(workspace: Path | str) -> Path:
     return root
 
 
-def _edits(patch: str) -> Iterator[tuple[str, str]]:
-    """Pair lines only within a contiguous replacement block inside one hunk."""
+def _edits(patch: str) -> Iterator[tuple[str, str, list[int]]]:
+    """Keep contiguous replacements together, including unequal multiline rewrites."""
     removed, added = [], []
-    in_hunk = False
-    for line in patch.split("\n"):
-        if in_hunk and line.startswith(("-", "+")) and (
-            not line[1:].strip() or line[1:].lstrip().startswith(("#", "//", "import ", "from "))
-        ):
-            continue
-        if in_hunk and line.startswith("-"):
-            removed.append(line[1:])
-        elif in_hunk and line.startswith("+"):
+    number = 0
+    for line in [*patch.split("\n"), ""]:
+        if number and line.startswith("-"):
+            removed.append((number, line[1:]))
+            number += 1
+        elif number and line.startswith("+"):
             added.append(line[1:])
         elif not line.startswith("\\"):
-            if len(removed) == len(added):
-                yield from zip(removed, added)
+            if removed and added:
+                old = "\n".join(text for _, text in removed)
+                new = "\n".join(added)
+                if old == redact_secrets(old) and new == redact_secrets(new):
+                    yield old, new, [removed[0][0], removed[-1][0]]
+                    if max(len(removed), len(added)) > 1:
+                        before = [(n, t) for n, t in removed if _code(t)]
+                        after = [t for t in added if _code(t)]
+                        if len(before) == len(after):
+                            for (n, text), replacement in zip(before, after):
+                                yield text, replacement, [n, n]
             removed, added = [], []
-            if line.startswith("@@ "):
-                in_hunk = True
+            if header := re.match(r"@@ -(\d+)", line):
+                number = int(header[1])
+            elif number and line.startswith(" "):
+                number += 1
+
+
+def _code(text: str) -> bool:
+    return bool(text.strip()) and not text.lstrip().startswith(("#", "//", "import ", "from "))
 
 
 def _files(raw: str) -> Iterator[tuple[str, int, int, str]]:
@@ -117,102 +131,92 @@ def _draft(root: Path, raw: str, *, commit: str | None = None, message: str = ""
            source: str = "", failure: str = "") -> dict[str, Any] | None:
     signals = _signals(message)
     production = []
-    paired = False
+    tests = set()
     for name, added, removed, patch in _files(raw):
-        if is_test_path(name) and PurePosixPath(name).suffix.lower() in SOURCE_CODE_EXTS:
-            paired = True
+        path = PurePosixPath(name)
+        if is_test_path(name) and path.suffix.lower() in _EXTENSIONS:
+            tests.add(re.sub(r"^(?:test|spec)[_.-]?|[_.-]?(?:tests?|spec)$", "", path.stem.lower()))
         elif removed and _production_path(name):
-            path = root / name
-            if path.resolve() == path and path.is_file() and path.stat().st_size <= lk.MAX_SCAN_BYTES:
+            current = root / name
+            if source in {"staged", "commit"} or (
+                current.resolve() == current and current.is_file() and current.stat().st_size <= lk.MAX_SCAN_BYTES
+            ):
                 production.append((name, added, removed, patch))
-    if paired:
-        signals.append("paired_test")
-    if failure:
-        signals.append("test_failure")
-    if not signals and not source:
-        return None
-
-    # A test alongside a feature alone cannot justify banning a forwarded argument.
-    minimum = 80 if signals == ["paired_test"] and not source else 70
+    primary = ""
     best: Mistake | None = None
-    forbidden_call = None
+    tied = False
     for name, added, removed, patch in production:
+        paired = PurePosixPath(name).stem.lower() in tests
+        if not signals and not source and not paired:
+            continue
+        minimum = 80 if not signals and not source else 70
+        blobs = re.search(r"(?m)^index ([0-9a-f]+)\.\.([0-9a-f]+)(?: (\d+))?$", patch)
+        if not blobs or (blobs[3] and not blobs[3].startswith("100")):
+            continue
         snapshots = []
-        for old, new in _edits(patch):
+        for old, new, span in _edits(patch):
             candidate = analyze_replacement(old, new)
-            if not candidate or candidate.specificity < minimum or (best and candidate.specificity <= best.specificity):
+            if not candidate or candidate.specificity < minimum or (best and candidate.specificity < best.specificity):
                 continue
-            # Validate against the selected snapshot, even for partially staged fixes.
             pattern = lk._executable_pattern(candidate.regex, True)
             try:
                 if not snapshots:
-                    if commit:
-                        snapshots.append(_snapshot(root, name, commit))
-                    if source != "commit":
-                        # History drafts must also be clean in the current checkout.
-                        snapshots.append(_snapshot(root, name, "" if source == "staged" else None))
+                    if source == "staged":
+                        data = read_blob(root, f":./{name}")
+                        if _git(root, "rev-parse", f":./{name}").strip() != blobs[2]:
+                            raise RuntimeError("Index changed during capture.")
+                    elif commit:
+                        data = read_blob(root, blobs[2])
+                    else:
+                        data = (root / name).read_bytes()
+                    snapshots.append(Source(name, data))
+                    if not source:
+                        snapshots.append(Source(name, (root / name).read_bytes()))
                 call = candidate.call if snapshots[0].suffix in PYTHON_SUFFIXES else None
                 if call:
-                    if any(snapshot.call_lines([call]) for snapshot in snapshots):
+                    if any(snapshot.match_call_universal(call) for snapshot in snapshots):
                         continue
-                elif any(pattern.search(line, timeout=lk.REGEX_TIMEOUT_SECONDS)
-                         for snapshot in snapshots for line in snapshot.code_lines):
+                elif any(pattern.search(snapshot.code, timeout=lk.REGEX_TIMEOUT_SECONDS) for snapshot in snapshots):
                     continue
-            except (SyntaxError, tokenize.TokenError, RecursionError, UnicodeError) as exc:
+            except (SyntaxError, tokenize.TokenError, RecursionError, UnicodeError, TimeoutError) as exc:
                 raise lk.LivingKnowledgeError(redact_secrets(f"Cannot analyze {name}: {exc}")) from exc
-            best = candidate
+            if best and candidate.specificity == best.specificity:
+                if (name, candidate.regex) != (primary, best.regex):
+                    tied = True
+                continue
+            best, tied = candidate, False
             forbidden_call = call
             primary = name
+            digest = sha256(data).hexdigest()
+            bad_blob, good_blob = blobs[1], blobs[2]
+            bad_span = span
+            linked_test = paired
             change = {"file": name, "added": added, "removed": removed}
-    if not best:
+    if not best or tied:
         return None
-
+    if linked_test:
+        signals.append("paired_test")
+    # Free-form --test-failure is a symptom, never verification.
     evidence = commit[:12] if commit else f"{source} diff"
     subject = _summary(message.partition("\n")[0])
     reason = failure or subject or f"{best.kind} replacement"
     rule = f"Never use `{best.bad}` in {primary}; use `{best.good}` instead. Evidence: {evidence} ({reason})"
-    confidence = best.specificity + 10 * len(set(signals) & {"revert", "paired_test", "test_failure"})
-    return {
-        "id": f"git-{commit}" if commit else f"diff-{source}", "status": "draft", "commit": commit,
-        "title": f"Never use `{best.bad}` in {primary}", "prevention_rule": rule,
-        "symptom": failure or f"Used `{best.bad}` instead of `{best.good}`.",
-        "scope": [primary], "anchors": [{"file": primary, "sha256": lk.file_sha256(root / primary)}],
-        "changes": [change], "signals": signals, "specificity": best.specificity,
-        "confidence": min(100, confidence), "kind": best.kind,
-        "candidate_matcher": "ast_call" if forbidden_call else "regex",
-        "candidate_forbidden_call": forbidden_call, "candidate_forbidden_regex": best.regex,
-    }
+    confidence = best.specificity + 10 * len(set(signals) & {"revert", "paired_test"})
+    return candidate_draft(
+        source or "commit", commit or f"{bad_blob}:{digest}", best.regex,
+        commit=commit, bad_blob=bad_blob, good_blob=good_blob, bad_span=bad_span,
+        title=f"Never use `{best.bad}` in {primary}", prevention_rule=rule,
+        symptom=failure or f"Used `{best.bad}` instead of `{best.good}`.",
+        scope=[primary], anchors=[{"file": primary, "sha256": digest}],
+        changes=[change], signals=signals, specificity=best.specificity,
+        confidence=min(100, confidence), kind=best.kind,
+        candidate_matcher="ast_call" if forbidden_call else "regex",
+        candidate_forbidden_call=forbidden_call, candidate_forbidden_regex=best.regex,
+    )
 
 
 def _show(root: Path, commit: str) -> str:
     return _git(root, "show", "--format=", "--no-show-signature", "--no-notes", *_PATCH, commit, "--")
-
-
-def _append_drafts(root: Path, drafts: list[dict[str, Any]]) -> int:
-    """Keep previous human edits intact. Each fix commit can contribute at most one draft."""
-    with lk._store_lock(root):
-        content = lk._control_text(root, DRAFTS_FILENAME)
-        known = set()
-        for number, line in enumerate(content.split("\n"), 1):
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-                if not isinstance(row, dict) or not isinstance(row.get("id"), str):
-                    raise TypeError("Expected a draft with a string id.")
-                if row["id"] in known:
-                    raise ValueError("Duplicate draft id.")
-                known.add(row["id"])
-            except (TypeError, ValueError) as exc:
-                raise lk.LivingKnowledgeError(f"{DRAFTS_FILENAME}:{number}: {exc}") from None
-        new = [draft for draft in drafts if draft["id"] not in known]
-        if new:
-            if content and not content.endswith("\n"):
-                content += "\n"
-            content += "".join(json.dumps(d, ensure_ascii=False, sort_keys=True) + "\n" for d in new)
-            atomic_write_text(lk._safe_control_path(root, DRAFTS_FILENAME),
-                              lk._checked_content(content, DRAFTS_FILENAME), newline="")
-        return len(new)
 
 
 def extract_pitfalls(
@@ -238,20 +242,24 @@ def extract_pitfalls(
         if draft:
             drafts.append(draft)
     preview = dry_run or not write_drafts
-    written = _append_drafts(root, drafts) if drafts and not preview else 0
+    written = _capture(root, drafts, False)[1] if not preview else 0
     return {"scanned": len(fields) // 2, "drafts": drafts, "dry_run": preview,
             "draft_file": f".repobrain/{DRAFTS_FILENAME}", "written": written}
 
 
-def log_mistake(
+def diff_candidate(
     workspace: Path | str, *, from_diff: str | None = None, from_commit: str | None = None,
-    test_failure: str | None = None, dry_run: bool = False,
+    test_failure: str | None = None,
 ) -> dict[str, Any]:
-    """Record the strongest concrete replacement in one explicitly selected change."""
+    """Inspect the selected change without modifying either store."""
     if (from_diff is None) == (from_commit is None):
         raise ValueError("Select exactly one of --from-diff staged|working or --from-commit SHA.")
     root = _workspace(workspace)
     failure = _summary(test_failure or "")
+    if test_failure and "\n" in test_failure:
+        # Preserve a bounded identifier, never a pasted log or traceback.
+        reports = parse_test_failures(test_failure)
+        failure = _summary(f"{reports[0]['test_id']} {reports[0]['error_type']}") if len(reports) == 1 else ""
     if from_commit is not None:
         if not re.fullmatch(r"HEAD|[0-9a-fA-F]{4,64}", from_commit):
             raise ValueError("--from-commit requires a commit SHA or HEAD.")
@@ -269,15 +277,18 @@ def log_mistake(
         draft = _draft(root, raw, source=from_diff, failure=failure)
     if not draft:
         raise ValueError("No concrete production mistake with a distinguishing matcher found in this change.")
-    # Do not let prose similarity overwrite an unrelated explicit guardrail.
-    identity = json.dumps([draft["scope"], draft["candidate_forbidden_regex"]]).encode()
-    result = lk.record_pitfall(
-        root, title=draft["title"], symptom=draft["symptom"], prevention_rule=draft["prevention_rule"],
-        pitfall_id="mistake-" + sha256(identity).hexdigest()[:24],
-        anchors=draft["anchors"], scope=draft["scope"], scope_glob=draft["scope"],
-        # A basename glob also matches nested files. Keep root-file lessons at the root.
-        exclude_glob=["*/**"] if "/" not in draft["scope"][0] else [],
-        forbidden_calls=[draft["candidate_forbidden_call"]] if draft["candidate_forbidden_call"] else [],
-        forbidden_regex=draft["candidate_forbidden_regex"], dry_run=dry_run,
-    )
-    return {**result, "draft": draft}
+    return draft
+
+
+def log_mistake(
+    workspace: Path | str, *, from_diff: str | None = None, from_commit: str | None = None,
+    test_failure: str | None = None, dry_run: bool = False,
+) -> dict[str, Any]:
+    """Log a review candidate. Only explicit approval can install a guardrail."""
+    root = lk._workspace_root(workspace)
+    draft = diff_candidate(root, from_diff=from_diff, from_commit=from_commit, test_failure=test_failure)
+    (recorded,), written = _capture(root, [draft], dry_run)
+    return {**recorded, "draft": recorded, "dry_run": dry_run, "source": f".repobrain/{DRAFTS_FILENAME}",
+            "guardrail": None, "recurrence_count": recorded["occurrence_count"],
+            "recording": {"action": "preview" if dry_run else "created" if written else "duplicate",
+                          "escalated": False}}
