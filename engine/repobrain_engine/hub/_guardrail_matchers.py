@@ -6,6 +6,8 @@ import io
 import re
 import tokenize
 from bisect import bisect_right
+from collections.abc import Iterator
+from contextlib import contextmanager
 from functools import cached_property
 from pathlib import PurePosixPath
 
@@ -16,12 +18,61 @@ from ._universal_lexer import PYTHON_SUFFIXES, strip_comments_and_strings
 _NEWLINE = re.compile(r"\r\n?|\n")
 
 
+def _import_aliases(node: ast.Import | ast.ImportFrom) -> Iterator[tuple[str, str]]:
+    for item in node.names:
+        if isinstance(node, ast.Import):
+            name = item.name.split(".")[0]
+            yield item.asname or name, item.name if item.asname else name
+        elif item.name != "*":
+            name = f"{node.module}.{item.name}" if node.module else item.name
+            yield item.asname or item.name, name
+
+
+def _module_imports(node: ast.AST) -> Iterator[ast.Import | ast.ImportFrom]:
+    """Include module-level control flow, stopping at nested namespaces."""
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        yield node
+    elif not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.expr)):
+        for child in ast.iter_child_nodes(node):
+            yield from _module_imports(child)
+
+
 class _Calls(ast.NodeVisitor):
     """Resolve imports and simple assignments in source order within each scope."""
 
     def __init__(self) -> None:
         self.aliases: dict[str, str] = {}
+        self.module_aliases = self.enclosing = self.aliases
+        self.module_imports: dict[str, tuple[int, str]] = {}
         self.calls: list[tuple[ast.Call, str]] = []
+
+    def visit_Module(self, node: ast.Module) -> None:
+        self.module_imports = {
+            name: (stmt.lineno, target)
+            for stmt in _module_imports(node)
+            for name, target in _import_aliases(stmt)
+        }
+        self.generic_visit(node)
+
+    @contextmanager
+    def _scope(self, node: ast.AST) -> Iterator[None]:
+        outer, enclosing = self.aliases, self.enclosing
+        self.aliases = enclosing.copy()
+        # Deferred bodies can see later module imports. Apply these once, before
+        # function-local bindings can shadow them in this or any nested body.
+        if enclosing is self.module_aliases and isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+        ):
+            for name, (line, target) in self.module_imports.items():
+                if line > node.lineno:
+                    self.aliases[name] = target
+        # Class attributes are visible in the class body but do not form a closure.
+        if not isinstance(node, ast.ClassDef):
+            self.enclosing = self.aliases
+        try:
+            yield
+        finally:
+            self.aliases, self.enclosing = outer, enclosing
 
     def _name(self, node: ast.expr) -> str:
         if isinstance(node, ast.Name):
@@ -36,23 +87,18 @@ class _Calls(ast.NodeVisitor):
             self.calls.append((node, name))
         self.generic_visit(node)
 
-    def visit_Import(self, node: ast.Import) -> None:
-        for item in node.names:
-            name = item.name.split(".")[0]
-            self.aliases[item.asname or name] = item.name if item.asname else name
+    def visit_Import(self, node: ast.Import | ast.ImportFrom) -> None:
+        self.aliases.update(_import_aliases(node))
 
-    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-        for item in node.names:
-            if item.name != "*":
-                name = f"{node.module}.{item.name}" if node.module else item.name
-                self.aliases[item.asname or item.name] = name
+    visit_ImportFrom = visit_Import
 
     def visit_Name(self, node: ast.Name) -> None:
         if isinstance(node.ctx, (ast.Store, ast.Del)):
             self.aliases.pop(node.id, None)
 
     def visit_Assign(self, node: ast.Assign | ast.AnnAssign | ast.NamedExpr) -> None:
-        if node.value is None:
+        if isinstance(node, ast.AnnAssign) and node.value is None:
+            self.visit(node.annotation)
             return
         self.visit(node.value)
         name = self._name(node.value)
@@ -67,6 +113,26 @@ class _Calls(ast.NodeVisitor):
     visit_AnnAssign = visit_Assign
     visit_NamedExpr = visit_Assign
 
+    def visit_ListComp(self, node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp) -> None:
+        # Only the first iterable runs in the surrounding scope.
+        self.visit(node.generators[0].iter)
+        with self._scope(node):
+            for index, generator in enumerate(node.generators):
+                if index:
+                    self.visit(generator.iter)
+                self.visit(generator.target)
+                for condition in generator.ifs:
+                    self.visit(condition)
+            if isinstance(node, ast.DictComp):
+                self.visit(node.key)
+                self.visit(node.value)
+            else:
+                self.visit(node.elt)
+
+    visit_SetComp = visit_ListComp
+    visit_DictComp = visit_ListComp
+    visit_GeneratorExp = visit_ListComp
+
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda | ast.ClassDef) -> None:
         # Defaults and decorators are evaluated in the enclosing scope.
         for field, value in ast.iter_fields(node):
@@ -76,16 +142,14 @@ class _Calls(ast.NodeVisitor):
                         self.visit(child)
         if not isinstance(node, ast.Lambda):
             self.aliases.pop(node.name, None)
-        outer = self.aliases
-        self.aliases = outer.copy()
-        if not isinstance(node, ast.ClassDef):
-            args = node.args
-            for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]:
-                if arg:
-                    self.aliases.pop(arg.arg, None)
-        for item in node.body if isinstance(node.body, list) else [node.body]:
-            self.visit(item)
-        self.aliases = outer
+        with self._scope(node):
+            if not isinstance(node, ast.ClassDef):
+                args = node.args
+                for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]:
+                    if arg:
+                        self.aliases.pop(arg.arg, None)
+            for item in node.body if isinstance(node.body, list) else [node.body]:
+                self.visit(item)
 
     visit_AsyncFunctionDef = visit_FunctionDef
     visit_Lambda = visit_FunctionDef

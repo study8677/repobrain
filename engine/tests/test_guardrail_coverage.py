@@ -143,6 +143,32 @@ def test_missing_backend_cannot_claim_coverage():
     assert result["exit_code"] == 2 and result["status"] == "coverage_gap"
 
 
+@pytest.mark.parametrize("matcher", ["command", "ast_call", "regex"])
+@pytest.mark.parametrize("backends,valid", [
+    ([], False), (["command"], False), (["command", "command"], False),
+    (["python_ast"], True), (["command", "regex"], True),
+])
+@pytest.mark.parametrize("other_rules", [[], [WORKING]], ids=["alone", "with-covered-rule"])
+def test_strict_gate_requires_file_evidence_for_each_rule(matcher, backends, valid, other_rules):
+    record = RuleCoverageRecord("claim", matcher, backends, 1, 1)
+    summary = summarize_coverage([*other_rules, record])
+    outcome = compute_guardrail_gate_outcome([], summary, require_rules=True)
+    assert outcome["passed"] is valid
+    assert outcome["exit_code"] == (0 if valid else 2)
+    if not valid:
+        assert outcome["status"] == "coverage_gap"
+        assert "claim" in summary.blocking_reason
+
+
+def test_zero_file_command_result_is_only_sufficient_for_an_opt_in_non_strict_check():
+    command = RuleCoverageRecord("build", "command", ["command"])
+    summary = summarize_coverage([WORKING, command])
+    assert summary.executed_commands == 1
+    for require_rules, strict in [(True, True), (True, False), (False, True), (False, False)]:
+        outcome = compute_guardrail_gate_outcome([], summary, require_rules, strict)
+        assert outcome["exit_code"] == (2 if require_rules or strict else 0)
+
+
 def test_partial_coverage_redacts_skip_details(monkeypatch):
     monkeypatch.setenv("EXAMPLE_API_KEY", "example-secret-token")
     rule = replace(

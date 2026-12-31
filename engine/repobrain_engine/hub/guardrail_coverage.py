@@ -55,8 +55,10 @@ class RuleCoverageRecord:
             return
         if self.status not in ("covered", "partial_coverage", "uncovered_zero_files"):
             raise ValueError(f"Unknown guardrail coverage status: {self.status}")
-        # An optimistic status must never override missing evidence.
-        if evaluated and (not backends or not all(name.strip() for name in backends)):
+        # A command result alone cannot certify any individual file, even
+        # when the configured matcher and reported file counts suggest it did.
+        file_backends = {name.strip() for name in backends} - {"command"}
+        if evaluated and (not file_backends or "" in file_backends):
             object.__setattr__(self, "status", "evaluation_error")
         elif not evaluated:
             object.__setattr__(self, "status", "uncovered_zero_files")

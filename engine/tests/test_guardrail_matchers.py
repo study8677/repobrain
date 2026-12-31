@@ -105,6 +105,99 @@ nearest(x)
     assert lk.diagnose_living_knowledge(tmp_path)["status"] == "ok"
 
 
+@pytest.mark.parametrize("expression", [
+    "[f for f in (str,)]",
+    "[f(1) for f in (str,)]",
+    "{f(1) for f in (str,) if f(2)}",
+    "{f(1): f(2) for f, _ in [(str, 0)]}",
+    "(f(1) for f in (str,) for x in f(2) if f(x))",
+    "[[f(1) for f in (str,)] for _ in (0,)]",
+    "[f(1) for _ in (0,) for f in (str,) if f(2)]",
+])
+def test_comprehension_targets_shadow_only_inside_the_expression(expression):
+    source = Source("app.py", f"from builtins import round as f\n{expression}\nvalue = f(1.5)")
+    assert source.call_lines(["round"]) == {3}
+    assert [hit["line"] for hit in source.match_call_universal("round")] == [3]
+
+
+@pytest.mark.parametrize(("code", "expected"), [
+    pytest.param(
+        "from builtins import round as f\n[f(1) for f in\n (str,) * f(1.5) if f(2)]",
+        {3}, id="outer-iterable-before-target",
+    ),
+    pytest.param(
+        "from builtins import round as f\nclass C:\n    f = str\n"
+        "    def run(self): return f(1.5)\nx = C().run()",
+        {4}, id="method-skips-class",
+    ),
+    pytest.param(
+        "class C:\n    from builtins import round as f\n"
+        "    def run(self, x=f(1.5)):\n        return f(x)\nf = str",
+        {3}, id="class-alias-only-in-default",
+    ),
+    pytest.param(
+        "def outer():\n    from builtins import round as f\n    class C:\n"
+        "        f = str\n        def method(self):\n"
+        "            def nested(): return f(1.5)\n            return nested()",
+        {6}, id="method-closes-over-function",
+    ),
+    pytest.param(
+        "from builtins import round as f\nclass C:\n    f = lambda n: (n,)\n"
+        "    a = f(1)\n    b = [f(x) for x in\n         f(2)]\n    c = lambda: f(1.5)",
+        {5, 7}, id="class-comprehension-and-lambda",
+    ),
+    pytest.param(
+        "def calc(): return r(2.5)\nfrom builtins import round as r\nx = calc()",
+        {1}, id="late-from-import",
+    ),
+    pytest.param(
+        "def outer():\n    async def nested(): return b.round(1.5)\n"
+        "    return nested\nimport builtins as b",
+        {2}, id="late-module-import-in-nested-function",
+    ),
+    pytest.param(
+        "class C:\n    r = str\n    def method(self): return r(1.5)\n"
+        "from builtins import round as r",
+        {3}, id="late-import-in-method",
+    ),
+    pytest.param(
+        "r = str\nx = r(1)\ndef calc(x=r(2)):\n    return r(3)\n"
+        "from builtins import round as r\nx = calc()",
+        {4}, id="late-import-only-in-body",
+    ),
+    pytest.param(
+        "def first(r): return r(1.5)\ndef second():\n    r = str\n    return r(1.5)\n"
+        "from builtins import round as r",
+        set(), id="locals-shadow-late-import",
+    ),
+    pytest.param(
+        "calc = lambda: r(1.5)\nif enabled:\n    from builtins import round as r",
+        {1}, id="late-import-in-module-control-flow",
+    ),
+    pytest.param(
+        "r = str\ndef calc(): return r(1.5)\n"
+        "def other():\n    from builtins import round as r",
+        set(), id="local-import-is-not-global",
+    ),
+    pytest.param(
+        "from builtins import round as r\nr = str\ndef calc(): return r(1.5)",
+        set(), id="rebound-before-definition",
+    ),
+    pytest.param(
+        "from builtins import round as f\nx: f(1.5)",
+        {2}, id="bare-annotation",
+    ),
+    pytest.param(
+        "from builtins import round as f\nf: f(1.5)\ny: f(2.5) = 0\nf(3.5)",
+        {2, 3, 4}, id="annotation-without-value-does-not-rebind",
+    ),
+])
+def test_python_alias_scope_invariants(code, expected):
+    source = Source("app.py", code)
+    assert source.call_lines(["builtins.round"]) == expected
+    assert [hit["line"] for hit in source.match_call_universal("builtins.round")] == sorted(expected)
+
+
 def test_derived_calls_ignore_comments_literals_and_preferred_replacement(tmp_path):
     report = {"title": "Time", "symptom": "Local timestamps",
                   "prevention_rule": "Never call `datetime.now()` or `round()`. Use `utc_now()` instead."}
