@@ -9,11 +9,27 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
 from repobrain_engine.hub._constants import SKIP_DIRS
+from repobrain_engine.hub._universal_lexer import strip_comments_and_strings
+from repobrain_engine.hub._utils import (
+    linked_directory,
+    read_source_bytes,
+    should_skip_dir,
+)
 from repobrain_engine.hub.storage import knowledge_root
 from repobrain_engine.hub.working_context import current_working_context
+
+_MAX_SHELL_FILE_BYTES = 2 * 1024 * 1024
+_SHELL_SHEBANG = re.compile(
+    rb"^#![ \t]*/(?:[^\s/]+/)*(?:env[ \t]+(?:-S[ \t]+)?)?(?:sh|bash|dash|ksh|zsh)(?=[ \t]|\r?$)"
+)
+_SHELL_FUNCTION_DEF = re.compile(
+    r"^\s*(?:function\s+([A-Za-z_]\w*)(?:\s*\(\s*\))?|([A-Za-z_]\w*)\s*\(\s*\))\s*(\{(?=\s|$)|$)",
+    re.ASCII,
+)
 
 
 def _iter_python_files(workspace: Path) -> list[Path]:
@@ -28,25 +44,33 @@ def _iter_python_files(workspace: Path) -> list[Path]:
     return files
 
 
-def _iter_shell_files(workspace: Path) -> list[Path]:
-    """Collect shell script files under workspace with lightweight skip rules."""
-    skip_dirs = SKIP_DIRS | {"data", "logs"}
-    files: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(workspace):
-        dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".")]
+def _iter_shell_sources(workspace: Path) -> Iterator[tuple[Path, bytes]]:
+    """Discover and read each script through the same bounded, regular-file handle."""
+    for dirpath, dirnames, filenames in os.walk(workspace, followlinks=False):
+        directory = Path(dirpath)
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in {"data", "logs"} and not d.startswith(".")
+            and not should_skip_dir(d) and not linked_directory(directory / d)
+        ]
         for fname in filenames:
-            p = Path(dirpath) / fname
-            if fname.endswith(".sh"):
-                files.append(p)
-                continue
             if fname in {"Dockerfile", "Makefile"}:
                 continue
+            path = directory / fname
             try:
-                if p.is_file() and p.read_text(encoding="utf-8", errors="ignore").startswith("#!/usr/bin/env bash"):
-                    files.append(p)
-            except OSError:
+                data = read_source_bytes(
+                    workspace, path, _MAX_SHELL_FILE_BYTES,
+                    first_line_pattern=None if fname.endswith(".sh") else _SHELL_SHEBANG,
+                )
+            except (OSError, RuntimeError):
                 continue
-    return files
+            if data is not None:
+                yield path, data
+
+
+def _iter_shell_files(workspace: Path) -> list[Path]:
+    """Collect shell script paths for callers of the pipeline helpers."""
+    return [path for path, _ in _iter_shell_sources(workspace)]
 
 
 def _extract_identifiers(question: str) -> list[str]:
@@ -136,52 +160,65 @@ def _find_call_sites(workspace: Path, func_name: str, limit: int = 12) -> list[s
     return calls
 
 
+def _shell_lines(data: bytes) -> tuple[list[str], list[str]]:
+    """Keep display text aligned with shell code, including for extensionless scripts."""
+    source = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    masked = strip_comments_and_strings(source, "script.sh")
+    return source.removesuffix("\n").split("\n"), masked.removesuffix("\n").split("\n")
+
+
+def _match_shell_function_def(lines: list[str], index: int) -> tuple[str, int, int] | None:
+    """Return the name, opening-brace line and first body column in masked source."""
+    header = _SHELL_FUNCTION_DEF.match(lines[index])
+    if not header:
+        return None
+    name = header[1] or header[2]
+    if header[3]:
+        return name, index, header.end()
+    for body in range(index + 1, len(lines)):
+        if not lines[body].strip():
+            continue  # Blank line or masked comment.
+        brace = re.match(r"\s*\{(?=\s|$)", lines[body])
+        if brace:
+            return name, body, brace.end()
+        break
+    return None
+
+
 def _find_shell_function_defs(workspace: Path, identifiers: list[str]) -> list[dict[str, object]]:
     """Find shell function definitions matching identifiers."""
     if not identifiers:
         return []
     targets = {x.lower() for x in identifiers}
     matches: list[dict[str, object]] = []
-    def_pattern = re.compile(r"^\s*(?:function\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(\)\s*\{")
 
-    for fpath in _iter_shell_files(workspace):
-        try:
-            rel = fpath.relative_to(workspace)
-            lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
-        except (OSError, ValueError):
-            continue
-
+    for fpath, data in _iter_shell_sources(workspace):
+        lines, masked = _shell_lines(data)
         i = 0
         while i < len(lines):
-            line = lines[i]
-            m = def_pattern.match(line)
-            if not m:
+            definition = _match_shell_function_def(masked, i)
+            if not definition or definition[0].lower() not in targets:
                 i += 1
                 continue
 
-            name = m.group(1)
-            if name.lower() not in targets:
-                i += 1
-                continue
-
+            name, body, _ = definition
             start = i + 1
-            brace_balance = line.count("{") - line.count("}")
-            j = i + 1
-            while j < len(lines) and brace_balance > 0:
-                brace_balance += lines[j].count("{") - lines[j].count("}")
-                j += 1
-            end = j if j > start else start
+            brace_balance = masked[body].count("{") - masked[body].count("}")
+            end = body + 1
+            while end < len(masked) and brace_balance > 0:
+                brace_balance += masked[end].count("{") - masked[end].count("}")
+                end += 1
             snippet = "\n".join(lines[start - 1 : min(end, start + 25)])
             matches.append(
                 {
                     "name": name,
-                    "file": str(rel),
+                    "file": str(fpath.relative_to(workspace)),
                     "start": start,
                     "end": end,
                     "snippet": snippet,
                 }
             )
-            i = j
+            i = end
             if len(matches) >= 6:
                 return matches
     return matches
@@ -189,26 +226,30 @@ def _find_shell_function_defs(workspace: Path, identifiers: list[str]) -> list[d
 
 def _find_shell_call_sites(workspace: Path, func_name: str, limit: int = 12) -> list[str]:
     """Find shell call sites for a function name."""
-    call_pattern = re.compile(rf"\b{re.escape(func_name)}\b")
-    def_pattern = re.compile(r"^\s*(?:function\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(\)\s*\{")
+    # Match a command word, allowing control keywords and environment assignments
+    # before it. A name used as an argument or assignment value is not a call.
+    call_pattern = re.compile(
+        r"(?:^|[;&|(])\s*(?:(?:if|then|elif|else|while|until|do|time|!|\{)\s+)*"
+        r"(?:[A-Za-z_]\w*=[^\s;&|()]*\s+)*"
+        rf"{re.escape(func_name)}(?=$|[\s;&|)<>])",
+        re.ASCII,
+    )
     calls: list[str] = []
-    for fpath in _iter_shell_files(workspace):
-        try:
-            rel = fpath.relative_to(workspace)
-            lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
-        except (OSError, ValueError):
-            continue
-        for i, line in enumerate(lines, start=1):
-            if not call_pattern.search(line):
-                continue
-            if def_pattern.match(line):
-                continue
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            calls.append(f"{rel}:{i}: {stripped}")
-            if len(calls) >= limit:
-                return calls
+    for fpath, data in _iter_shell_sources(workspace):
+        lines, masked = _shell_lines(data)
+        rel = fpath.relative_to(workspace)
+        i = 0
+        while i < len(masked):
+            start = 0
+            definition = _match_shell_function_def(masked, i)
+            if definition:
+                # Skip only the declaration. Its body can include a recursive call.
+                _, i, start = definition
+            if call_pattern.search(masked[i][start:]):
+                calls.append(f"{rel}:{i + 1}: {lines[i].strip()}")
+                if len(calls) >= limit:
+                    return calls
+            i += 1
     return calls
 
 

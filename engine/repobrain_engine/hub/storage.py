@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TypeGuard
 
 logger = logging.getLogger(__name__)
 
@@ -66,8 +67,10 @@ def control_root(workspace: Path) -> Path:
     return workspace.expanduser().resolve() / ".repobrain"
 
 
-def _is_valid_storage_id(value: str) -> bool:
+def _is_valid_storage_id(value: object) -> TypeGuard[str]:
     """Return True when *value* is a safe single-segment storage identifier."""
+    if not isinstance(value, str) or value != value.strip():
+        return False
     if not value or value in {".", ".."}:
         return False
     if "/" in value or "\\" in value:
@@ -86,13 +89,14 @@ def read_current_pointer(workspace: Path) -> dict[str, object] | None:
         return None
     if payload.get("schema_version") != GENERATION_SCHEMA_VERSION:
         return None
-    generation = str(payload.get("generation", "")).strip()
+    generation = payload.get("generation")
     if not _is_valid_storage_id(generation):
         return None
     generation_root = control_root(workspace) / GENERATIONS_DIRNAME / generation
-    if not generation_root.is_dir():
+    try:
+        return payload if generation_root.is_dir() else None
+    except OSError:
         return None
-    return payload
 
 
 def active_generation_root(workspace: Path) -> Path | None:
@@ -540,7 +544,12 @@ def prune_generations(workspace: Path, *, keep_published: int | None = None) -> 
         return []
 
     active = read_current_pointer(workspace)
-    active_name = str(active["generation"]) if active else None
+    if active is None:
+        logger.warning(
+            "Deferring generation pruning because current.json does not identify a valid active generation."
+        )
+        return []
+    active_name = str(active["generation"])
 
     published: list[Path] = []
     resumable: list[Path] = []
@@ -549,15 +558,14 @@ def prune_generations(workspace: Path, *, keep_published: int | None = None) -> 
     for entry in sorted(generations_dir.iterdir(), key=lambda p: p.name, reverse=True):
         if not entry.is_dir():
             continue
+        if entry.name == active_name:
+            continue
         if entry.name.startswith(_PRUNING_PREFIX):
             # Best-effort cleanup of detached tombstones left by a crashed pruner.
             try:
                 shutil.rmtree(entry)
             except OSError:
                 pass
-            continue
-        if entry.name == active_name:
-            published.append(entry)
             continue
         resume_path = entry / "resume.json"
         if resume_path.exists():
@@ -576,9 +584,7 @@ def prune_generations(workspace: Path, *, keep_published: int | None = None) -> 
         else:
             invalid_or_stale.append(entry)
 
-    keep_names: set[str] = set()
-    if active_name:
-        keep_names.add(active_name)
+    keep_names = {active_name}
     for entry in published:
         if len(keep_names) >= limit:
             break

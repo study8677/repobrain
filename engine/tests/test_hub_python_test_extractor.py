@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import pytest
 from repobrain_engine.hub.python_test_extractor import (
     PythonTestEntry,
     extract_python_tests,
@@ -84,6 +85,32 @@ def test_utf8_bom_preserves_test_metadata(tmp_path: Path) -> None:
     expected = [PythonTestEntry("tests/test_cart.py", "test_cart", "Cart empty.")]
     assert extract_python_tests_from_file(plain, path="tests/test_cart.py") == expected
     assert extract_python_tests_from_file(with_bom, path="tests/test_cart.py") == expected
+
+
+@pytest.mark.parametrize("prefix", [b"", b"#!/usr/bin/env python3\n"], ids=["first-line", "after-shebang"])
+def test_source_encoding_declaration_preserves_scenario(tmp_path: Path, prefix: bytes) -> None:
+    source = tmp_path / "test_menu.py"
+    source.write_bytes(prefix + b'# coding: latin-1\ndef test_menu():\n    """Caf\xe9 menu."""\n')
+
+    assert extract_python_tests_from_file(source, path="test_menu.py") == [
+        PythonTestEntry("test_menu.py", "test_menu", "Café menu.")
+    ]
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"# coding: no-such-encoding\ndef test_menu(): pass\n",
+        b"\xef\xbb\xbf# coding: latin-1\ndef test_menu(): pass\n",
+        b'# coding: ascii\ndef test_menu():\n    """Caf\xe9 menu."""\n',
+    ],
+    ids=["unknown", "conflicting-bom", "invalid-ascii"],
+)
+def test_invalid_source_encoding_preserves_path(tmp_path: Path, data: bytes) -> None:
+    source = tmp_path / "test_menu.py"
+    source.write_bytes(data)
+
+    assert extract_python_tests_from_file(source, path="test_menu.py") == [PythonTestEntry("test_menu.py", None, None)]
 
 
 def test_invalid_utf8_preserves_path(tmp_path: Path) -> None:

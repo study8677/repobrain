@@ -91,8 +91,10 @@ def linked_directory(path: Path) -> bool:
     return bool(path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def read_source_bytes(root: Path, path: Path, limit: int) -> bytes | None:
-    """Read a bounded regular file, rejecting links and replacements during open."""
+def read_source_bytes(
+    root: Path, path: Path, limit: int, *, first_line_pattern: re.Pattern[bytes] | None = None,
+) -> bytes | None:
+    """Read a bounded regular file, optionally screening its first line before reading the rest."""
     def open_file(name: str, flags: int) -> int:
         return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
 
@@ -105,7 +107,16 @@ def read_source_bytes(root: Path, path: Path, limit: int) -> bytes | None:
     with open(target, "rb", opener=open_file) as stream:
         if not os.path.samestat(info, os.fstat(stream.fileno())):
             return None
-        head = stream.read(min(info.st_size + 1, 2048))
+        head_size = min(info.st_size + 1, 2048)
+        if first_line_pattern is None:
+            head = stream.read(head_size)
+        else:
+            head = stream.readline(head_size)
+            # A truncated interpreter name must never count as a complete token.
+            if len(head) < info.st_size and not head.endswith(b"\n"):
+                return None
+            if not first_line_pattern.match(head):
+                return None
         if b"\0" in head:
             return None
         data = head + stream.read(info.st_size + 1 - len(head))

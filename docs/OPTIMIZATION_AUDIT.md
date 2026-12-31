@@ -46,7 +46,7 @@ rb-context "退款通过后谁负责入账？" --project shop.json --impact
 
 ```bash
 pytest engine/tests/ cli/tests/
-pytest benchmarks/agent-context/test_benchmark.py benchmarks/context-scaling/test_scaling.py
+pytest benchmarks/agent-context/test_benchmark.py benchmarks/context-scaling/test_scaling.py benchmarks/codegraph-comparison/tests/
 python scripts/check_repo_contract.py
 openspec validate refactor-agent-context --strict
 python scripts/check_clean_install.py --mode all --from-tag v0.3.0
