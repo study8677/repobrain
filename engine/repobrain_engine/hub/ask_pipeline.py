@@ -11,7 +11,7 @@ import json
 import os
 import re
 import sys
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 
 from repobrain_engine._answer_format import WORKSPACE_CHANGE_SUFFIX
@@ -86,6 +86,32 @@ async def ask_pipeline(workspace: Path, question: str) -> str:
     return str(await ask_result(workspace, question))
 
 
+def _pin_ask_generation(lease: ExitStack, workspace: Path, head_sha: str, config: dict) -> str:
+    """Retry a lost selection once, before executing any answer work."""
+    from .refresh_lifecycle import load_baseline
+    from .storage import use_knowledge_root
+    from .versions import select_ask_generation
+
+    for attempt in range(2):
+        pointer = select_ask_generation(workspace, head_sha, config)
+        if pointer is None:
+            raise ValueError(
+                f"No complete compatible knowledge for current commit {head_sha[:12]}. "
+                "Run `rb-refresh` / 当前提交及祖先没有可用知识库，请先运行 rb-refresh。"
+            )
+        root = control_root(workspace) / "generations" / pointer["generation"]
+        try:
+            lease.enter_context(use_knowledge_root(root))
+        except FileNotFoundError:
+            if attempt or root.is_dir():
+                raise
+            continue
+        checked, _ = load_baseline(workspace, config, pointer=pointer, check_fingerprint=False)
+        if checked is None:
+            raise ValueError("Selected knowledge changed before it could be pinned. Run rb-refresh.")
+        return str(pointer["head_sha"])
+
+
 async def ask_result(
     workspace: Path,
     question: str,
@@ -109,7 +135,6 @@ async def ask_result(
     from repobrain_engine.hub.versions import (
         has_generations,
         is_ancestor,
-        select_ask_generation,
         workspace_head,
     )
 
@@ -122,33 +147,26 @@ async def ask_result(
             return as_answer(await _ask_selected_generation(workspace, question))
     if head_sha is None:
         raise ValueError("Cannot determine the current Git commit; run `rb-refresh` in a committed repository.")
-    if versioned:
-        pointer = select_ask_generation(
-            workspace, head_sha, generation_config(base_settings)
-        )
-        if pointer is None:
-            raise ValueError(
-                f"No complete compatible knowledge for current commit {head_sha[:12]}. "
-                "Run `rb-refresh` / 当前提交及祖先没有可用知识库，请先运行 rb-refresh。"
-            )
-        root = control_root(workspace) / "generations" / pointer["generation"]
-        knowledge_head = str(pointer["head_sha"])
-    else:
-        root = control_root(workspace)
-        artifacts = ("map.md", "agents", "conventions.md", "module_registry.json", "knowledge_graph.json")
-        if not any((root / name).exists() for name in artifacts):
-            with _settings_scope(runner_settings):
-                return as_answer(await _ask_selected_generation(workspace, question))
-        try:
-            last_sha = (root / ".last_refresh_sha").read_text(encoding="utf-8").strip()
-        except OSError:
-            last_sha = ""
-        if not is_ancestor(workspace, last_sha, head_sha):
-            raise ValueError("Legacy knowledge is not on current history; run `rb-refresh` / 旧知识库不在当前分支历史上，请先刷新。")
-        knowledge_head = last_sha
-    context = collect_working_context(workspace, knowledge_head, head_sha)
-    with _settings_scope(runner_settings), use_knowledge_root(root), use_working_context(context):
-        answer = as_answer(await _ask_selected_generation(workspace, question))
+    with ExitStack() as lease:
+        if versioned:
+            knowledge_head = _pin_ask_generation(lease, workspace, head_sha, generation_config(base_settings))
+        else:
+            root = control_root(workspace)
+            artifacts = ("map.md", "agents", "conventions.md", "module_registry.json", "knowledge_graph.json")
+            if not any((root / name).exists() for name in artifacts):
+                with _settings_scope(runner_settings):
+                    return as_answer(await _ask_selected_generation(workspace, question))
+            try:
+                last_sha = (root / ".last_refresh_sha").read_text(encoding="utf-8").strip()
+            except OSError:
+                last_sha = ""
+            if not is_ancestor(workspace, last_sha, head_sha):
+                raise ValueError("Legacy knowledge is not on current history; run `rb-refresh` / 旧知识库不在当前分支历史上，请先刷新。")
+            lease.enter_context(use_knowledge_root(root))
+            knowledge_head = last_sha
+        context = collect_working_context(workspace, knowledge_head, head_sha)
+        with _settings_scope(runner_settings), use_working_context(context):
+            answer = as_answer(await _ask_selected_generation(workspace, question))
     if workspace_head(workspace) != head_sha:
         raise ValueError("Git HEAD changed during the answer; ask again / 回答期间切换了代码版本，请重新提问。")
     latest = collect_working_context(workspace, knowledge_head, head_sha)

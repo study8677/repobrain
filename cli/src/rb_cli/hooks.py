@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shlex
@@ -10,7 +11,6 @@ import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,10 +22,9 @@ from repobrain_engine.hub.guardrail_coverage import (
     compute_guardrail_gate_outcome,
     summarize_coverage,
 )
-from repobrain_engine.hub.living_knowledge import _store_lock
 from repobrain_engine.hub.storage import atomic_write_text
 
-from rb_cli.host_adapters import _read_template, _validate_path
+from rb_cli.host_adapters import FileSnapshot, _check_size, _publish, _snapshot, install_lock
 
 _READINESS = {
     "git": "git_pre_commit_installed",
@@ -127,11 +126,22 @@ def _validate_rule_coverage(details: object, summary: CoverageSummary, files: in
 def _run_check(command: list[str]) -> int:
     """Require positive coverage evidence before forwarding success to a host."""
     try:
+        timeout = float(os.environ.get("RB_GUARDRAIL_TIMEOUT_SECONDS", "120"))
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError
+    except ValueError:
+        print("RB_GUARDRAIL_TIMEOUT_SECONDS must be a positive finite number.", file=sys.stderr)
+        return 2
+    try:
         proc = subprocess.run(
-            command, stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
-            check=False,
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False,
         )
-    except OSError as exc:
+    except subprocess.TimeoutExpired:
+        print(f"RepoBrain guardrail check timed out after {timeout:g}s. "
+              "Adjust RB_GUARDRAIL_TIMEOUT_SECONDS if needed.", file=sys.stderr)
+        return 2
+    except (OSError, OverflowError) as exc:
         print(redact_secrets(f"Cannot run RepoBrain guardrails: {exc}"), file=sys.stderr)
         return 2
     try:
@@ -302,85 +312,64 @@ def _claude(text: str | None, rb: str, uninstall: bool) -> str | None:
 
 
 @dataclass(frozen=True)
-class _CodexOriginal:
-    info: os.stat_result
-    data: bytes
-
-    def verify(self, root: Path, path: Path) -> None:
-        try:
-            data = _read_template(root, path)
-            info = path.stat()
-        except FileNotFoundError as exc:
-            raise ValueError("AGENTS.md changed during hook removal. Retry uninstall.") from exc
-        if not os.path.samestat(self.info, info) or self.info.st_mode != info.st_mode or self.data != data:
-            raise ValueError("AGENTS.md changed during hook removal. Retry uninstall.")
-
-
-@dataclass(frozen=True)
 class _Change:
     root: Path
     path: Path
     content: str | None
     mode: int
     action: str
+    original: FileSnapshot | None
     backup: Path | None = None
-    codex_original: _CodexOriginal | None = None
+    backup_original: FileSnapshot | None = None
+
+    def __post_init__(self) -> None:
+        if self.action != "unchanged" and self.content is not None:
+            _check_size(self.path, self.content.encode("utf-8"))
 
     def apply(self) -> None:
         if self.action == "unchanged":
             return
-        _validate_path(self.root, self.path)
-        if self.codex_original is not None:
-            self._remove_codex_block(self.codex_original)
+        if self.backup_original is not None:
+            self.backup_original.verify(self.root, self.backup)
+        if self.action == "recovered":
+            # An interrupted install left two names for the same original.
+            self.original.verify(self.root, self.path)
+            self._remove_backup()
             return
-        if self.backup:
-            _validate_path(self.root, self.backup)
-            if self.action == "restored":
-                os.replace(self.backup, self.path)
-                return
-            # Hard linking preserves the original even if installation is
-            # interrupted before the atomic replacement, and cannot overwrite.
-            os.link(self.path, self.backup)
-        if self.content is None:
-            self.path.unlink()
-        else:
-            atomic_write_text(self.path, self.content, newline="", mode=self.mode)
-
-    def _remove_codex_block(self, original: _CodexOriginal) -> None:
-        original.verify(self.root, self.path)
-        # Editors need not take our lock. Move the live file aside and verify
-        # what we actually moved before discarding it or publishing a rewrite.
-        directory = Path(tempfile.mkdtemp(prefix=".rb-codex-", dir=self.root))
-        saved = directory / self.path.name
-        updated = directory / "updated"
+        created_backup = False
         try:
-            if self.content is not None:
-                atomic_write_text(updated, self.content, newline="", mode=self.mode)
-            os.replace(self.path, saved)
-            try:
-                original.verify(self.root, saved)
-                if self.content is not None:
-                    # Both publication and recovery must refuse a new AGENTS.md.
-                    os.link(updated, self.path)
-            except (OSError, ValueError):
-                try:
-                    os.link(saved, self.path)
-                except OSError as exc:
-                    raise ValueError(
-                        f"AGENTS.md changed or could not be restored. Original saved at {saved}."
-                    ) from exc
-                saved.unlink()
-                raise
-            saved.unlink()
-        finally:
-            updated.unlink(missing_ok=True)
-            if not saved.exists():
-                directory.rmdir()
+            with _publish(self.root, self.path, self.original, remove=self.action == "removed") as staged:
+                if self.action == "restored":
+                    os.link(self.backup, staged)
+                    self.backup_original.verify(self.root, staged)
+                elif self.content is not None:
+                    if self.backup is not None and self.backup_original is None:
+                        # A new link cannot clobber an unrelated user backup.
+                        os.link(self.path, self.backup)
+                        created_backup = True
+                        self.original.verify(self.root, self.backup)
+                    atomic_write_text(staged, self.content, newline="", mode=self.mode)
+        except BaseException:
+            if created_backup:
+                # Never discard the last surviving copy or an edited backup.
+                self.original.verify(self.root, self.path)
+                with _publish(self.root, self.backup, self.original, remove=True):
+                    pass
+            raise
+        if self.action == "restored":
+            self._remove_backup()
+
+    def _remove_backup(self) -> None:
+        with _publish(self.root, self.backup, self.backup_original, remove=True):
+            pass
 
 
 def _git_plan(
-    root: Path, path: Path, old: str | None, mode: int, rb: str, uninstall: bool
+    root: Path, path: Path, original: FileSnapshot | None, rb: str, uninstall: bool,
 ) -> _Change:
+    # A native Git hook may be a binary. Only shell text is rewritten.
+    old = original.data.decode("utf-8", "surrogateescape") if original else None
+    mode = stat.S_IMODE(original.info.st_mode) if original else 0o600
     text = old or ""
     managed = f"# {_TAG}:start" in text
     executable = os.name == "nt" or bool(mode & stat.S_IXUSR)
@@ -388,55 +377,49 @@ def _git_plan(
         "# repobrain:disabled-user-hook" in text if managed else old is not None and not executable
     )
     backup = path.with_name(path.name + ".repobrain-user")
-    save = None
+    save = prior = None
     if managed and _DELEGATE in text:
-        _validate_path(root, backup)
-        if not backup.is_file() or not text.endswith(_DELEGATE):
+        prior = _snapshot(root, backup)
+        if prior is None or not text.endswith(_DELEGATE):
             raise ValueError("Missing original pre-commit or modified delegate. Left it untouched.")
+        save = backup
         if uninstall:
             if _shell_hook(text, rb, True, disabled) != _DELEGATE:
                 raise ValueError("Unexpected user content around the pre-commit delegate.")
-            return _Change(root, path, None, mode, "restored", backup)
-    elif not uninstall and (
+            return _Change(root, path, None, mode, "restored", original, backup, prior)
+    elif (
         "\0" in text
         or re.search(r"[\udc80-\udcff]", text)
         or (text.startswith("#!") and not _SHELL.fullmatch(text.partition("\n")[0]))
     ):
-        if managed or backup.exists() or backup.is_symlink():
+        prior = _snapshot(root, backup)
+        if managed or (prior is not None and not os.path.samestat(prior.info, original.info)):
             raise ValueError("Cannot safely save the existing pre-commit hook.")
+        if uninstall and prior is not None:
+            return _Change(root, path, None, mode, "recovered", original, backup, prior)
         save, text = backup, _DELEGATE
     content = _shell_hook(text, rb, uninstall, disabled)
     if uninstall:
         if not managed:
-            return _Change(root, path, old, mode, "unchanged")
+            return _Change(root, path, old, mode, "unchanged", original)
         if not content and not disabled:
-            return _Change(root, path, None, mode, "removed")
-        return _Change(root, path, content, mode & ~stat.S_IXUSR if disabled else mode, "updated")
+            return _Change(root, path, None, mode, "removed", original)
+        return _Change(root, path, content, mode & ~stat.S_IXUSR if disabled else mode, "updated", original)
     if old == content and executable:
-        return _Change(root, path, old, mode, "unchanged")
+        return _Change(root, path, old, mode, "unchanged", original)
     return _Change(
-        root, path, content, mode | stat.S_IXUSR, "created" if old is None else "updated", save
+        root, path, content, mode | stat.S_IXUSR, "created" if old is None else "updated", original, save, prior,
     )
 
 
 def _plan(root: Path, target: str, rb: str, uninstall: bool) -> _Change:
     if target == "git":
         root, path = _git_path(root)
-    else:
-        path = root / (".claude/settings.json" if target == "claude" else "AGENTS.md")
-    original = None
-    try:
-        # A native Git hook may be a binary. Only shell text is rewritten.
-        data = _read_template(root, path)
-        old = data.decode("utf-8", "surrogateescape" if target == "git" else "strict")
-        info = path.stat()
-        mode = stat.S_IMODE(info.st_mode)
-        if target == "codex" and uninstall:
-            original = _CodexOriginal(info, data)
-    except FileNotFoundError:
-        old, mode = None, 0o600
-    if target == "git":
-        return _git_plan(root, path, old, mode, rb, uninstall)
+        return _git_plan(root, path, _snapshot(root, path), rb, uninstall)
+    path = root / (".claude/settings.json" if target == "claude" else "AGENTS.md")
+    original = _snapshot(root, path)
+    old = original.data.decode("utf-8") if original else None
+    mode = stat.S_IMODE(original.info.st_mode) if original else 0o600
     if target == "claude":
         try:
             content = _claude(old, rb, uninstall)
@@ -450,7 +433,7 @@ def _plan(root: Path, target: str, rb: str, uninstall: bool) -> _Change:
         action = "removed"
     else:
         action = "created" if old is None else "updated"
-    return _Change(root, path, content, mode, action, codex_original=original)
+    return _Change(root, path, content, mode, action, original)
 
 
 def _safe_path(path: Path) -> str:
@@ -475,7 +458,7 @@ def install_hooks(
     if not targets:
         raise ValueError("Select --git, --claude, --codex or --all.")
     executable = None if uninstall else _runner()
-    with _store_lock(root) if "codex" in targets and not dry_run else nullcontext():
+    with install_lock(root) if not dry_run else nullcontext():
         plans = {
             target: _plan(root, target, shlex.quote(executable or ""), uninstall)
             for target in targets

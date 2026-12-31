@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
-from functools import lru_cache
 from pathlib import Path
 
 import regex
@@ -72,8 +71,9 @@ class GoLanguageAdapter:
         Returns:
             Extracted Go file semantics.
         """
+        content = content.removeprefix("\ufeff")
         package_name = self._package_name(content)
-        package_identity = self._package_identity(workspace, abs_path, rel_path)
+        package_identity = self.package_identity(workspace, abs_path, rel_path)
         imports = self._extract_imports(content)
         symbols = self._extract_symbols(content, package_name)
         entrypoints = [symbol.name for symbol in symbols if symbol.is_entrypoint]
@@ -386,7 +386,7 @@ class GoLanguageAdapter:
         normalized = type_part.lstrip("*")
         return normalized.split("[", 1)[0]
 
-    def _package_identity(self, workspace: Path, abs_path: Path, rel_path: str) -> str:
+    def package_identity(self, workspace: Path, abs_path: Path, rel_path: str) -> str:
         """Resolve the import-style package identity for a Go file."""
         module_path, module_root = self._find_go_module(workspace, abs_path)
         if module_root is not None:
@@ -399,7 +399,6 @@ class GoLanguageAdapter:
             return f"{module_path}/{rel_dir}"
         return f"go:{rel_dir}"
 
-    @lru_cache(maxsize=64)
     def _find_go_module(self, workspace: Path, abs_path: Path) -> tuple[str | None, Path | None]:
         """Find the nearest Go module path and module root for a file."""
         current = abs_path.parent
@@ -408,7 +407,7 @@ class GoLanguageAdapter:
             go_mod = current / "go.mod"
             if go_mod.is_file():
                 try:
-                    for line in go_mod.read_text(encoding="utf-8").splitlines():
+                    for line in go_mod.read_text(encoding="utf-8-sig").splitlines():
                         match = _GO_MOD_MODULE_RE.match(line)
                         if match:
                             if match["quoted"]:

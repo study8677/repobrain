@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from repobrain_engine.config import Settings
 
-    from .contracts import RefreshStatus
+    from .contracts import ImpactPlan, RefreshStatus
 
 from repobrain_engine.hub.storage import (
     atomic_write_json,
@@ -226,23 +226,105 @@ def load_baseline(
 def save_recovery(root: Path, *, mode: str, target_head: str,
                   baseline_generation: str | None, config: dict[str, object]) -> None:
     """Save enough identity to prevent mixing progress from different runs."""
-    atomic_write_json(root / "resume.json", {
+    record = {
         "schema_version": RECOVERY_SCHEMA_VERSION, "mode": mode,
         "target_head": target_head, "baseline_generation": baseline_generation,
         "config": config,
-    })
+    }
+    if mode == "incremental":
+        record["inputs_digest"] = _incremental_inputs_digest(
+            read_json_object(root / "impact_plan.json"), _load_snapshot_from_root(root),
+        )
+    atomic_write_json(root / "resume.json", record)
+
+
+def _incremental_inputs_digest(plan: dict | None, snapshot: dict | None) -> str:
+    """Bind the approved plan to its target, excluding the post-execution facts index."""
+    if plan is None or snapshot is None:
+        raise ValueError("Missing incremental plan or snapshot.")
+    target = {k: v for k, v in snapshot.items() if k != "facts_digest"}
+    return hashlib.sha256(json.dumps([plan, target], sort_keys=True).encode()).hexdigest()
+
+
+def load_incremental_recovery(root: Path, record: dict) -> tuple[ImpactPlan, dict]:
+    """Validate both discovery and actual resume against the same durable inputs."""
+    from .contracts import ImpactPlan
+
+    payload = read_json_object(root / "impact_plan.json")
+    plan = ImpactPlan.from_persisted(payload)
+    snapshot = _load_snapshot_from_root(root)
+    if (
+        record.get("schema_version") != RECOVERY_SCHEMA_VERSION
+        or record.get("mode") != "incremental" or record.get("invalidated")
+        or not isinstance(record.get("config"), dict)
+        or not plan.run_id or not plan.baseline_generation or not plan.target_head
+        or plan.baseline_generation in {".", "..", root.name}
+        or Path(plan.baseline_generation).name != plan.baseline_generation
+        or plan.baseline_generation != record.get("baseline_generation")
+        or plan.target_head != record.get("target_head")
+        or snapshot is None or snapshot.get("head_sha") != plan.target_head
+        or record.get("inputs_digest") != _incremental_inputs_digest(payload, snapshot)
+    ):
+        raise ValueError("Saved incremental inputs do not match recovery journal.")
+
+    baseline = _load_snapshot_from_root(root.parent / plan.baseline_generation)
+    groups = snapshot.get("groups")
+    if (not baseline or baseline.get("head_sha") != plan.baseline_head
+            or not isinstance(baseline.get("groups"), dict) or not isinstance(groups, dict)):
+        raise ValueError("Missing incremental group inventory or mismatched baseline.")
+    _validate_planned_groups(plan, baseline, snapshot)
+    execution = root / "execution.json"
+    if execution.exists():
+        states = (read_json_object(execution) or {}).get("group_states")
+        if not isinstance(states, dict) or not states.keys() <= set(plan.affected_group_ids):
+            raise ValueError("Execution journal disagrees with impact plan.")
+        for key, row in states.items():
+            allowed = ("success", "failed") if key in groups else ("skipped",)
+            if not isinstance(row, dict) or row.get("state") not in allowed:
+                raise ValueError("Invalid group execution checkpoint.")
+    return plan, snapshot
+
+
+def _validate_planned_groups(plan: ImpactPlan, baseline: dict, snapshot: dict) -> None:
+    """Verify the bounded decision set, inherited documents and removed groups."""
+    previous, groups = baseline["groups"], snapshot["groups"]
+    affected = set(plan.affected_group_ids)
+    decided = affected.union(plan.unaffected_group_ids)
+    if not decided <= previous.keys() | groups.keys():
+        raise ValueError("Unknown group in impact plan.")
+    for candidate in plan.candidates:
+        group = groups.get(candidate.group_id, previous.get(candidate.group_id))
+        if (not isinstance(group, dict) or candidate.module != group.get("module")
+                or candidate.group_name != group.get("group_name") or candidate.files != group.get("files")):
+            raise ValueError("Planned candidate does not match its group inventory.")
+    for inventory in (baseline, snapshot):
+        owners = inventory.get("file_to_group")
+        if not isinstance(owners, dict):
+            raise ValueError("Missing source ownership inventory.")
+        for change in plan.changes:
+            path = change.old_path if inventory is baseline and change.old_path else change.path
+            if path in owners and owners[path] not in decided:
+                raise ValueError("Missing impact decision for changed source owner.")
+
+    for key, group in groups.items():
+        if (not isinstance(group, dict) or group.get("group_id") != key
+                or not group.get("artifact_path") or not group.get("module")):
+            raise ValueError("Invalid target group.")
+        if key not in affected:
+            prior = previous.get(key)
+            if not isinstance(prior, dict) or prior.get("artifact_path") != group["artifact_path"]:
+                raise ValueError("Target group cannot inherit a baseline document.")
 
 
 def find_recovery(workspace: Path, *, target_head: str,
                   baseline_generation: str | None, config: dict[str, object]) -> tuple[Path, str] | None:
     """Find the newest safe task; old or corrupt journals are never reused."""
-    from repobrain_engine.hub.contracts import ImpactPlan
-
     generations = control_root(workspace) / "generations"
     if not generations.is_dir():
         return None
+    active = (read_current_pointer(workspace) or {}).get("generation")
     for root in sorted(generations.iterdir(), reverse=True):
-        if not root.is_dir() or root.name == baseline_generation:
+        if not root.is_dir() or root.name in (baseline_generation, active):
             continue
         record = read_json_object(root / "resume.json")
         if not record or record.get("schema_version") != RECOVERY_SCHEMA_VERSION:
@@ -256,15 +338,11 @@ def find_recovery(workspace: Path, *, target_head: str,
             return root, mode
         if mode != "incremental":
             continue
-        snapshot = _load_snapshot_from_root(root)
         try:
-            plan = ImpactPlan.model_validate_json((root / "impact_plan.json").read_text(encoding="utf-8"))
+            load_incremental_recovery(root, record)
         except (OSError, ValueError, TypeError):
             continue
-        if (snapshot is not None and snapshot.get("head_sha") == target_head
-                and plan.target_head == target_head and plan.baseline_generation == baseline_generation
-                and not plan.unresolved_group_ids):
-            return root, mode
+        return root, mode
     return None
 
 
@@ -329,4 +407,3 @@ def publish_candidate(
         if (read_current_pointer(workspace) or {}).get("generation") != root.name:
             fail_candidate(root, status, stage, exc)
         raise
-    (root / "resume.json").unlink(missing_ok=True)

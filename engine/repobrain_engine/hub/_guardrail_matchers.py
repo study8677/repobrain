@@ -184,6 +184,23 @@ class _Calls(ast.NodeVisitor):
     visit_ClassDef = visit_FunctionDef
 
 
+class _SourceText(str):
+    """Keep offsets on the exact string passed to the string-based regex API.
+
+    Raw text and masked code can have different line breaks. Neither the text
+    nor its index should outlive the file being checked.
+    """
+
+    @cached_property
+    def _offsets(self) -> dict[re.Pattern[str], list[int]]:
+        return {}
+
+    def line_starts(self, newline: re.Pattern[str]) -> list[int]:
+        if newline not in self._offsets:
+            self._offsets[newline] = _line_starts(self, newline)
+        return self._offsets[newline]
+
+
 class Source:
     def __init__(self, path: str, data: bytes | str):
         self.path = path
@@ -193,11 +210,12 @@ class Source:
             if self.suffix in PYTHON_SUFFIXES:
                 encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
             data = data.decode(encoding).replace("\r\n", "\n").replace("\r", "\n")
-        self.text = data
+        self.text = _SourceText(data)
         self.newline = _JS_NEWLINE if self.suffix in JS_SUFFIXES else _NEWLINE
         self.lines = self.newline.split(self.text)
         if self.lines[-1] == "":
             self.lines.pop()
+        self._call_hits: dict[tuple[str, bool], list[dict]] = {}
 
     @cached_property
     def _python(self) -> _Calls:
@@ -210,6 +228,13 @@ class Source:
         return self._python.calls
 
     @cached_property
+    def _calls_by_name(self) -> dict[str, list[tuple[ast.Call, str]]]:
+        by_name: dict[str, list[tuple[ast.Call, str]]] = {}
+        for call in self.parsed_calls:
+            by_name.setdefault(call[1].rpartition(".")[2], []).append(call)
+        return by_name
+
+    @cached_property
     def calls(self) -> list[tuple[int, str]]:
         return [(node.lineno, name) for node, name in self.parsed_calls]
 
@@ -218,8 +243,9 @@ class Source:
         return {line for line, name in self.calls if name in forbidden or name.endswith(suffixes)}
 
     @cached_property
-    def _masked(self) -> tuple[str, list[int]]:
-        return mask_with_script_bounds(self.text, self.path)
+    def _masked(self) -> tuple[_SourceText, list[int]]:
+        code, bounds = mask_with_script_bounds(self.text, self.path)
+        return (self.text if code == self.text else _SourceText(code)), bounds
 
     @property
     def code(self) -> str:
@@ -231,20 +257,19 @@ class Source:
 
     @cached_property
     def starts(self) -> list[int]:
-        return _line_starts(self.text, self.newline)
+        return self.text.line_starts(self.newline)
 
     def match_call_universal(self, symbol: str, *, allow_partial: bool = False) -> list[dict]:
-        """Reuse masked text and the Python parse across all rules on this file."""
+        """Rules with overlapping scopes can forbid the same call in one file."""
+        key = (symbol, allow_partial)
+        if key not in self._call_hits:
+            self._call_hits[key] = self._match_call(symbol, allow_partial)
+        return [hit.copy() for hit in self._call_hits[key]]
+
+    def _match_call(self, symbol: str, allow_partial: bool) -> list[dict]:
         parts = symbol.split(".")
         if not all(parts):
             raise ValueError("Expected a non-empty call symbol or dotted name")
-        separator = r"\s*(?:\?\.|\.|::|->)\s*"
-        if self.suffix == ".java":
-            separator += r"(?:<[\w.$?,<>\[\]\s]+>\s*)?"
-        name = separator.join(map(re.escape, parts))
-        # A non-call candidate can overlap a call, e.g. api.api in api.api.api().
-        callee = re.compile(rf"(?<![\w$])(?=({name})(?![\w$]))")
-        starts = self.starts
         code, script_bounds = self._masked
         hits = {}
         patterns = set()
@@ -256,6 +281,16 @@ class Source:
                     raise
                 # Incomplete editors' buffers still get the universal scan.
                 hits = {}
+        # Only the lexical matcher requires a literal last component. Python
+        # still needs to resolve aliases, normalized names and syntax errors.
+        if parts[-1] not in code:
+            return sorted(hits.values(), key=lambda hit: (hit["line"], hit["column"]))
+        separator = r"\s*(?:\?\.|\.|::|->)\s*"
+        if self.suffix == ".java":
+            separator += r"(?:<[\w.$?,<>\[\]\s]+>\s*)?"
+        name = separator.join(map(re.escape, parts))
+        # A non-call candidate can overlap a call, e.g. api.api in api.api.api().
+        callee = re.compile(rf"(?<![\w$])(?=({name})(?![\w$]))")
         for match in callee.finditer(code):
             end = match.end(1)
             if end in hits or end in patterns:
@@ -266,7 +301,7 @@ class Source:
                 ext = ".js"
             args = _call_args(code, match.start(), end, ext)
             if args is not None and not _is_declaration(code, match.start(), args, ext):
-                hits[end] = _hit(starts, match.start(), "universal_lexer")
+                hits[end] = _hit(self.starts, match.start(), "universal_lexer")
         return sorted(hits.values(), key=lambda hit: (hit["line"], hit["column"]))
 
 
@@ -294,7 +329,8 @@ def match_regex(
     elif isinstance(pattern, str):
         pattern = timed_regex.compile(pattern, timed_regex.VERSION0 | timed_regex.MULTILINE)
     suffix = PurePosixPath(path).suffix.lower()
-    starts = _line_starts(source, _JS_NEWLINE if suffix in JS_SUFFIXES else _NEWLINE)
+    newline = _JS_NEWLINE if suffix in JS_SUFFIXES else _NEWLINE
+    starts = source.line_starts(newline) if isinstance(source, _SourceText) else _line_starts(source, newline)
     return [_hit(starts, match.start(), "regex") for match in pattern.finditer(code, timeout=timeout)]
 
 
@@ -424,7 +460,7 @@ def _python_calls(source: Source, symbol: str) -> tuple[dict[int, dict], set[int
         assert expr.end_lineno is not None and expr.end_col_offset is not None
         return offset(expr.end_lineno, expr.end_col_offset)
 
-    for node, name in source.parsed_calls:
+    for node, name in source._calls_by_name.get(symbol.rpartition(".")[2], ()):
         if name != symbol and not name.endswith("." + symbol):
             continue
         func = node.func

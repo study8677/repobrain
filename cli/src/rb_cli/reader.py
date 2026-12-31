@@ -40,6 +40,8 @@ def append_to_memory(workspace: Path, filename: str, entry: str) -> Path:
     """
     if not entry.strip():
         raise ValueError("Report entry cannot be empty or whitespace-only.")
+    if workspace.exists() and not workspace.is_dir():
+        raise ValueError(f"Workspace is not a directory: {workspace}")
     memory_dir = workspace / ".repobrain" / "memory"
     memory_dir.mkdir(parents=True, exist_ok=True)
     target = memory_dir / filename

@@ -108,6 +108,19 @@ class Routes:
     problem: str = ""
 
 
+def validate_engine_settings(workspace: Path) -> None:
+    """Check all settings offline with the same sources as a workspace request."""
+    from pydantic import ValidationError
+    from repobrain_engine.config import use_workspace_settings
+
+    try:
+        with use_workspace_settings(workspace):
+            return
+    except ValidationError as exc:
+        fields = sorted({str(issue["loc"][0]) for issue in exc.errors(include_input=False) if issue["loc"]})
+        raise ValueError("Invalid engine settings: " + ", ".join(fields)) from None
+
+
 def provider_routes(values: dict[str, str]) -> Routes:
     """Ask honors an explicit runner. Model-backed refresh prefers the API."""
     host = values.get("RB_HOST_RUNNER", "").strip().lower()
@@ -115,7 +128,7 @@ def provider_routes(values: dict[str, str]) -> Routes:
         values.get("OPENAI_BASE_URL", "").strip()
         or values.get("OPENAI_API_KEY", "").strip()
     )
-    scan = values.get("RB_REFRESH_SCAN_ONLY", "false").strip().lower()
+    scan = values.get("RB_REFRESH_SCAN_ONLY", "false").lower()
     problem = ""
     if host and host not in {"codex", "generic"}:
         host = "invalid"

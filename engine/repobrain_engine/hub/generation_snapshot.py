@@ -11,15 +11,16 @@ import json
 import os
 import re
 import subprocess
-from collections import defaultdict
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Iterable, Mapping
 
+from ._semantic_cache import WorkspaceSnapshot
 from ._utils import redact_secrets, run_git
 from .storage import active_generation_root, atomic_write_json
 
 SNAPSHOT_SCHEMA_VERSION = 1
-GROUPING_VERSION = "functional-groups-v4"
+GROUPING_VERSION = "functional-groups-v5"
 
 
 class IncrementalRefreshError(RuntimeError):
@@ -30,17 +31,11 @@ class DirtyWorktreeError(IncrementalRefreshError):
     """Raised when committed-only refresh would read dirty source files."""
 
 
-def _run_git(workspace: Path, args: list[str], *, text: bool = True) -> subprocess.CompletedProcess:
+def _run_git(
+    workspace: Path, args: list[str], *, text: bool = True, timeout: float | None = None,
+) -> subprocess.CompletedProcess:
     """Preserve binary path records for NUL-separated Git output."""
-    if text:
-        return run_git(args, cwd=workspace, timeout=None)
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(workspace),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        check=False,
-    )
+    return run_git(args, cwd=workspace, binary=not text, timeout=timeout)
 
 
 def get_head_sha(workspace: Path) -> str:
@@ -127,7 +122,7 @@ def _load_snapshot_from_root(root: Path | None) -> dict[str, object] | None:
         return None
     if not isinstance(payload, dict) or payload.get("schema_version") != SNAPSHOT_SCHEMA_VERSION:
         return None
-    return payload
+    return WorkspaceSnapshot(payload, root=root)
 
 
 def load_active_snapshot(workspace: Path) -> dict[str, object] | None:
@@ -138,50 +133,52 @@ def load_active_snapshot(workspace: Path) -> dict[str, object] | None:
 def _group_inventory(workspace: Path, previous: Mapping[str, object] | None = None) -> dict[str, object]:
     """Build stable Agent groups and typed group dependency edges."""
     from repobrain_engine.hub.module_grouping import group_files, load_module_files
-    from repobrain_engine.hub.scanner import detect_modules, resolve_module_path
+    from repobrain_engine.hub.scanner import discover_modules
 
     previous_groups = dict((previous or {}).get("groups", {}) or {})
     unused_previous = set(previous_groups)
+    by_name: dict[tuple[str, str], list[str]] = defaultdict(list)
+    by_file: dict[tuple[str, str], list[str]] = defaultdict(list)
+    file_counts: dict[str, int] = {}
+    for prior_id in sorted(previous_groups):
+        prior = previous_groups[prior_id]
+        module = prior.get("module")
+        by_name[module, prior.get("group_name")].append(prior_id)
+        prior_files = set(prior.get("files") or ())
+        file_counts[prior_id] = len(prior_files)
+        for path in prior_files:
+            by_file[module, path].append(prior_id)
     raw_groups: list[tuple[str, object]] = []
-    for module in detect_modules(workspace):
-        files = load_module_files(resolve_module_path(workspace, module), workspace)
+    for module in discover_modules(workspace):
+        files = load_module_files(workspace / module.directory, workspace, owned_paths=module.files, grouping_only=True)
         for group in group_files(files, workspace):
-            raw_groups.append((module, group))
+            raw_groups.append((module.identifier, group))
 
     module_groups: dict[str, list[str]] = defaultdict(list)
     for module, group in raw_groups:
         module_groups[module].append(group.name)
-    if previous is not None:
-        check_group_paths(module_groups)
+    check_group_paths(module_groups)
 
     groups: dict[str, dict[str, object]] = {}
     file_to_group: dict[str, str] = {}
     group_objects: dict[str, object] = {}
     for module, group in raw_groups:
         paths = sorted(source.rel_path for source in group.files)
-        group_id: str | None = None
-
         # Preserve exact prior identity first, then match by file overlap for
-        # rename/split-safe continuity.
-        for prior_id in sorted(unused_previous):
-            prior = previous_groups.get(prior_id, {})
-            if prior.get("module") == module and prior.get("group_name") == group.name:
-                group_id = prior_id
-                break
+        # rename/split-safe continuity. An earlier overlap can consume an exact match.
+        group_id = next((key for key in by_name.get((module, group.name), ()) if key in unused_previous), None)
         if group_id is None:
             current_set = set(paths)
-            best: tuple[float, str] | None = None
-            for prior_id in sorted(unused_previous):
-                prior = previous_groups.get(prior_id, {})
-                if prior.get("module") != module:
-                    continue
-                prior_set = set(prior.get("files", []) or [])
-                union = current_set | prior_set
-                score = len(current_set & prior_set) / len(union) if union else 0.0
-                if score > 0 and (best is None or score > best[0]):
-                    best = (score, prior_id)
-            if best is not None:
-                group_id = best[1]
+            overlaps = Counter(
+                key for path in current_set for key in by_file.get((module, path), ())
+                if key in unused_previous
+            )
+            # Highest Jaccard score, then lexicographically smallest prior ID.
+            if overlaps:
+                _, group_id = min(
+                    (-count / (len(current_set) + file_counts[key] - count), key)
+                    for key, count in overlaps.items()
+                )
         if group_id is None:
             group_id = _stable_group_id(module, group.name, paths)
         unused_previous.discard(group_id)
@@ -304,5 +301,7 @@ def _committed_blob_hashes(workspace: Path, head_sha: str) -> dict[str, str]:
 def save_snapshot(root: Path, snapshot: Mapping[str, object]) -> Path:
     """Persist a snapshot in a generation."""
     path = root / "snapshot.json"
+    if isinstance(snapshot, WorkspaceSnapshot) and snapshot.root is None:
+        snapshot.save_cache(root)
     atomic_write_json(path, dict(snapshot))
     return path

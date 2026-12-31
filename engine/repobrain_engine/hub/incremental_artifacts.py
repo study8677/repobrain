@@ -61,6 +61,9 @@ async def execute_affected_groups(
     group_states = execution.get("group_states")
     if not isinstance(group_states, dict):
         group_states = execution["group_states"] = {}
+    affected = set(affected_group_ids)
+    if len(affected) != len(affected_group_ids) or not group_states.keys() <= affected:
+        raise IncrementalExecutionError("Execution checkpoints disagree with the approved groups.")
 
     def checkpoint(group_id, state, reason="", digest=None):
         # No await between recording a checkpoint and persisting it. All
@@ -71,7 +74,7 @@ async def execute_affected_groups(
         if state == "success" and status.head_sha:
             status.group_head_shas[group_id] = status.head_sha
 
-    entries = _entry_lookup(workspace, snapshot, model, set(affected_group_ids)) if affected_group_ids else {}
+    entries = _entry_lookup(workspace, snapshot, model, affected) if affected else {}
 
     async def run_one(group_id: str) -> None:
         previous = group_states.get(group_id, {})
@@ -86,20 +89,21 @@ async def execute_affected_groups(
             out_path = root / entry["artifact_path"]
             if not out_path.resolve().is_relative_to(root.resolve() / "agents"):
                 raise IncrementalExecutionError(f"Invalid group artifact path for {group_id}.")
-            if isinstance(previous, dict) and previous.get("state") == "success":
-                if validate_group_document(out_path):
-                    saved = out_path.read_text(encoding="utf-8")
-                    if hashlib.sha256(saved.encode()).hexdigest() == previous.get("digest"):
-                        status.groups[group_id] = "success"
-                        return
+            if (isinstance(previous, dict) and previous.get("state") == "success"
+                    and validate_group_document(out_path)
+                    and hashlib.sha256(out_path.read_bytes()).hexdigest() == previous.get("digest")):
+                status.groups[group_id] = "success"
+                if status.head_sha:
+                    status.group_head_shas[group_id] = status.head_sha
+                return
             if group_id not in entries:
                 raise IncrementalExecutionError(f"Affected group is not executable at target HEAD: {group_id}")
             module, group, agent = entries[group_id]
-            content = await generate_group(
+            await generate_group(
                 workspace, out_path, module=module, group_name=group_name,
                 group=group, agent=agent, status=status, semaphore=semaphore,
             )
-            checkpoint(group_id, "success", digest=hashlib.sha256(content.encode()).hexdigest())
+            checkpoint(group_id, "success", digest=hashlib.sha256(out_path.read_bytes()).hexdigest())
         except (Exception, asyncio.CancelledError) as exc:
             reason = failure_reason(exc)
             status.groups[group_id] = "failed"
@@ -187,7 +191,7 @@ def update_related_artifacts(
         _export_normalized_graph_store,
         _write_host_runner_git_insights,
     )
-    from repobrain_engine.hub.scanner import extract_structure, full_scan
+    from repobrain_engine.hub.scanner import extract_git_insights, extract_structure, full_scan
 
     selected = set(artifacts)
     root = knowledge_root(workspace)
@@ -269,7 +273,7 @@ def update_related_artifacts(
         _append_convention_change_entry(root, changes)
         checkpoint("conventions")
     if "git_insights" in selected:
-        _write_host_runner_git_insights(workspace)
+        _write_host_runner_git_insights(workspace, extract_git_insights(workspace))
         checkpoint("git_insights")
 
 
@@ -278,82 +282,79 @@ def _patch_knowledge_graph(
     target_graph: Mapping[str, object],
     changed_paths: set[str],
 ) -> dict[str, object]:
-    """Patch changed file/symbol subgraphs while preserving unrelated nodes."""
+    """Keep compatible annotations, using only the target inventory and edges."""
+    from .knowledge_graph import validate_graph
+
+    validate_graph(target_graph)
+    current = read_json_object(current_path)
+    # A missing or damaged cache is rebuilt from the complete fresh graph.
+    if current is None:
+        return dict(target_graph)
     try:
-        current = json.loads(current_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return dict(target_graph)
-    if not isinstance(current, dict):
+        validate_graph(current)
+    except ValueError:
         return dict(target_graph)
 
-    def changed_node(node_id: str) -> bool:
-        for path in changed_paths:
-            if node_id == f"file:{path}" or node_id.startswith(f"symbol:{path}:"):
-                return True
-        return False
-
-    current_nodes = [node for node in current.get("nodes", []) if isinstance(node, dict)]
-    target_nodes = [node for node in target_graph.get("nodes", []) if isinstance(node, dict)]
-    current_edges = [edge for edge in current.get("edges", []) if isinstance(edge, dict)]
-    target_edges = [edge for edge in target_graph.get("edges", []) if isinstance(edge, dict)]
-
-    # Global/module metadata is cheap and deterministic; file and symbol nodes
-    # are the knowledge-bearing units patched only for changed paths.
-    preserved_nodes = {
-        str(node.get("id", "")): node
-        for node in current_nodes
-        if str(node.get("id", "")).startswith(("file:", "symbol:"))
-        and not changed_node(str(node.get("id", "")))
-    }
-    target_by_id = {str(node.get("id", "")): node for node in target_nodes}
-    merged_nodes: dict[str, dict[str, object]] = {
-        node_id: node for node_id, node in target_by_id.items()
-        if not node_id.startswith(("file:", "symbol:"))
-    }
-    merged_nodes.update(preserved_nodes)
-    for node_id, node in target_by_id.items():
-        if changed_node(node_id):
-            merged_nodes[node_id] = node
-
-    preserved_edges = [
-        edge
-        for edge in current_edges
-        if not changed_node(str(edge.get("from", "")))
-        and not changed_node(str(edge.get("to", "")))
-        and str(edge.get("type", "")) not in {"uses_language", "uses_framework", "contains"}
-    ]
-    target_patch_edges = [
-        edge
-        for edge in target_edges
-        if changed_node(str(edge.get("from", "")))
-        or changed_node(str(edge.get("to", "")))
-        or str(edge.get("type", "")) in {"uses_language", "uses_framework", "contains"}
-    ]
-    edge_map: dict[str, dict[str, object]] = {}
-    for edge in [*preserved_edges, *target_patch_edges]:
-        key = json.dumps(edge, sort_keys=True, ensure_ascii=False)
-        edge_map[key] = edge
-
-    result = dict(target_graph)
-    result["nodes"] = [merged_nodes[key] for key in sorted(merged_nodes)]
-    result["edges"] = [edge_map[key] for key in sorted(edge_map)]
-    return result
+    previous = {node["id"]: node for node in current["nodes"]}
+    nodes = []
+    for node in target_graph["nodes"]:
+        key = node["id"]
+        old = previous.get(key)
+        if (old and key.startswith(("file:", "symbol:"))
+                and old["type"] == node["type"] and old.get("label") == node.get("label")
+                and ("semantic_adapter" in old) == ("semantic_adapter" in node)
+                and not any(key == f"file:{p}" or key.startswith(f"symbol:{p}:") for p in changed_paths)):
+            node = {**old, **node}
+        nodes.append(node)
+    return {**target_graph, "nodes": nodes}
 
 
 def _append_convention_change_entry(root: Path, changes: list[ChangeRecord]) -> None:
     """Record only convention-relevant committed changes without rewriting old entries."""
     path = root / "convention_entries.json"
+    markdown = root / "conventions.md"
+
+    def render(rows: list[dict]) -> str:
+        lines = ["# Project Conventions", ""]
+        for row in rows:
+            if content := row["content"].strip():
+                lines.extend((content, ""))
+        return "\n".join(lines)
+
     try:
-        entries = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(entries, list):
-            entries = []
-    except (OSError, ValueError, TypeError):
-        baseline = ""
+        previous = markdown.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        previous = ""
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        entries = [{"id": "baseline", "content": previous, "evidence_files": []}]
+    else:
         try:
-            baseline = (root / "conventions.md").read_text(encoding="utf-8")
-        except OSError:
-            pass
-        entries = [{"id": "baseline", "content": baseline, "evidence_files": []}]
+            entries = json.loads(raw)
+            if not isinstance(entries, list) or not entries:
+                raise ValueError("expected a non-empty list")
+            seen = set()
+            for index, entry in enumerate(entries):
+                if (not isinstance(entry, dict)
+                        or not isinstance(entry.get("id"), str) or not entry["id"].strip()
+                        or entry["id"] in seen
+                        or not isinstance(entry.get("content"), str)
+                        or not isinstance(entry.get("evidence_files"), list)
+                        or not all(isinstance(item, str) and item.strip() for item in entry["evidence_files"])):
+                    raise ValueError(f"invalid or duplicate entry at index {index}")
+                seen.add(entry["id"])
+            json.dumps(entries, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            # Refuse stale metadata left by a full rebuild or a manual edit.
+            if previous.strip() and previous.strip() not in (
+                render(entries).strip(), entries[0]["content"].strip()
+            ):
+                raise ValueError("history does not match conventions.md")
+        except (ValueError, RecursionError) as exc:
+            raise IncrementalExecutionError(
+                f"Invalid {path}: {exc}. Restore convention_entries.json or move it "
+                "aside to rebuild from the existing conventions.md."
+            ) from exc
     relevant = sorted({change.path for change in changes})
     entry_id = "commit:" + hashlib.sha256("\n".join(relevant).encode("utf-8")).hexdigest()[:12]
     entries = [entry for entry in entries if entry.get("id") != entry_id]
@@ -365,10 +366,4 @@ def _append_convention_change_entry(root: Path, changes: list[ChangeRecord]) -> 
         }
     )
     atomic_write_json(path, entries)
-    rendered = ["# Project Conventions", ""]
-    for entry in entries:
-        content = str(entry.get("content", "")).strip()
-        if content:
-            rendered.append(content)
-            rendered.append("")
-    atomic_write_text(root / "conventions.md", "\n".join(rendered))
+    atomic_write_text(markdown, render(entries))

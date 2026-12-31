@@ -6,6 +6,7 @@ import re
 import tokenize
 from pathlib import Path
 
+from repobrain_engine.hub._semantic_cache import current_cache, digest, function_spans
 from repobrain_engine.hub._source_paths import is_test_path
 from repobrain_engine.hub.language_adapters.base import FileSemantics, SymbolDef
 
@@ -34,7 +35,10 @@ class PythonLanguageAdapter:
         Returns:
             Extracted Python file semantics.
         """
-        del workspace, abs_path
+        cache = current_cache.get()
+        if cache is not None and cache.root != workspace:
+            cache = None
+        content = content.removeprefix("\ufeff")
         module_name = self._module_name(rel_path)
         package_name = (
             module_name[:-9]
@@ -47,6 +51,8 @@ class PythonLanguageAdapter:
         try:
             tree = ast.parse(content, filename=rel_path)
         except SyntaxError as exc:
+            if cache is not None:
+                cache.spans[rel_path] = (digest(content.removesuffix("\n")), [])
             return FileSemantics(
                 rel_path=rel_path,
                 language="Python",
@@ -64,10 +70,14 @@ class PythonLanguageAdapter:
                 parse_error=str(exc),
             )
 
+        if cache is not None:
+            # Contract extraction joins splitlines(), dropping the final terminator.
+            cache.spans[rel_path] = (digest(content.removesuffix("\n")), function_spans(tree))
         imports: list[str] = []
         symbols: list[SymbolDef] = []
         entrypoints: list[str] = []
         source_lines = self._source_lines(content)
+        summary = [f"# Signatures from {rel_path}\n"]
 
         for node in ast.iter_child_nodes(tree):
             if isinstance(node, ast.ImportFrom):
@@ -75,36 +85,36 @@ class PythonLanguageAdapter:
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     imports.append(alias.name)
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                is_entrypoint = node.name == "main" and self._has_main_guard(tree)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                is_class = isinstance(node, ast.ClassDef)
+                is_entrypoint = not is_class and node.name == "main" and self._has_main_guard(tree)
                 if is_entrypoint:
                     entrypoints.append(node.name)
+                signature = self._signature(source_lines, node)
                 symbols.append(
                     SymbolDef(
                         name=node.name,
-                        kind="function",
+                        kind="class" if is_class else "function",
                         qualified_name=node.name,
-                        line=getattr(node, "lineno", None),
-                        signature=self._signature(source_lines, node),
+                        line=node.lineno,
+                        signature=signature,
+                        bases=[ast.unparse(base) for base in node.bases] if is_class else [],
                         is_entrypoint=is_entrypoint,
                     )
                 )
-            elif isinstance(node, ast.ClassDef):
-                bases: list[str] = []
-                if hasattr(ast, "unparse"):
-                    bases = [ast.unparse(base) for base in node.bases]
-                symbols.append(
-                    SymbolDef(
-                        name=node.name,
-                        kind="class",
-                        qualified_name=node.name,
-                        line=getattr(node, "lineno", None),
-                        signature=self._signature(source_lines, node),
-                        bases=bases,
-                    )
-                )
+                if signature or is_class:
+                    summary.append(signature or f"class {node.name}:")
+                doc = ast.get_docstring(node)
+                if doc:
+                    summary.append(f'    """{doc.splitlines()[0].strip()}"""')
+                if is_class:
+                    for item in node.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            method = self._signature(source_lines, item)
+                            if method:
+                                summary.append(f"    {method.strip()}")
+                summary.append("")
 
-        signature_summary = self._build_signature_summary(rel_path, content, tree)
         return FileSemantics(
             rel_path=rel_path,
             language="Python",
@@ -118,7 +128,7 @@ class PythonLanguageAdapter:
             entrypoints=self._dedupe(entrypoints),
             is_test_file=is_test_file,
             test_targets=[module_name] if is_test_file else [],
-            signature_summary=signature_summary,
+            signature_summary="\n".join(summary).strip(),
         )
 
     def _module_name(self, rel_path: str) -> str:
@@ -179,40 +189,6 @@ class PythonLanguageAdapter:
                 return True
         return False
 
-    def _build_signature_summary(
-        self,
-        rel_path: str,
-        content: str,
-        tree: ast.Module,
-    ) -> str:
-        """Build a compact signature summary preserving prior Python behavior."""
-        lines: list[str] = [f"# Signatures from {rel_path}\n"]
-        source_lines = self._source_lines(content)
-
-        for node in ast.iter_child_nodes(tree):
-            if isinstance(node, ast.ClassDef):
-                lines.append(self._signature(source_lines, node) or f"class {node.name}:")
-                doc = ast.get_docstring(node)
-                if doc:
-                    lines.append(f'    """{doc.splitlines()[0].strip()}"""')
-                for item in ast.iter_child_nodes(node):
-                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        method_sig = self._signature(source_lines, item)
-                        if method_sig:
-                            lines.append(f"    {method_sig.strip()}")
-                lines.append("")
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                func_sig = self._signature(source_lines, node)
-                if func_sig:
-                    lines.append(func_sig)
-                doc = ast.get_docstring(node)
-                if doc:
-                    lines.append(f'    """{doc.splitlines()[0].strip()}"""')
-                lines.append("")
-
-        summary = "\n".join(lines).strip()
-        return summary or self._fallback_signature_summary(rel_path, content)
-
     def _fallback_signature_summary(self, rel_path: str, content: str) -> str:
         """Return a compact fallback summary when AST parsing fails."""
         lines = content.splitlines()[:100]
@@ -234,7 +210,7 @@ class PythonLanguageAdapter:
         start = node.lineno - 1
         depth = 0
         lambdas = 0
-        source = (f"{line}\n" for line in lines[start:])
+        source = (f"{lines[i]}\n" for i in range(start, len(lines)))
         for token in tokenize.generate_tokens(lambda: next(source, "")):
             if token.string == "lambda" and depth == 0:
                 lambdas += 1
