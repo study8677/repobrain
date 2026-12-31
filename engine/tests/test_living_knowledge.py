@@ -50,6 +50,28 @@ def _utc(year: int, month: int, day: int, hour: int = 0, minute: int = 0) -> dat
 # ---------------------------------------------------------------------------
 
 
+def test_first_writer_validates_created_directory_without_resolving_busy_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path.resolve()
+    control = root / ".repobrain"
+    lock = control / lk.LOCK_FILENAME
+    resolve = Path.resolve
+
+    def resolve_during_creation(path: Path, *args, **kwargs) -> Path:
+        if path == lock:
+            raise PermissionError("Windows sharing violation")
+        if path == control and path.exists():
+            # Another writer created the directory after the initial path check.
+            return root.parent / "outside"
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve_during_creation)
+    with pytest.raises(LivingKnowledgeError, match="Control path escapes the workspace"), lk._store_lock(root):
+        pytest.fail("Acquired a lock outside the workspace")
+    assert not lock.exists()
+
+
 def test_record_and_load_pitfall_with_anchors_and_evidence_span(tmp_path: Path) -> None:
     src = _write(
         tmp_path,

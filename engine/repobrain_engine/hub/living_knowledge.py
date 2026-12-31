@@ -381,6 +381,10 @@ def _control_text(root: Path, name: str) -> str:
 @contextmanager
 def _store_lock(root: Path, *, read_only: bool = False) -> Iterator[bool]:
     """Yield whether a lock was acquired. Readers never create the lock file."""
+    if not read_only:
+        # Validate the actual directory after mkdir, even if another writer
+        # created it first. The lock file itself may be busy on Windows.
+        _safe_control_path(root, directory=True).mkdir(parents=True, exist_ok=True)
     path = _safe_control_path(root, LOCK_FILENAME)
     flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     if read_only:
@@ -390,7 +394,6 @@ def _store_lock(root: Path, *, read_only: bool = False) -> Iterator[bool]:
             yield False
             return
     else:
-        path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(path, os.O_CREAT | os.O_RDWR | flags, 0o600)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
