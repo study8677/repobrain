@@ -86,6 +86,9 @@ def test_markup_profiles(ext):
     ("code.PY", r'''rf"""round("x")\n# round()"""'''),
     ("code.py", r"""'can\'t # round()'"""),
     ("code.js", r'"escaped \" // round()"'),
+    ("code.js", "//"),
+    ("code.ts", r"/a\/b[/'\]]round(x)/gi"),
+    ("code.js", "`test ${/'/.test(value)}`"),
     ("code.jsx", "`escaped \\` ${round(x)}\nround()`"),
     ("code.go", "`round()\\`"),
     ("code.rs", 'r##"round("a") "# round()"##'),
@@ -130,6 +133,8 @@ def test_generic_scans_every_file(path):
 
 @pytest.mark.parametrize(("path", "source"), [
     ("code.cpp", "auto x = 1'000; keep();"),
+    ("code.js", "total / round(x) / 2; value /= round(y);"),
+    ("code.ts", "values[i] / round(x) / count(); i++ / round(y) / 2;"),
     ("code.rs", "fn f<'a>(s: &'a str) { keep(); }"),
     ("code.sh", 'echo $#; echo ${#argv}; keep()'),
     ("code.lisp", "'(a b) keep()"),
@@ -137,6 +142,14 @@ def test_generic_scans_every_file(path):
 ])
 def test_non_string_punctuation_and_empty_input(path, source):
     assert strip_comments_and_strings(source, path) == source
+
+
+def test_js_regex_and_division_after_comments():
+    comment = "/* note */"
+    literal = "/round(x)/i"
+    code = f"return {comment} {literal}; total {comment} / round(y) / 2;"
+    expected = code.replace(comment, " " * len(comment)).replace(literal, " " * len(literal))
+    assert strip_comments_and_strings(code, "code.js") == expected
 
 
 def test_ruby_documentation():
