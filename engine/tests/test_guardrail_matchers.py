@@ -187,6 +187,8 @@ def test_legacy_pitfall_call_prefix_checks_aliases_but_manual_regex_stays_litera
 
 @pytest.mark.parametrize(("path", "trivia"), [
     ("code.py", '"""round()"""\n# round()'),
+    ("code.js", "const apostrophe = /'/;"),
+    ("code.ts", r"const pattern = /a\/[/]round(x)/gi;"),
     ("code.js", '`round() ${round()}`\n// round()'),
     ("code.ts", '/* round() */\n"round()"'),
     ("code.tsx", "<p title='round()'>{/* round() */}</p>"),
@@ -230,6 +232,7 @@ def test_helpers_and_gate_ignore_trivia_and_find_multiline_calls(tmp_path, path,
 @pytest.mark.parametrize(("path", "definition"), [
     ("code.py", "async def round(x): return x"),
     ("code.rb", "def self.round(x)\n  x\nend"),
+    ("code.swift", "func round(_ x: Int) { }"),
     ("code.js", "export function /* name */ round(x) {}"),
     ("code.js", "function* round(x) {}"),
     ("code.ts", "class A { round(x: number): number { return x } }"),
@@ -262,6 +265,16 @@ def test_qualified_symbols_boundaries_and_same_line_occurrences():
     hits = match_call_universal(source, "code.xyz", "round")
     assert [hit["line"] for hit in hits] == [1, 2, 2, 2, 3, 3]
     assert all(hit["actual_backend"] == "universal_lexer" for hit in hits)
+
+
+@pytest.mark.parametrize(("path", "code", "column"), [
+    ("sample.swift", "let result = forbidden(items) { item in item.value }", 14),
+    ("sample.rb", "forbidden(items) { |item| item.value }", 1),
+])
+def test_calls_with_trailing_closures_or_blocks(path, code, column):
+    assert match_call_universal(code, path, "forbidden") == [
+        {"line": 1, "column": column, "actual_backend": "universal_lexer"}
+    ]
 
 
 def test_qualified_call_before_a_block_is_not_a_method_definition():
