@@ -11,6 +11,7 @@ import tokenize
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterable
 from hashlib import sha256
+from io import StringIO
 from pathlib import Path, PurePosixPath
 from subprocess import TimeoutExpired
 from typing import Any
@@ -54,13 +55,17 @@ def incident_fingerprint(source_kind: str, scope: Iterable[str] | str, target: s
 
 
 _LOCATION = re.compile(r"""(?:^|[\s('"])([^\s()'"]+\.(?:py|[cm]?[jt]sx?|go|rs|java|cpp)):(\d+)\b""")
+_PYTEST_FRAME = re.compile(r"(?m)^((?:[A-Za-z]:)?[^\s:][^:\n]*?\.py):(\d+):")
 _ERROR = re.compile(r"\b([\w.]*(?:Error|Exception|Failure)|panic(?:ked)?|FAIL_ASSERTION)\b")
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def _failure(runner: str, test_id: str, details: str, *, file: str = "", line: int | None = None,
-             error: str = "", status: str = "", include_legacy: bool = False) -> Row:
-    locations = list(_LOCATION.finditer(details))
+             error: str = "", status: str = "", include_legacy: bool = False, context: str = "") -> Row:
+    # Pytest prints full paths at the start of traceback lines, including spaces.
+    locations = list(_PYTEST_FRAME.finditer(details)) if runner == "pytest" else []
+    if not locations:
+        locations = list(_LOCATION.finditer(details))
     if locations:
         frame = next((loc for loc in locations if not is_test_path(loc[1])), locations[0])
         file, line = frame[1], int(frame[2])
@@ -72,7 +77,10 @@ def _failure(runner: str, test_id: str, details: str, *, file: str = "", line: i
     if not test_id:
         raise ValueError("Missing failing test id.")
     base_fingerprint = _digest(test_id, error, file, _summary(reason))[:24]
-    fingerprint = _digest(test_id, error, file, _summary(reason), status)[:24] if status else base_fingerprint
+    identity = (runner, context, test_id) if context else test_id
+    if context:
+        base_fingerprint = _digest(identity, error, file, _summary(reason))[:24]
+    fingerprint = _digest(identity, error, file, _summary(reason), status)[:24] if status else base_fingerprint
     row = {"source_kind": "test_failure", "runner": runner, "test_id": test_id, "file": file, "line": line,
            "error_type": error, "failure_fingerprint": fingerprint}
     if status and include_legacy:
@@ -80,23 +88,41 @@ def _failure(runner: str, test_id: str, details: str, *, file: str = "", line: i
     return row
 
 
+def _junit_failures(report: str) -> Iterable[tuple[ET.Element, ET.Element]]:
+    # Snapshot the totals at each suite boundary so nested cases count once per ancestor.
+    totals = {"failures": 0, "errors": 0}
+    suites = []
+    for event, node in ET.iterparse(StringIO(report), events=("start", "end")):
+        tag = node.tag.split("}")[-1]
+        if tag in {"testsuite", "testsuites"}:
+            if event == "start":
+                suites.append(totals.copy())
+                continue
+            for field, before in suites.pop().items():
+                declared = node.get(field)
+                found = totals[field] - before
+                if declared is not None and (not declared.isdecimal() or int(declared) != found):
+                    raise ValueError(f"JUnit {field} count does not match testcase details (found {found}).")
+        elif not suites:
+            raise ValueError("Expected JUnit test suite.")
+        elif tag == "testcase" and event == "end":
+            outcomes = set()
+            for child in node:
+                kind = child.tag.split("}")[-1]
+                if kind in {"failure", "error"}:
+                    outcomes.add(kind)
+                    yield node, child
+            for kind in outcomes:
+                totals[kind + "s"] += 1
+
+
 def parse_junit_xml(report: str) -> list[Row]:
     """Read only failures/errors, ignoring system output, skipped and passing cases."""
     if re.search(r"<!DOCTYPE|<!ENTITY", _bounded(report), re.IGNORECASE):
         raise ValueError("DTD and entity declarations aren't supported in JUnit.")
-    try:
-        root = ET.fromstring(report)
-    except ET.ParseError as exc:
-        raise ValueError(f"Malformed JUnit XML: {exc}") from exc
-    if root.tag.split("}")[-1] not in {"testsuite", "testsuites"}:
-        raise ValueError("Expected JUnit test suite.")
     rows = []
-    for case in root.iter():
-        if case.tag.split("}")[-1] != "testcase":
-            continue
-        for child in case:
-            if child.tag.split("}")[-1] not in {"failure", "error"}:
-                continue
+    try:
+        for case, child in _junit_failures(report):
             name = case.get("name")
             if not name:
                 raise ValueError("Missing JUnit test name.")
@@ -105,20 +131,22 @@ def parse_junit_xml(report: str) -> list[Row]:
             rows.append(_failure("junit", test_id, details, file=case.get("file", ""),
                                  line=int(case.get("line")) if "line" in case.attrib else None,
                                  error=child.get("type", "")))
+    except ET.ParseError as exc:
+        raise ValueError(f"Malformed JUnit XML: {exc}") from exc
     return rows
 
 
 _HEADER = re.compile(
-    r"(?m)^[ \t]*(?:(?P<pytest>FAILED|ERROR) +(?=\S+\.py(?:::|\s|$))"
+    r"(?m)^[ \t]*(?:(?P<pytest>FAILED|ERROR) +(?=\S.*?\.py(?:::| - |$))"
     r"|(?P<go>--- FAIL:) +|(?P<jest>●) +|(?P<js>FAIL) +"
     r"|(?P<cargo>---- )(?=.+ stdout ----)|(?P<rust>test )(?=.+ \.\.\. FAILED$))(?P<title>.+)$"
 )
+_GO_PACKAGE = re.compile(r"(?m)^FAIL\t(\S+)")
 
 
 # Long titles leave a single underscore on each side. "_ _ _" separates frames inside one trace.
 _TRACE_HEADING = re.compile(r"(?m)^_+ (?!_ )(.+?) _+$")
 _REPORT_SECTION = re.compile(r"(?m)^={3,} \S")
-_PYTEST_FRAME = re.compile(r"(?m)^(\S+\.py):\d+:")
 _PYTEST_PHASE = re.compile(r"^ERROR at (?:setup|teardown) of ")
 
 
@@ -135,7 +163,8 @@ def _pytest_name(test_id: str) -> str:
 
 def _pytest_id(title: str, names: set[str]) -> str:
     """Split the node ID from the reason. Both can contain " - " and brackets."""
-    plain = title.partition(" - ")[0]
+    separator = title.find(" - ", title.index(".py"))
+    plain = title if separator < 0 else title[:separator]
     file, _, test = plain.partition("::")
     start = plain.find("[", len(file))
     if start < 0:
@@ -162,7 +191,7 @@ def _traces_by_module(traces: list[str], files: set[str]) -> Row:
         return dict(zip(files, traces))
     owned = {}
     for trace in traces:
-        named = files.intersection(name.replace("\\", "/") for name in _PYTEST_FRAME.findall(trace))
+        named = files.intersection(frame[1].replace("\\", "/") for frame in _PYTEST_FRAME.finditer(trace))
         if len(named) == 1:
             owned[named.pop()] = trace
     return owned
@@ -193,12 +222,18 @@ def _parse_test_failures(output: str, *, include_legacy: bool) -> list[Row]:
               for name, modules in files.items() if name in sections}
     rows = {}
     suite = ""
+    # Go prints the package after all of its failed tests.
+    packages = _GO_PACKAGE.finditer(text)
+    package = next(packages, None)
     for i, header in enumerate(headers):
         title = header["title"].strip()
         details = text[header.end():headers[i + 1].start() if i + 1 < len(headers) else len(text)].strip()
         file = ""
+        context = ""
         if header["pytest"]:
             kind = "pytest"
+            if header["pytest"] == "ERROR":
+                context = "ERROR"
             reason = title[len(pytest_ids[i]):].removeprefix(" - ")
             title = pytest_ids[i]
             file = _pytest_module(title)
@@ -211,6 +246,10 @@ def _parse_test_failures(output: str, *, include_legacy: bool) -> list[Row]:
         elif header["go"]:
             kind = "go"
             title = title.split()[0]
+            while package and package.start() < header.start():
+                package = next(packages, None)
+            if package:
+                context = _summary(package[1])
         elif header["rust"] or header["cargo"]:
             kind = "cargo"
             title = title.removesuffix(" ... FAILED").removesuffix(" stdout ----")
@@ -225,10 +264,11 @@ def _parse_test_failures(output: str, *, include_legacy: bool) -> list[Row]:
         # Keep existing single-failure FAILED fingerprints unchanged; salt ERROR
         # so a teardown/setup error with the same node ID and reason gets its own identity.
         status_tag = pytest_status if pytest_status == "ERROR" else ""
-        row = _failure(kind, title, details, file=file, status=status_tag, include_legacy=include_legacy)
+        row = _failure(kind, title, details, file=file, status=status_tag, include_legacy=include_legacy,
+                       context=context if kind == "go" else "")
         if include_legacy and pytest_status:
             row["_summary_status"] = pytest_status
-        key = (kind, title, file, pytest_status)
+        key = (kind, title, row["file"] if kind == "go" else file, pytest_status, context)
         if key not in rows or row["line"] is not None:
             rows[key] = row
     return list(rows.values())
@@ -319,6 +359,7 @@ def _capture(root: Path, drafts: list[Row], dry_run: bool,
         rows = _read(root)
         size = len(rows)
         selected = {}
+        links_changed = False
         for draft in drafts:
             key = draft["id"]
             # Compatibility policy for pre-upgrade standalone pytest ERROR drafts:
@@ -335,8 +376,15 @@ def _capture(root: Path, drafts: list[Row], dry_run: bool,
                     and legacy_key not in batch_ids):
                 selected[legacy_key] = legacy_row
                 continue
-            selected[key] = rows.setdefault(key, draft)
-        if not dry_run and len(rows) > size:
+            stored = rows.setdefault(key, draft)
+            if draft.get("related_incidents"):
+                previous = stored.get("related_incidents", [])
+                merged = sorted(set(previous).union(draft["related_incidents"]))
+                if merged != previous:
+                    stored["related_incidents"] = merged
+                    links_changed = True
+            selected[key] = stored
+        if not dry_run and (len(rows) > size or links_changed):
             _write(root, rows)
         return list(selected.values()), 0 if dry_run else len(rows) - size
 
@@ -421,6 +469,10 @@ def _rule(root: Path, row: Row) -> lk.Guardrail:
     return rule
 
 
+def _replay_evidence(rule: lk.Guardrail, row: Row) -> str:
+    return _digest(rule, row["bad_blob"], row["good_blob"], row["anchors"], row["bad_span"])
+
+
 def _replay_snapshots(root: Path, row: Row) -> tuple[Row, Callable[[bytes], list[int]]]:
     """Replay the captured pair and return the same matcher for any clean controls."""
     path, = row["scope"]
@@ -456,7 +508,7 @@ def _replay_snapshots(root: Path, row: Row) -> tuple[Row, Callable[[bytes], list
     passed = bool(bad_hits) and all(start <= n <= end for n in bad_hits) and not good_hits
     return {"verified": passed, "bad_hits": bad_hits, "good_hits": good_hits, "control_hits": [],
             "normalized_sha256": sha256(good.replace(b"\r\n", b"\n")).hexdigest(),
-            "evidence": _digest(rule, before, after, row["anchors"], row["bad_span"])}, hits
+            "evidence": _replay_evidence(rule, row)}, hits
 
 
 def verify_candidate_replay(workspace: Path | str, incident_id: str, *,
@@ -499,11 +551,25 @@ def approve_candidate_rule(workspace: Path | str, incident_id: str, *, approver:
     with lk._store_lock(root):
         rows = _read(root)
         row = _candidate(rows, incident_id)
-        if row["status"] == "approved":
-            return row
         receipt = row.get("replay", {})
-        if row["status"] != "candidate_draft" or receipt.get("verified") is not True or any(receipt["control_hits"]):
+        if (row["status"] not in {"candidate_draft", "approved"} or receipt.get("verified") is not True
+                or any(receipt["control_hits"])):
             raise ValueError("Successful bad/good replay required before approval.")
+        rule = _rule(root, row)
+        store = lk._read_store(root, lk.PITFALLS_FILENAME)
+        prior = next((p for p in store.records if p["id"] == incident_id), None)
+        approved = row["status"] == "approved"
+        recorded_by = row.get("approver") if approved else reviewer
+        reason = f"Approved by {recorded_by} after replay {receipt['evidence']}"
+        if approved:
+            if (row.get("authority") != "human_approved" or row.get("enforcement") != "blocking"
+                    or receipt["evidence"] != _replay_evidence(rule, row)
+                    or not prior or prior["status"] != "graduated_to_guardrail"
+                    or prior["guardrail"] != rule or prior["root_cause"] != reason
+                    or lk.verify_record_freshness(root, prior)["is_expired"]
+                    or rule not in lk.load_guardrails(root)):
+                raise ValueError("Approved draft is out of sync with the stored pitfall or guardrail.")
+            return row
         result, _ = _replay_snapshots(root, row)
         if not result["verified"] or result["evidence"] != receipt["evidence"]:
             raise ValueError("Candidate changed since replay.")
@@ -511,10 +577,6 @@ def approve_candidate_rule(workspace: Path | str, incident_id: str, *, approver:
         anchors = lk._build_anchors(root, [path])
         if not anchors or anchors[0]["file"] != path or anchors[0]["sha256"] != result["normalized_sha256"]:
             raise ValueError("Current file differs from the verified correction.")
-        rule = _rule(root, row)
-        store = lk._read_store(root, lk.PITFALLS_FILENAME)
-        prior = next((p for p in store.records if p["id"] == incident_id), None)
-        reason = f"Approved by {reviewer} after replay {result['evidence']}"
         if prior:
             # Repair an interrupted mirror/draft write without counting a second occurrence.
             if prior["guardrail"] != rule or prior["root_cause"] != reason:
