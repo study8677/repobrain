@@ -1,6 +1,7 @@
 """Regression cases for executable matchers and prose-only recurrences."""
 
 import json
+import os
 import re
 
 import pytest
@@ -15,6 +16,55 @@ from repobrain_engine.hub.storage import atomic_write_json, atomic_write_text
 
 def rules(root, *specs):
     atomic_write_json(root / ".repobrain/guardrails.json", {"schema_version": 2, "guardrails": list(specs)})
+
+
+def test_strict_scan_reports_unreadable_subdirectory(tmp_path, monkeypatch):
+    rules(tmp_path, {"id": "ban", "forbidden_calls": ["danger"], "scope_glob": ["*.py"]})
+    atomic_write_text(tmp_path / "ok.py", "pass\n")
+    atomic_write_text(tmp_path / "lib/pay.py", "danger()\n")
+    scandir = os.scandir
+
+    def deny_lib(path):
+        if os.fspath(path) == str(tmp_path / "lib"):
+            raise PermissionError(13, "Permission denied", path)
+        return scandir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", deny_lib)
+        report = lk.check_guardrails(tmp_path, require_rules=True)
+    assert (report["status"], report["exit_code"], report["passed"]) == ("coverage_gap", 2, False)
+    assert any("lib" in warning and "Permission denied" in warning for warning in report["warnings"])
+    coverage, = report["rule_coverage"]
+    assert coverage["status"] == "evaluation_error" and coverage["evaluated_files_count"] == 1
+    assert any("lib" in reason for reason in coverage["skip_reasons"])
+    violation, = lk.check_guardrails(tmp_path, require_rules=True)["violations"]
+    assert (violation["file"], violation["line"]) == ("lib/pay.py", 1)
+
+
+def test_explicit_target_preserves_leading_space(tmp_path):
+    rules(tmp_path, {"id": "ban", "forbidden_calls": ["danger"]})
+    atomic_write_text(tmp_path / " pay.py", "danger()\n")
+    atomic_write_text(tmp_path / "pay.py", "pass\n")
+    for target in (" pay.py", "./ pay.py"):
+        report = lk.check_guardrails(tmp_path, target_paths=[target], require_rules=True)
+        assert (report["status"], report["exit_code"], report["checked_files"]) == ("FAIL", 1, 1)
+        violation, = report["violations"]
+        assert (violation["file"], violation["line"]) == (" pay.py", 1)
+
+
+def test_generated_guardrail_id_cannot_replace_manual_rule(tmp_path):
+    rules(tmp_path, {"id": "guardrail-pay", "forbidden_calls": ["danger"]})
+    atomic_write_text(tmp_path / "pay.py", "danger()\n")
+    path = tmp_path / ".repobrain/guardrails.json"
+    original = path.read_bytes()
+    with pytest.raises(lk.LivingKnowledgeError, match="guardrail-pay"):
+        lk.record_pitfall(tmp_path, pitfall_id="pay", title="Pay", symptom="Wrong amount",
+                          prevention_rule="Avoid other()", forbidden_calls=["other"])
+    assert path.read_bytes() == original
+    assert not lk.load_pitfalls(tmp_path)
+    report = lk.check_guardrails(tmp_path, require_rules=True)
+    assert report["status"] == "FAIL"
+    assert [v["guardrail_id"] for v in report["violations"]] == ["guardrail-pay"]
 
 
 def test_ast_calls_and_aliases_are_scoped_and_report_call_lines(tmp_path):

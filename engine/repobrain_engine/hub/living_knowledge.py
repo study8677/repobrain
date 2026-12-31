@@ -424,8 +424,8 @@ def _workspace_root(workspace: Path | str) -> Path:
 
 def _resolve_inside(root: Path, raw: object, *, what: str) -> tuple[Path, str]:
     """Resolve ``raw`` below ``root`` and return ``(absolute, relative_posix)``."""
-    text = str(raw if raw is not None else "").strip()
-    if not text:
+    text = str(raw if raw is not None else "")
+    if not text.strip():
         raise ValueError(f"{what} path must not be empty.")
     if "\x00" in text:
         raise ValueError(f"{what} path contains a NUL byte: {text!r}")
@@ -1857,8 +1857,11 @@ def _merged_guardrails(pitfalls: Sequence[PitfallRecord], existing: Sequence[Gua
         if not g.get("pitfall_id") or g["pitfall_id"] not in pitfall_ids
     }
     for pitfall in pitfalls:
-        if pitfall["status"] == "graduated_to_guardrail" and pitfall.get("guardrail"):
-            merged[pitfall["guardrail"]["id"]] = pitfall["guardrail"]  # type: ignore[index]
+        rule = pitfall["guardrail"]
+        if pitfall["status"] == "graduated_to_guardrail" and rule:
+            if rule["id"] in merged:
+                raise LivingKnowledgeError(_redact(f"Conflicting guardrail id {rule['id']!r} in {GUARDRAILS_FILENAME}."))
+            merged[rule["id"]] = rule
     return [merged[key] for key in sorted(merged)]
 
 
@@ -2484,14 +2487,16 @@ def rebaseline_anchors(
 # ---------------------------------------------------------------------------
 
 
-def _iter_scan_files(root: Path, target_paths: Sequence[str | Path] | None) -> list[tuple[str, Path]]:
+def _iter_scan_files(
+    root: Path, target_paths: Sequence[str | Path] | None, *, onerror: Callable[[OSError], None],
+) -> list[tuple[str, Path]]:
     starts: list[tuple[Path, str]] = []
     if target_paths is None:
         starts.append((root, ""))
     else:
         for raw in target_paths:
             resolved, relative = (
-                (root, "") if str(raw).strip() in {".", "./"} else _resolve_inside(root, raw, what="Target")
+                (root, "") if str(raw) in {".", "./"} else _resolve_inside(root, raw, what="Target")
             )
             if not resolved.exists():
                 raise FileNotFoundError(f"Guardrail target does not exist: {raw}")
@@ -2506,7 +2511,7 @@ def _iter_scan_files(root: Path, target_paths: Sequence[str | Path] | None) -> l
             continue
         if relative and should_skip_dir(start.name):
             continue
-        for dirpath, dirnames, filenames in os.walk(start, followlinks=False):
+        for dirpath, dirnames, filenames in os.walk(start, followlinks=False, onerror=onerror):
             dirnames[:] = sorted(d for d in dirnames if not should_skip_dir(d))
             for name in filenames:
                 path = Path(dirpath) / name
@@ -2767,9 +2772,24 @@ def check_guardrails(
             "message": rule["message"],
         })
 
+    def evaluation_error(scans: Sequence[_RuleScan], context: str, exc: Exception) -> None:
+        reason = _redact(f"{context}: {exc}")
+        if not require_rules:
+            raise LivingKnowledgeError(reason) from exc
+        warnings.append(reason)
+        for scan in scans:
+            scan.status = "evaluation_error"
+            scan.skips.append(reason)
+
+    def walk_error(exc: OSError) -> None:
+        # Until the directory is enumerated, any file rule could match a descendant.
+        evaluation_error(active, "Cannot enumerate directory", exc)
+
     checked_files = 0
     if active or unsupported:
-        paths = sorted(index.paths) if index else [name for name, _ in _iter_scan_files(root, target_paths)]
+        paths = sorted(index.paths) if index else [
+            name for name, _ in _iter_scan_files(root, target_paths, onerror=walk_error)
+        ]
         for relative in paths:
             for scan in unsupported:
                 if scan.applies(relative):
@@ -2796,25 +2816,14 @@ def check_guardrails(
                     continue
                 source_file = Source(relative, data)
             except (SyntaxError, OSError, ValueError) as exc:
-                reason = _redact(f"Cannot analyze {relative}: {exc}")
-                if not require_rules:
-                    raise LivingKnowledgeError(reason) from exc
-                warnings.append(reason)
-                for scan in applicable:
-                    scan.status = "evaluation_error"
-                    scan.skips.append(reason)
+                evaluation_error(applicable, f"Cannot analyze {relative}", exc)
                 continue
             evaluated = False
             for scan in applicable:
                 try:
                     matches = scan.evaluate(source_file)
                 except (SyntaxError, tokenize.TokenError, RecursionError, UnicodeError, LivingKnowledgeError) as exc:
-                    reason = _redact(f"Cannot analyze {relative}: {exc}")
-                    if not require_rules:
-                        raise LivingKnowledgeError(reason) from exc
-                    warnings.append(reason)
-                    scan.status = "evaluation_error"
-                    scan.skips.append(reason)
+                    evaluation_error([scan], f"Cannot analyze {relative}", exc)
                     continue
                 evaluated = True
                 for lineno, backend in matches.items():
