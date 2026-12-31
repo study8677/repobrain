@@ -226,6 +226,8 @@ def _parse_test_failures(output: str, *, include_legacy: bool) -> list[Row]:
         # so a teardown/setup error with the same node ID and reason gets its own identity.
         status_tag = pytest_status if pytest_status == "ERROR" else ""
         row = _failure(kind, title, details, file=file, status=status_tag, include_legacy=include_legacy)
+        if include_legacy and pytest_status:
+            row["_summary_status"] = pytest_status
         key = (kind, title, file, pytest_status)
         if key not in rows or row["line"] is not None:
             rows[key] = row
@@ -320,14 +322,18 @@ def _capture(root: Path, drafts: list[Row], dry_run: bool,
         for draft in drafts:
             key = draft["id"]
             # Compatibility policy for pre-upgrade standalone pytest ERROR drafts:
-            # legacy records carry no phase discriminator and are inherently ambiguous.
-            # If a standalone ERROR matches an already-persisted legacy draft that no
-            # FAILED entry in this batch claims, reuse that existing record untouched
-            # rather than silently reclassifying it or creating a duplicate draft.
+            # only untagged historical records (no summary_status) are ambiguous.
+            # If a standalone ERROR matches such an untagged record that no FAILED
+            # entry in this batch claims, reuse it untouched rather than silently
+            # reclassifying it or creating a duplicate draft. Newly captured FAILED
+            # drafts carry summary_status="FAILED" and are never aliased by ERROR.
             legacy_key = legacy_ids.get(key)
-            if (legacy_key and legacy_key in rows and key not in rows
+            legacy_row = rows.get(legacy_key) if legacy_key else None
+            if (legacy_row is not None
+                    and "summary_status" not in legacy_row
+                    and key not in rows
                     and legacy_key not in batch_ids):
-                selected[legacy_key] = rows[legacy_key]
+                selected[legacy_key] = legacy_row
                 continue
             selected[key] = rows.setdefault(key, draft)
         if not dry_run and len(rows) > size:
@@ -346,10 +352,12 @@ def ingest_failure_signals(workspace: Path | str, *, test_output: str = "", sour
     legacy_ids: dict[str, str] = {}
     for signal in _parse_test_failures(test_output, include_legacy=True):
         legacy_fp = signal.pop("_legacy_fingerprint", None)
+        summary_status = signal.pop("_summary_status", None)
         target = signal["failure_fingerprint"]
         src = _summary(source_id) or target
+        extra = {"summary_status": summary_status} if summary_status is not None else {}
         draft = candidate_draft(signal.pop("source_kind"), src, target,
-                                scope=[signal["file"]], **signal)
+                                scope=[signal["file"]], **signal, **extra)
         if legacy_fp and legacy_fp != target:
             legacy_src = _summary(source_id) or legacy_fp
             legacy_ids[draft["id"]] = f"incident-{incident_fingerprint('test_failure', [signal['file']], legacy_fp, legacy_src)}"
