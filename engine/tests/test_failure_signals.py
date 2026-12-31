@@ -7,7 +7,7 @@ from repobrain_engine.hub import failure_signals as fs
 from repobrain_engine.hub import living_knowledge as lk
 from repobrain_engine.hub._utils import run_git
 from repobrain_engine.hub.pitfall_extraction import log_mistake
-from repobrain_engine.hub.storage import atomic_write_text
+from repobrain_engine.hub.storage import atomic_write_json, atomic_write_text
 
 PYTEST = """________________ test_round[usd] ________________
 tests/test_pay.py:14: in test_round
@@ -53,6 +53,34 @@ FAILED tests/test_app.py::test_a[2] - TypeError: invalid"""
     assert (a["line"], b["line"]) == (10, 20)
     assert a["failure_fingerprint"] != b["failure_fingerprint"]
     assert not fs.parse_test_failures("1 passed, 1 skipped, 1 xfailed")
+
+
+@pytest.mark.parametrize(("trace", "line"), [("", None), ("a b/test_x.py:3: AssertionError\n", 3)])
+def test_pytest_path_with_spaces(tmp_path, trace, line):
+    report = trace + "FAILED a b/test_x.py::test_x - assert False\n1 failed in 0.01s"
+    draft, = fs.ingest_failure_signals(tmp_path, test_output=report, dry_run=False)
+    assert (draft["test_id"], draft["file"], draft["line"]) == ("a b/test_x.py::test_x", "a b/test_x.py", line)
+
+
+@pytest.mark.parametrize(("reason", "error"), [("assert False", "TestFailure"), ("ValueError: teardown", "ValueError")])
+def test_pytest_failure_and_teardown_error_on_same_node(tmp_path, reason, error):
+    report = (f"FAILED test_x.py::test_x - {reason}\n"
+              "ERROR test_x.py::test_x - ValueError: teardown\n1 failed, 1 error")
+    failed, teardown = fs.ingest_failure_signals(tmp_path, test_output=report, dry_run=False)
+    assert failed["test_id"] == teardown["test_id"] == "test_x.py::test_x"
+    assert (failed["error_type"], teardown["error_type"]) == (error, "ValueError")
+    assert failed["id"] != teardown["id"]
+
+
+@pytest.mark.parametrize("files", [("a_test.go", "b_test.go"), ("pay_test.go", "pay_test.go")])
+def test_go_same_test_name_in_two_packages(tmp_path, files):
+    report = "".join(f"--- FAIL: TestPay (0.00s)\n    {file}:3: wrong\n"
+                     f"FAIL\nFAIL\texample.local/check/{package}\t0.002s\n"
+                     for package, file in zip("ab", files)) + "FAIL\n"
+    drafts = fs.ingest_failure_signals(tmp_path, test_output=report, dry_run=False)
+    assert [(d["test_id"], d["file"], d["line"]) for d in drafts] == [("TestPay", file, 3) for file in files]
+    assert len({d["id"] for d in drafts}) == 2
+    assert fs.ingest_failure_signals(tmp_path, test_output=report, dry_run=False) == drafts
 
 
 @pytest.mark.parametrize("trace", [True, False])
@@ -137,6 +165,12 @@ def test_pytest_same_name_in_two_modules_with_windows_paths():
     assert [(s["file"], s["line"]) for s in signals] == [("src/users.py", 11), ("src/orders.py", 22)]
 
 
+def test_pytest_same_name_in_modules_with_spaces():
+    report = SAME_NAME.format(a="tests/test_users.py", b="tests/test_orders.py").replace("tests/", "a b/")
+    signals = fs.parse_test_failures(report)
+    assert [(s["file"], s["line"]) for s in signals] == [("src/users.py", 11), ("src/orders.py", 22)]
+
+
 def test_pytest_trace_naming_both_modules_is_ambiguous():
     report = SAME_NAME.format(a="tests/test_users.py", b="tests/test_orders.py").replace(
         "src/orders.py:22", "tests/test_users.py:22")
@@ -189,6 +223,25 @@ def test_junit_failures_and_errors_ignore_skips_and_system_out():
     assert (a["test_id"], a["file"], a["line"]) == ("Pay::round[1]", "src/pay.py", 17)
     assert (b["file"], b["line"], b["error_type"]) == ("Pay.java", 44, "IOException")
     assert "transcript" not in str(a)
+
+
+@pytest.mark.parametrize("report", [
+    '<testsuite tests="1" failures="1"><testcase name="a"/></testsuite>',
+    '<testsuites errors="1"><testsuite><testcase name="a"/></testsuite></testsuites>',
+    '<testsuites><testsuite failures="1"/><testsuite><testcase name="b"><failure/></testcase></testsuite></testsuites>',
+])
+def test_junit_missing_failure_details_rejected_before_capture(tmp_path, report):
+    with pytest.raises(ValueError, match="JUnit"):
+        fs.ingest_failure_signals(tmp_path, test_output=report, dry_run=False)
+    assert not (tmp_path / ".repobrain").exists()
+
+
+def test_junit_counts_include_nested_cases():
+    passing = '<testsuite failures="0" errors="0"><testcase name="ok"/></testsuite>'
+    assert fs.parse_junit_xml(passing) == []
+    failing = '<testsuite failures="1"><testcase name="bad"><failure/></testcase></testsuite>'
+    row, = fs.parse_junit_xml(f'<testsuites xmlns="urn:test" failures="1">{passing}{failing}</testsuites>')
+    assert row["test_id"] == "bad"
 
 
 @pytest.mark.parametrize("report", ["<testsuite>", "<!DOCTYPE x><testsuite/>", "<unknown/>",
@@ -282,6 +335,30 @@ def test_explicit_approval_and_full_snapshot_replay_required(tmp_path, staged):
     assert lk.check_guardrails(tmp_path)["exit_code"] == 1
 
 
+@pytest.mark.parametrize("change", ["both_missing", "pitfall_missing", "rule_missing", "inactive", "rule_changed"])
+def test_repeat_approval_rejects_out_of_sync_stores(tmp_path, staged, change):
+    fs.verify_candidate_replay(tmp_path, staged)
+    approved = fs.approve_candidate_rule(tmp_path, staged, approver="alice")
+    assert fs.approve_candidate_rule(tmp_path, staged, approver="bob") == approved
+    control = tmp_path / ".repobrain"
+    pitfalls = control / lk.PITFALLS_FILENAME
+    rules = control / lk.GUARDRAILS_FILENAME
+    if change in {"both_missing", "pitfall_missing"}:
+        pitfalls.rename(tmp_path / pitfalls.name)
+    if change in {"both_missing", "rule_missing"}:
+        rules.rename(tmp_path / rules.name)
+    if change == "inactive":
+        record = json.loads(pitfalls.read_text(encoding="utf-8"))
+        record["status"] = "active"
+        atomic_write_text(pitfalls, json.dumps(record))
+    if change == "rule_changed":
+        envelope = json.loads(rules.read_text(encoding="utf-8"))
+        envelope["guardrails"][0]["forbidden_calls"] = ["other"]
+        atomic_write_json(rules, envelope)
+    with pytest.raises(ValueError, match="out of sync"):
+        fs.approve_candidate_rule(tmp_path, staged, approver="bob")
+
+
 def test_false_positive_on_clean_control_prevents_approval(tmp_path, staged):
     result = fs.verify_candidate_replay(tmp_path, staged, clean_controls=["nearest = round\nnearest(other)"])
     assert not result["verified"] and result["control_hits"] == [[2]]
@@ -340,6 +417,40 @@ def test_capture_report_and_diff_links_only_matching_production_frame(tmp_path):
     assert draft["confidence"] == draft["specificity"]
     assert fs.verify_candidate_replay(tmp_path, draft["id"])["bad_hits"] == [27]
     assert not lk.load_pitfalls(tmp_path)
+
+
+def test_reimport_correction_links_both_runs(tmp_path):
+    assert run_git(["init", "-q", "--template="], cwd=tmp_path).returncode == 0
+    atomic_write_text(tmp_path / "pay.py", "x = round(y)\n")
+    assert run_git(["add", "pay.py"], cwd=tmp_path).returncode == 0
+    atomic_write_text(tmp_path / "pay.py", "x = exact(y)\n")
+    report = "pay.py:1: ValueError\nFAILED tests/test_pay.py::test_pay - ValueError"
+    args = {"test_output": report, "from_diff": "working", "dry_run": False}
+    one, first = fs.ingest_failure_signals(tmp_path, source_id="one", **args)
+    two, second = fs.ingest_failure_signals(tmp_path, source_id="two", **args)
+    assert first["related_incidents"] == [one["id"]]
+    assert second == {**first, "related_incidents": sorted([one["id"], two["id"]])}
+    assert fs.ingest_failure_signals(tmp_path, source_id="one", **args) == [one, second]
+
+
+def test_reimport_correction_merges_new_incidents_without_replacing_baseline(tmp_path, staged):
+    fs.verify_candidate_replay(tmp_path, staged)
+    path = tmp_path / ".repobrain" / fs.DRAFTS_FILENAME
+    original = json.loads(path.read_text(encoding="utf-8"))
+    report = "pay.py:1: ValueError\nFAILED tests/test_pay.py::test_pay - ValueError"
+    args = {"test_output": report, "from_diff": "staged"}
+    one, first = fs.ingest_failure_signals(tmp_path, source_id="one", dry_run=False, **args)
+    assert first == {**original, "related_incidents": [one["id"]]}
+
+    # The observation can already exist independently, so only the link needs writing.
+    two, = fs.ingest_failure_signals(tmp_path, test_output=report, source_id="two", dry_run=False)
+    before = path.read_bytes()
+    preview = fs.ingest_failure_signals(tmp_path, source_id="two", **args)
+    assert path.read_bytes() == before
+    expected = {**original, "related_incidents": sorted([one["id"], two["id"]])}
+    assert preview == [two, expected]
+    assert fs.ingest_failure_signals(tmp_path, source_id="two", dry_run=False, **args) == preview
+    assert log_mistake(tmp_path, from_diff="staged")["draft"] == expected
 
 
 def test_replay_rejects_bad_and_good_both_matching(tmp_path, staged):
