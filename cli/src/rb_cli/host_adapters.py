@@ -1,9 +1,11 @@
 """Manage host instructions without requiring the engine for rb init."""
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
 import tempfile
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -38,7 +40,7 @@ def _validate_path(root: Path, path: Path) -> None:
             raise ValueError(f"Expected a directory at {current}")
         if current == path and not stat.S_ISREG(mode):
             raise ValueError(f"Expected a regular file at {path}")
-    if not path.resolve().is_relative_to(root):
+    if not path.resolve().is_relative_to(root.resolve()):
         raise ValueError(f"Path escapes the target directory: {path}")
 
 
@@ -82,6 +84,19 @@ def _read_template(root: Path, path: Path) -> bytes:
     return current.data
 
 
+_INSTALL_LOCKS_GUARD = threading.Lock()
+_INSTALL_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _thread_lock(key: str) -> threading.Lock:
+    with _INSTALL_LOCKS_GUARD:
+        lock = _INSTALL_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _INSTALL_LOCKS[key] = lock
+        return lock
+
+
 @contextmanager
 def install_lock(root: Path) -> Iterator[None]:
     """Serialize rb init and install-hooks without requiring the engine."""
@@ -89,13 +104,18 @@ def install_lock(root: Path) -> Iterator[None]:
     if os.name == "nt":
         import msvcrt
 
-        lock = root / ".repobrain" / "install.lock"
-        _validate_path(root, lock)
-        lock.parent.mkdir(exist_ok=True)
-        with lock.open("a+b") as stream:
+        key = str(root.resolve()).casefold()
+        lock_dir = Path(tempfile.gettempdir()) / "repobrain-install-locks"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        lock = lock_dir / f"{hashlib.sha256(key.encode('utf-8')).hexdigest()}.lock"
+        with _thread_lock(key), lock.open("a+b") as stream:
             stream.seek(0)
             msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
-            yield
+            try:
+                yield
+            finally:
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
     else:
         import fcntl
 

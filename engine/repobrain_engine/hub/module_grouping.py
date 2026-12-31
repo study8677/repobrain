@@ -176,7 +176,7 @@ def load_module_files(
             continue
         relative = fpath.relative_to(workspace)
         rel = relative.as_posix()
-        raw_tokens = len(content) // 4
+        raw_tokens = len(content.replace("\r\n", "\n").replace("\r", "\n")) // 4
         semantics = analyze_source_file(
             workspace, fpath, rel_path=rel, content=content, purpose="grouping" if grouping_only else "full",
         )

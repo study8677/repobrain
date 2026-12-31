@@ -61,6 +61,7 @@ def analyze_source_file(
         if raw is None:
             raise ValueError(f"Ineligible semantic input: {resolved_rel_path}")
         content = raw.decode("utf-8")
+    content = content.replace("\r\n", "\n").replace("\r", "\n")
     cache = current_cache.get()
     if cache is not None and cache.root != workspace:
         cache = None
@@ -78,7 +79,6 @@ def analyze_source_file(
     # their parser boundaries. Strip it exactly once for every adapter.
     if adapter.name not in {"python", "go"}:
         content = content.removeprefix("\ufeff")
-    content = content.replace("\r\n", "\n").replace("\r", "\n")
     item = adapter.analyze(workspace, abs_path, resolved_rel_path, content)
     if cache is not None:
         cache.files[resolved_rel_path] = CachedFile(checksum, item)
