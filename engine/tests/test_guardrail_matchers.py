@@ -1,6 +1,7 @@
 """Regression cases for executable matchers and prose-only recurrences."""
 
 import json
+import os
 import re
 import sys
 
@@ -16,6 +17,55 @@ from repobrain_engine.hub.storage import atomic_write_json, atomic_write_text
 
 def rules(root, *specs):
     atomic_write_json(root / ".repobrain/guardrails.json", {"schema_version": 2, "guardrails": list(specs)})
+
+
+def test_strict_scan_reports_unreadable_subdirectory(tmp_path, monkeypatch):
+    rules(tmp_path, {"id": "ban", "forbidden_calls": ["danger"], "scope_glob": ["*.py"]})
+    atomic_write_text(tmp_path / "ok.py", "pass\n")
+    atomic_write_text(tmp_path / "lib/pay.py", "danger()\n")
+    scandir = os.scandir
+
+    def deny_lib(path):
+        if os.fspath(path) == str(tmp_path / "lib"):
+            raise PermissionError(13, "Permission denied", path)
+        return scandir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", deny_lib)
+        report = lk.check_guardrails(tmp_path, require_rules=True)
+    assert (report["status"], report["exit_code"], report["passed"]) == ("coverage_gap", 2, False)
+    assert any("lib" in warning and "Permission denied" in warning for warning in report["warnings"])
+    coverage, = report["rule_coverage"]
+    assert coverage["status"] == "evaluation_error" and coverage["evaluated_files_count"] == 1
+    assert any("lib" in reason for reason in coverage["skip_reasons"])
+    violation, = lk.check_guardrails(tmp_path, require_rules=True)["violations"]
+    assert (violation["file"], violation["line"]) == ("lib/pay.py", 1)
+
+
+def test_explicit_target_preserves_leading_space(tmp_path):
+    rules(tmp_path, {"id": "ban", "forbidden_calls": ["danger"]})
+    atomic_write_text(tmp_path / " pay.py", "danger()\n")
+    atomic_write_text(tmp_path / "pay.py", "pass\n")
+    for target in (" pay.py", "./ pay.py"):
+        report = lk.check_guardrails(tmp_path, target_paths=[target], require_rules=True)
+        assert (report["status"], report["exit_code"], report["checked_files"]) == ("FAIL", 1, 1)
+        violation, = report["violations"]
+        assert (violation["file"], violation["line"]) == (" pay.py", 1)
+
+
+def test_generated_guardrail_id_cannot_replace_manual_rule(tmp_path):
+    rules(tmp_path, {"id": "guardrail-pay", "forbidden_calls": ["danger"]})
+    atomic_write_text(tmp_path / "pay.py", "danger()\n")
+    path = tmp_path / ".repobrain/guardrails.json"
+    original = path.read_bytes()
+    with pytest.raises(lk.LivingKnowledgeError, match="guardrail-pay"):
+        lk.record_pitfall(tmp_path, pitfall_id="pay", title="Pay", symptom="Wrong amount",
+                          prevention_rule="Avoid other()", forbidden_calls=["other"])
+    assert path.read_bytes() == original
+    assert not lk.load_pitfalls(tmp_path)
+    report = lk.check_guardrails(tmp_path, require_rules=True)
+    assert report["status"] == "FAIL"
+    assert [v["guardrail_id"] for v in report["violations"]] == ["guardrail-pay"]
 
 
 def test_ast_calls_and_aliases_are_scoped_and_report_call_lines(tmp_path):
@@ -188,6 +238,8 @@ def test_legacy_pitfall_call_prefix_checks_aliases_but_manual_regex_stays_litera
 
 @pytest.mark.parametrize(("path", "trivia"), [
     ("code.py", '"""round()"""\n# round()'),
+    ("code.js", "const apostrophe = /'/;"),
+    ("code.ts", r"const pattern = /a\/[/]round(x)/gi;"),
     ("code.js", '`round() ${round()}`\n// round()'),
     ("code.ts", '/* round() */\n"round()"'),
     ("code.tsx", "<p title='round()'>{/* round() */}</p>"),
@@ -231,6 +283,7 @@ def test_helpers_and_gate_ignore_trivia_and_find_multiline_calls(tmp_path, path,
 @pytest.mark.parametrize(("path", "definition"), [
     ("code.py", "async def round(x): return x"),
     ("code.rb", "def self.round(x)\n  x\nend"),
+    ("code.swift", "func round(_ x: Int) { }"),
     ("code.js", "export function /* name */ round(x) {}"),
     ("code.js", "function* round(x) {}"),
     ("code.ts", "class A { round(x: number): number { return x } }"),
@@ -263,6 +316,16 @@ def test_qualified_symbols_boundaries_and_same_line_occurrences():
     hits = match_call_universal(source, "code.xyz", "round")
     assert [hit["line"] for hit in hits] == [1, 2, 2, 2, 3, 3]
     assert all(hit["actual_backend"] == "universal_lexer" for hit in hits)
+
+
+@pytest.mark.parametrize(("path", "code", "column"), [
+    ("sample.swift", "let result = forbidden(items) { item in item.value }", 14),
+    ("sample.rb", "forbidden(items) { |item| item.value }", 1),
+])
+def test_calls_with_trailing_closures_or_blocks(path, code, column):
+    assert match_call_universal(code, path, "forbidden") == [
+        {"line": 1, "column": column, "actual_backend": "universal_lexer"}
+    ]
 
 
 def test_qualified_call_before_a_block_is_not_a_method_definition():
@@ -350,14 +413,18 @@ def test_source_code_lines_share_the_sanitizer_and_preserve_line_lengths():
     ("B11", "jsx", "const el = <p>don't {§danger()}</p>;", "danger"),
     ("B11", "tsx", "const el = <p>https://site {§danger()}</p>;", "danger"),
     ("B11", "tsx", "const el = <p>danger()</p>;", "danger"),
+    ("B11", "tsx", "const el = <p>don't {/* ok */ /['/}]danger()/i.test(x) && §danger<T>(x)}</p>;", "danger"),
+    ("B11", "jsx", "const el = <p>{total /* units */ / §danger(x) / 2}https://host/danger()</p>;", "danger"),
     ("B12", "js", "// hi\u2028§danger();", "danger"),
     ("B12", "js", "//ok\u2029§danger();", "danger"),
     ("B12", "js", "safe();\u2028§danger();", "danger"),
     ("B12", "js", "const v = `x${1 // ok\u2028}`; §danger();", "danger"),
+    ("B12", "js", "const v = `x${// ok\u2028/'/.test(x)}`; void §danger();", "danger"),
     ("B13", "rs", "fn danger() {}\nfn main() { 'outer: loop { break 'outer(§danger()); } }", "danger"),
     ("B14", "kt", 'fun run() { val p = """C:\\"""\n §danger() }', "danger"),
     ("B15", "kt", "fun run() = `§danger`(1)", "danger"),
     ("B15", "swift", "func f() { `§danger`(1) }", "danger"),
+    ("B15", "swift", "func `danger`(_ x: Int) {}\n`§danger`(items) { $0.value }", "danger"),
     ("B16", "cs", 'var s = """"a"""b"""";\n§danger();', "danger"),
     ("B16", "cs", 'var s = """"a"""danger()b"""";', "danger"),
     ("B17", "c", "void f(void) { §danger\\\n(); }", "danger"),
@@ -367,6 +434,7 @@ def test_source_code_lines_share_the_sanitizer_and_preserve_line_lengths():
     ("B19", "rb", "BITS = 3\nvalue = 1 <<BITS\n§danger()", "danger"),
     ("B20", "rb", "x = %q{don't}\n§danger()", "danger"),
     ("B20", "rb", "x = %q{danger()}", "danger"),
+    ("B20", "rb", "§danger(%q{don't danger()}) { |item| item.value }", "danger"),
     ("B21", "php", "<?php\n$x = [<<<TXT\nhello\nTXT, 1];\n§danger();", "danger"),
     ("B22", "php", "<?php // note ?><?php §danger();", "danger"),
     ("B22", "php", "<p>danger()</p><?php safe();", "danger"),
@@ -376,6 +444,9 @@ def test_source_code_lines_share_the_sanitizer_and_preserve_line_lengths():
     ("B25", "java", "class C { void danger(){}\nvoid f() { // x\\u000a §danger();\n} }", "danger"),
     ("B26", "html", '<p>5" screen</p>\n<script>§danger()</script>', "danger"),
     ("B26", "vue", '<template><p>5" screen</p></template>\n<script>§danger()</script>', "danger"),
+    ("B26", "vue", """<p>5" screen</p><script>const re = /'/; void §danger();</script>""", "danger"),
+    ("B26", "html", ("<script>class C { danger(x = /'/) {} }</script>\n"
+                     "<pre>void danger();</pre><script>void §danger();</script>"), "danger"),
     ("B27", "dart", "void f() { var p = r'c:\\';\n §danger(); }", "danger"),
     ("B28", "sql", "SELECT E'it\\'s';\nSELECT §danger();", "danger"),
     ("D01", "py", "class Danger: pass\nmatch object():\n    case Danger(): pass", "Danger"),

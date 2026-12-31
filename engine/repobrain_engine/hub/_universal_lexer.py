@@ -40,7 +40,18 @@ _YAML_INDENT = re.compile(r"(?<=[\r\n]) *(?=[^ \r\n])")
 _TRIPLE = r'"""|' + "'''"
 _QUOTES = r"""["'`]"""
 _TEMPLATE_TEXT = re.compile(r"\\[\s\S]|\$\{|`")
-_TEMPLATE_EXPR = re.compile(r"""(?P<line>//)|(?P<block>/\*)|(?P<quote>["'])|[{}`]""")
+_TEMPLATE_EXPR = re.compile(r"""(?P<line>//)|(?P<block>/\*)|(?P<slash>/)|(?P<quote>["'])|[{}`]""")
+_JS_EXPR_PREFIX = re.compile(
+    r"(?:[({\[=,:;!?&|^~%*>]|(?<!\+)\+|(?<!-)-|"
+    r"(?<![\w$.])(?:return|throw|case|delete|void|typeof|yield|await|in|instanceof))\Z"
+)
+_JS_REGEX = re.compile(
+    r"""/(?:
+        [^/\\[\r\n\u2028\u2029]                       # ordinary character
+        | \\[^\r\n\u2028\u2029]                      # escape
+        | \[(?:[^\]\\\r\n\u2028\u2029]|\\[^\r\n\u2028\u2029])*\]  # class, including /
+    )+/[dgimsuvy]*""", re.VERBOSE,
+)
 _TAG_END = re.compile(r"""[^>"']*(?:(?:"[^"]*"|'[^']*')[^>"']*)*>""")
 _ATTRIBUTE = re.compile(r""""[^"]*"|'[^']*'""")
 _JSX_TAG = re.compile(r"""["'{>]|/>""")
@@ -76,6 +87,8 @@ def _openers(ext: str) -> re.Pattern[str]:
         rules["line"] = "//"
         rules["raw"] = r'\b[bc]?r#*"'
         rules["verbatim"] = r'\$?@\$?"'
+    if ext in JS_SUFFIXES:
+        rules["slash"] = "/"  # Comment openers take precedence.
     if ext in {".jsx", ".tsx"}:
         rules["jsx"] = r"<(?=>|[a-zA-Z_$][\w$.:-]*(?=[\s/>])(?!\s+extends\b))"
     if ext in CPP_SUFFIXES:
@@ -213,15 +226,35 @@ def _interpolated_end(source: str, pos: int, quote: str, ext: str) -> int:
     return len(source)
 
 
+def _js_slash(source: str, start: int, match: re.Match[str], allow_regex: bool) -> tuple[int, bool]:
+    """Return the token end and whether another regex can follow it."""
+    end = match.start()
+    while end > start and source[end - 1].isspace():
+        end -= 1
+    if end > start:
+        allow_regex = bool(_JS_EXPR_PREFIX.search(source, start, end))
+    if match.lastgroup != "slash":
+        # Comments leave the preceding expression context unchanged.
+        return _end(source, match, ".js"), allow_regex
+    if allow_regex and (literal := _JS_REGEX.match(source, match.start())):
+        return literal.end(), False
+    return match.end(), True  # Division
+
+
 def _template_end(source: str, pos: int) -> int:
     """Track interpolation brace depth for each nested JS template."""
     depths = [0]
+    allow_regex = True
     while depths:
         tokens = _TEMPLATE_EXPR if depths[-1] else _TEMPLATE_TEXT
         match = tokens.search(source, pos)
         if not match:
             return len(source)
+        if match.lastgroup in {"line", "block", "slash"}:
+            pos, allow_regex = _js_slash(source, pos, match, allow_regex)
+            continue
         pos = match.end()
+        allow_regex = match[0] in {"{", "${"}
         if match.lastgroup:
             pos = _end(source, match, ".js")
         elif match[0] == "`":
@@ -359,19 +392,26 @@ def _blank(span: str) -> str:
     return _TEXT.sub(lambda run: " " * len(run[0]), span)
 
 
-def _strip_jsx(source: str, ext: str) -> str:
-    """Switch between JS, tags and text, including JSX nested in expressions."""
-    js = _expression_tokens(ext)
+def _strip_js(source: str, ext: str) -> str:
+    """Scan JS expressions, switching to tag and text modes only for JSX."""
+    js = _expression_tokens(ext) if ext in {".jsx", ".tsx"} else _openers(ext)
     modes = [js]
     result = []
     start = pos = 0
+    allow_regex = True
     while match := modes[-1].search(source, pos):
-        pos = match.end()
+        previous, pos = pos, match.end()
         token = match[0]
         if token == "{":
             modes.append(js)
+            allow_regex = True
             continue
-        if modes[-1] is js:
+        if match.lastgroup in {"line", "block", "slash"}:
+            pos, allow_regex = _js_slash(source, previous, match, allow_regex)
+            if match.lastgroup == "slash" and pos == match.end():
+                continue  # Keep division visible.
+        elif modes[-1] is js:
+            allow_regex = False
             if token == "<":
                 if _JSX_PREFIX.search(source[max(0, match.start() - 64):match.start()]):
                     modes.append(_JSX_TAG)
@@ -402,9 +442,9 @@ def _strip_jsx(source: str, ext: str) -> str:
     return "".join(result)
 
 
-def _strip(source: str, ext: str) -> str:
-    if ext in {".jsx", ".tsx"}:
-        return _strip_jsx(source, ext)
+def _strip(source: str, ext: str, script_bounds: list[int] | None = None) -> str:
+    if ext in JS_SUFFIXES:
+        return _strip_js(source, ext)
     openers = _openers(ext)
     result = []
     start = pos = 0
@@ -441,6 +481,8 @@ def _strip(source: str, ext: str) -> str:
             tag = match[0][1:].lower()
             close = _CLOSE[tag].search(source, body)
             end = close.start() if close else len(source)
+            if tag == "script" and script_bounds is not None:
+                script_bounds.extend((body, end))
             result.append(_strip(source[body:end], ".js" if tag == "script" else ".css"))
             start = pos = end
             continue
@@ -459,6 +501,13 @@ def _strip(source: str, ext: str) -> str:
     return "".join(result)
 
 
+def mask_with_script_bounds(source: str, path: str) -> tuple[str, list[int]]:
+    """Return masked code and the ordered start/end offsets of embedded JS bodies."""
+    bounds: list[int] = []
+    code = _strip(source, _profile(path), bounds)
+    return code, bounds
+
+
 def strip_comments_and_strings(source: str, path: str) -> str:
     """Replace comments and literals with spaces, retaining CR, LF and columns."""
-    return _strip(source, _profile(path))
+    return mask_with_script_bounds(source, path)[0]

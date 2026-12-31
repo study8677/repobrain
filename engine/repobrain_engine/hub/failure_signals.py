@@ -9,7 +9,7 @@ import json
 import re
 import tokenize
 import xml.etree.ElementTree as ET
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from subprocess import TimeoutExpired
@@ -59,7 +59,7 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def _failure(runner: str, test_id: str, details: str, *, file: str = "", line: int | None = None,
-             error: str = "") -> Row:
+             error: str = "", status: str = "", include_legacy: bool = False) -> Row:
     locations = list(_LOCATION.finditer(details))
     if locations:
         frame = next((loc for loc in locations if not is_test_path(loc[1])), locations[0])
@@ -71,9 +71,13 @@ def _failure(runner: str, test_id: str, details: str, *, file: str = "", line: i
     test_id, error, file = _summary(test_id), _summary(error), _path(file)
     if not test_id:
         raise ValueError("Missing failing test id.")
-    fingerprint = _digest(test_id, error, file, _summary(reason))[:24]
-    return {"source_kind": "test_failure", "runner": runner, "test_id": test_id, "file": file, "line": line,
-                "error_type": error, "failure_fingerprint": fingerprint}
+    base_fingerprint = _digest(test_id, error, file, _summary(reason))[:24]
+    fingerprint = _digest(test_id, error, file, _summary(reason), status)[:24] if status else base_fingerprint
+    row = {"source_kind": "test_failure", "runner": runner, "test_id": test_id, "file": file, "line": line,
+           "error_type": error, "failure_fingerprint": fingerprint}
+    if status and include_legacy:
+        row["_legacy_fingerprint"] = base_fingerprint
+    return row
 
 
 def parse_junit_xml(report: str) -> list[Row]:
@@ -166,6 +170,10 @@ def _traces_by_module(traces: list[str], files: set[str]) -> Row:
 
 def parse_test_failures(output: str) -> list[Row]:
     """Parse local pytest summaries, Jest/Vitest, Go, Cargo or JUnit output."""
+    return _parse_test_failures(output, include_legacy=False)
+
+
+def _parse_test_failures(output: str, *, include_legacy: bool) -> list[Row]:
     text = _ANSI.sub("", _bounded(output)).replace("\r", "")
     if text.lstrip().startswith("<"):
         return parse_junit_xml(text)
@@ -213,8 +221,14 @@ def parse_test_failures(output: str) -> list[Row]:
             kind, file, title = "vitest", suite, label.strip().removeprefix("> ")
         else:
             kind, file = "jest", suite
-        row = _failure(kind, title, details, file=file)
-        key = (kind, title, file)
+        pytest_status = header["pytest"] or ""
+        # Keep existing single-failure FAILED fingerprints unchanged; salt ERROR
+        # so a teardown/setup error with the same node ID and reason gets its own identity.
+        status_tag = pytest_status if pytest_status == "ERROR" else ""
+        row = _failure(kind, title, details, file=file, status=status_tag, include_legacy=include_legacy)
+        if include_legacy and pytest_status:
+            row["_summary_status"] = pytest_status
+        key = (kind, title, file, pytest_status)
         if key not in rows or row["line"] is not None:
             rows[key] = row
     return list(rows.values())
@@ -295,14 +309,32 @@ def _write(root: Path, rows: dict[str, Row]) -> None:
                       lk._checked_content(content, DRAFTS_FILENAME), newline="")
 
 
-def _capture(root: Path, drafts: list[Row], dry_run: bool) -> tuple[list[Row], int]:
+def _capture(root: Path, drafts: list[Row], dry_run: bool,
+             legacy_ids: dict[str, str] | None = None) -> tuple[list[Row], int]:
     """Compare and insert under the same OS lock. Never refresh a duplicate's baseline."""
+    batch_ids = {draft["id"] for draft in drafts}
+    legacy_ids = legacy_ids or {}
+
     def insert() -> tuple[list[Row], int]:
         rows = _read(root)
         size = len(rows)
         selected = {}
         for draft in drafts:
             key = draft["id"]
+            # Compatibility policy for pre-upgrade standalone pytest ERROR drafts:
+            # only untagged historical records (no summary_status) are ambiguous.
+            # If a standalone ERROR matches such an untagged record that no FAILED
+            # entry in this batch claims, reuse it untouched rather than silently
+            # reclassifying it or creating a duplicate draft. Newly captured FAILED
+            # drafts carry summary_status="FAILED" and are never aliased by ERROR.
+            legacy_key = legacy_ids.get(key)
+            legacy_row = rows.get(legacy_key) if legacy_key else None
+            if (legacy_row is not None
+                    and "summary_status" not in legacy_row
+                    and key not in rows
+                    and legacy_key not in batch_ids):
+                selected[legacy_key] = legacy_row
+                continue
             selected[key] = rows.setdefault(key, draft)
         if not dry_run and len(rows) > size:
             _write(root, rows)
@@ -317,10 +349,19 @@ def ingest_failure_signals(workspace: Path | str, *, test_output: str = "", sour
                            dry_run: bool = True) -> list[Row]:
     """Preview by default. Link by changed file and span, without inferring trust from prose."""
     drafts = []
-    for signal in parse_test_failures(test_output):
+    legacy_ids: dict[str, str] = {}
+    for signal in _parse_test_failures(test_output, include_legacy=True):
+        legacy_fp = signal.pop("_legacy_fingerprint", None)
+        summary_status = signal.pop("_summary_status", None)
         target = signal["failure_fingerprint"]
-        drafts.append(candidate_draft(signal.pop("source_kind"), _summary(source_id) or target, target,
-                                      scope=[signal["file"]], **signal))
+        src = _summary(source_id) or target
+        extra = {"summary_status": summary_status} if summary_status is not None else {}
+        draft = candidate_draft(signal.pop("source_kind"), src, target,
+                                scope=[signal["file"]], **signal, **extra)
+        if legacy_fp and legacy_fp != target:
+            legacy_src = _summary(source_id) or legacy_fp
+            legacy_ids[draft["id"]] = f"incident-{incident_fingerprint('test_failure', [signal['file']], legacy_fp, legacy_src)}"
+        drafts.append(draft)
     if review_comments is not None:
         for signal in parse_review_comments(review_comments):
             drafts.append(candidate_draft(signal.pop("source_kind"), signal["comment_id"], signal["guidance"],
@@ -335,7 +376,7 @@ def ingest_failure_signals(workspace: Path | str, *, test_output: str = "", sour
             and d["line"] is not None and start <= d["line"] <= end
         })
         drafts.append(correction)
-    return _capture(lk._workspace_root(workspace), drafts, dry_run)[0]
+    return _capture(lk._workspace_root(workspace), drafts, dry_run, legacy_ids=legacy_ids)[0]
 
 
 def read_blob(root: Path, spec: str) -> bytes:
@@ -380,7 +421,8 @@ def _rule(root: Path, row: Row) -> lk.Guardrail:
     return rule
 
 
-def _replay(root: Path, row: Row, controls: Iterable[str | bytes]) -> Row:
+def _replay_snapshots(root: Path, row: Row) -> tuple[Row, Callable[[bytes], list[int]]]:
+    """Replay the captured pair and return the same matcher for any clean controls."""
     path, = row["scope"]
     rule = _rule(root, row)
     pattern = lk._executable_pattern(rule["forbidden_regex"], True)
@@ -411,13 +453,10 @@ def _replay(root: Path, row: Row, controls: Iterable[str | bytes]) -> Row:
         raise ValueError("Corrected snapshot no longer matches the captured anchor.")
     bad_hits, good_hits = hits(bad), hits(good)
     start, end = row["bad_span"]
-    if isinstance(controls, (bytes, str)):
-        controls = [controls]
-    false_blocks = [hits(c.encode() if isinstance(c, str) else c) for c in controls]
-    passed = bool(bad_hits) and all(start <= n <= end for n in bad_hits) and not good_hits and not any(false_blocks)
-    return {"verified": passed, "bad_hits": bad_hits, "good_hits": good_hits, "control_hits": false_blocks,
+    passed = bool(bad_hits) and all(start <= n <= end for n in bad_hits) and not good_hits
+    return {"verified": passed, "bad_hits": bad_hits, "good_hits": good_hits, "control_hits": [],
             "normalized_sha256": sha256(good.replace(b"\r\n", b"\n")).hexdigest(),
-            "evidence": _digest(rule, before, after, row["anchors"], row["bad_span"])}
+            "evidence": _digest(rule, before, after, row["anchors"], row["bad_span"])}, hits
 
 
 def verify_candidate_replay(workspace: Path | str, incident_id: str, *,
@@ -429,14 +468,23 @@ def verify_candidate_replay(workspace: Path | str, incident_id: str, *,
         row = _candidate(rows, incident_id)
         if row["status"] != "candidate_draft":
             raise ValueError("Expected a pending candidate.")
-        result = _replay(root, row, clean_controls)
+        result, hits = _replay_snapshots(root, row)
         prior = row.get("replay", {})
-        # Omitting a known counterexample on a subsequent run cannot clear it.
-        if prior.get("evidence") == result["evidence"] and any(prior["control_hits"]):
-            return prior
-        if prior != result:
-            row["replay"] = result
-            _write(root, rows)
+        if isinstance(clean_controls, (bytes, str)):
+            clean_controls = [clean_controls]
+        complete = False
+        try:
+            for control in clean_controls:
+                result["control_hits"].append(hits(control.encode() if isinstance(control, str) else control))
+            complete = True
+        finally:
+            # Keep observed counterexamples even if a later control raises.
+            result["verified"] = complete and result["verified"] and not any(result["control_hits"])
+            if prior.get("evidence") == result["evidence"] and any(prior["control_hits"]):
+                result = prior
+            elif prior != result:
+                row["replay"] = result
+                _write(root, rows)
         return result
 
 
@@ -456,7 +504,7 @@ def approve_candidate_rule(workspace: Path | str, incident_id: str, *, approver:
         receipt = row.get("replay", {})
         if row["status"] != "candidate_draft" or receipt.get("verified") is not True or any(receipt["control_hits"]):
             raise ValueError("Successful bad/good replay required before approval.")
-        result = _replay(root, row, ())
+        result, _ = _replay_snapshots(root, row)
         if not result["verified"] or result["evidence"] != receipt["evidence"]:
             raise ValueError("Candidate changed since replay.")
         path, = row["scope"]

@@ -16,6 +16,7 @@ from ._universal_lexer import (
     JS_SUFFIXES,
     PYTHON_SUFFIXES,
     TS_SUFFIXES,
+    mask_with_script_bounds,
     strip_comments_and_strings,
 )
 
@@ -153,8 +154,12 @@ class Source:
         return {line for line, name in self.calls if name in forbidden or name.endswith(suffixes)}
 
     @cached_property
+    def _masked(self) -> tuple[str, list[int]]:
+        return mask_with_script_bounds(self.text, self.path)
+
+    @property
     def code(self) -> str:
-        return strip_comments_and_strings(self.text, self.path)
+        return self._masked[0]
 
     @cached_property
     def code_lines(self) -> list[str]:
@@ -176,7 +181,7 @@ class Source:
         # A non-call candidate can overlap a call, e.g. api.api in api.api.api().
         callee = re.compile(rf"(?<![\w$])(?=({name})(?![\w$]))")
         starts = self.starts
-        code = self.code
+        code, script_bounds = self._masked
         hits = {}
         patterns = set()
         if self.suffix in PYTHON_SUFFIXES:
@@ -191,8 +196,12 @@ class Source:
             end = match.end(1)
             if end in hits or end in patterns:
                 continue
-            args = _call_args(code, match.start(), end, self.suffix)
-            if args is not None and not _is_declaration(code, match.start(), args, self.suffix):
+            # Between each script's start and end, JS rules treat void as an operator.
+            ext = self.suffix
+            if script_bounds and bisect_right(script_bounds, match.start()) % 2:
+                ext = ".js"
+            args = _call_args(code, match.start(), end, ext)
+            if args is not None and not _is_declaration(code, match.start(), args, ext):
                 hits[end] = _hit(starts, match.start(), "universal_lexer")
         return sorted(hits.values(), key=lambda hit: (hit["line"], hit["column"]))
 
@@ -328,6 +337,9 @@ def _is_declaration(code: str, start: int, args: int, ext: str) -> bool:
         return bool(_JS_MEMBER.search(prefix)) and _after_params(code, args, _JS_BODY)
     if _TYPED_DECLARATION.search(prefix):
         return True
+    # Swift and Ruby use explicit declaration keywords. A call can take a block.
+    if ext in {".swift", ".rb"}:
+        return False
     if ext in CPP_SUFFIXES or ext in {".java", ".cs"}:
         result = _RETURN_TYPE.search(prefix)
         if result and result["type"] not in _EXPRESSION_KEYWORDS:
