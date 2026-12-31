@@ -61,7 +61,7 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def _failure(runner: str, test_id: str, details: str, *, file: str = "", line: int | None = None,
-             error: str = "", context: str = "") -> Row:
+             error: str = "", status: str = "", include_legacy: bool = False, context: str = "") -> Row:
     # Pytest prints full paths at the start of traceback lines, including spaces.
     locations = list(_PYTEST_FRAME.finditer(details)) if runner == "pytest" else []
     if not locations:
@@ -76,10 +76,16 @@ def _failure(runner: str, test_id: str, details: str, *, file: str = "", line: i
     test_id, error, file = _summary(test_id), _summary(error), _path(file)
     if not test_id:
         raise ValueError("Missing failing test id.")
+    base_fingerprint = _digest(test_id, error, file, _summary(reason))[:24]
     identity = (runner, context, test_id) if context else test_id
-    fingerprint = _digest(identity, error, file, _summary(reason))[:24]
-    return {"source_kind": "test_failure", "runner": runner, "test_id": test_id, "file": file, "line": line,
-                "error_type": error, "failure_fingerprint": fingerprint}
+    if context:
+        base_fingerprint = _digest(identity, error, file, _summary(reason))[:24]
+    fingerprint = _digest(identity, error, file, _summary(reason), status)[:24] if status else base_fingerprint
+    row = {"source_kind": "test_failure", "runner": runner, "test_id": test_id, "file": file, "line": line,
+           "error_type": error, "failure_fingerprint": fingerprint}
+    if status and include_legacy:
+        row["_legacy_fingerprint"] = base_fingerprint
+    return row
 
 
 def _junit_failures(report: str) -> Iterable[tuple[ET.Element, ET.Element]]:
@@ -193,6 +199,10 @@ def _traces_by_module(traces: list[str], files: set[str]) -> Row:
 
 def parse_test_failures(output: str) -> list[Row]:
     """Parse local pytest summaries, Jest/Vitest, Go, Cargo or JUnit output."""
+    return _parse_test_failures(output, include_legacy=False)
+
+
+def _parse_test_failures(output: str, *, include_legacy: bool) -> list[Row]:
     text = _ANSI.sub("", _bounded(output)).replace("\r", "")
     if text.lstrip().startswith("<"):
         return parse_junit_xml(text)
@@ -250,8 +260,15 @@ def parse_test_failures(output: str) -> list[Row]:
             kind, file, title = "vitest", suite, label.strip().removeprefix("> ")
         else:
             kind, file = "jest", suite
-        row = _failure(kind, title, details, file=file, context=context)
-        key = (kind, title, row["file"] if kind == "go" else file, context)
+        pytest_status = header["pytest"] or ""
+        # Keep existing single-failure FAILED fingerprints unchanged; salt ERROR
+        # so a teardown/setup error with the same node ID and reason gets its own identity.
+        status_tag = pytest_status if pytest_status == "ERROR" else ""
+        row = _failure(kind, title, details, file=file, status=status_tag, include_legacy=include_legacy,
+                       context=context if kind == "go" else "")
+        if include_legacy and pytest_status:
+            row["_summary_status"] = pytest_status
+        key = (kind, title, row["file"] if kind == "go" else file, pytest_status, context)
         if key not in rows or row["line"] is not None:
             rows[key] = row
     return list(rows.values())
@@ -332,8 +349,12 @@ def _write(root: Path, rows: dict[str, Row]) -> None:
                       lk._checked_content(content, DRAFTS_FILENAME), newline="")
 
 
-def _capture(root: Path, drafts: list[Row], dry_run: bool) -> tuple[list[Row], int]:
+def _capture(root: Path, drafts: list[Row], dry_run: bool,
+             legacy_ids: dict[str, str] | None = None) -> tuple[list[Row], int]:
     """Compare and insert under the same OS lock. Never refresh a duplicate's baseline."""
+    batch_ids = {draft["id"] for draft in drafts}
+    legacy_ids = legacy_ids or {}
+
     def insert() -> tuple[list[Row], int]:
         rows = _read(root)
         size = len(rows)
@@ -341,6 +362,20 @@ def _capture(root: Path, drafts: list[Row], dry_run: bool) -> tuple[list[Row], i
         links_changed = False
         for draft in drafts:
             key = draft["id"]
+            # Compatibility policy for pre-upgrade standalone pytest ERROR drafts:
+            # only untagged historical records (no summary_status) are ambiguous.
+            # If a standalone ERROR matches such an untagged record that no FAILED
+            # entry in this batch claims, reuse it untouched rather than silently
+            # reclassifying it or creating a duplicate draft. Newly captured FAILED
+            # drafts carry summary_status="FAILED" and are never aliased by ERROR.
+            legacy_key = legacy_ids.get(key)
+            legacy_row = rows.get(legacy_key) if legacy_key else None
+            if (legacy_row is not None
+                    and "summary_status" not in legacy_row
+                    and key not in rows
+                    and legacy_key not in batch_ids):
+                selected[legacy_key] = legacy_row
+                continue
             stored = rows.setdefault(key, draft)
             if draft.get("related_incidents"):
                 previous = stored.get("related_incidents", [])
@@ -362,10 +397,19 @@ def ingest_failure_signals(workspace: Path | str, *, test_output: str = "", sour
                            dry_run: bool = True) -> list[Row]:
     """Preview by default. Link by changed file and span, without inferring trust from prose."""
     drafts = []
-    for signal in parse_test_failures(test_output):
+    legacy_ids: dict[str, str] = {}
+    for signal in _parse_test_failures(test_output, include_legacy=True):
+        legacy_fp = signal.pop("_legacy_fingerprint", None)
+        summary_status = signal.pop("_summary_status", None)
         target = signal["failure_fingerprint"]
-        drafts.append(candidate_draft(signal.pop("source_kind"), _summary(source_id) or target, target,
-                                      scope=[signal["file"]], **signal))
+        src = _summary(source_id) or target
+        extra = {"summary_status": summary_status} if summary_status is not None else {}
+        draft = candidate_draft(signal.pop("source_kind"), src, target,
+                                scope=[signal["file"]], **signal, **extra)
+        if legacy_fp and legacy_fp != target:
+            legacy_src = _summary(source_id) or legacy_fp
+            legacy_ids[draft["id"]] = f"incident-{incident_fingerprint('test_failure', [signal['file']], legacy_fp, legacy_src)}"
+        drafts.append(draft)
     if review_comments is not None:
         for signal in parse_review_comments(review_comments):
             drafts.append(candidate_draft(signal.pop("source_kind"), signal["comment_id"], signal["guidance"],
@@ -380,7 +424,7 @@ def ingest_failure_signals(workspace: Path | str, *, test_output: str = "", sour
             and d["line"] is not None and start <= d["line"] <= end
         })
         drafts.append(correction)
-    return _capture(lk._workspace_root(workspace), drafts, dry_run)[0]
+    return _capture(lk._workspace_root(workspace), drafts, dry_run, legacy_ids=legacy_ids)[0]
 
 
 def read_blob(root: Path, spec: str) -> bytes:
