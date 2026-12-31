@@ -11,6 +11,8 @@ import io
 import re
 import sys
 import tokenize
+from bisect import bisect_right
+from codecs import BOM_UTF8
 from collections import defaultdict
 from functools import cached_property
 from itertools import accumulate
@@ -39,22 +41,41 @@ def validate_declaration(value: object, symbol: str) -> None:
             raise ValueError("Invalid symbol anchor byte range.")
     if value["end_byte"] <= value["start_byte"]:
         raise ValueError("Invalid symbol anchor byte range.")
+    if "start_column" in value or "end_column" in value:
+        for key in ("start_column", "end_column"):
+            if type(value.get(key)) is not int or value[key] < 0:
+                raise ValueError("Invalid symbol anchor byte column.")
 
 
 class _Declarations(ast.NodeVisitor):
-    def __init__(self, data: bytes):
+    def __init__(self, data: bytes, offsets: list[int]):
         self.owner = ""
         self.nodes: dict[str, list[_Declaration]] = defaultdict(list)
         self.imports: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
         self.directives: list[tuple[int, str]] = []
         self.identifiers: dict[str, set[int]] = defaultdict(set)
-        self.offsets = list(accumulate(map(len, data.splitlines(keepends=True)), initial=0))
+        self.offsets = offsets
+        self.data = data
+        self.decorators: list[int] = []
         self.visit(ast.parse(data, type_comments=True))
         for token in tokenize.tokenize(io.BytesIO(data).readline):
-            if token.type == tokenize.NAME:
+            if token.type == tokenize.ENCODING:
+                self.encoding = token.string
+            elif token.string == "@" and not token.line[:token.start[1]].strip():
+                self.decorators.append(token.start[0])
+            elif token.type == tokenize.NAME:
                 self.identifiers[token.string].add(token.start[0])
             elif token.type == tokenize.COMMENT and _DIRECTIVE.match(token.string):
                 self.directives.append((token.start[0], token.string.strip()))
+
+    def byte_column(self, line: int, column: int) -> int:
+        # AST columns count UTF-8 bytes after decoding the source signature
+        # and coding cookie. The public byte span slices the original bytes.
+        if self.encoding == "utf-8":
+            return column + (len(BOM_UTF8) if line == 1 and self.data.startswith(BOM_UTF8) else 0)
+        raw = self.data[self.offsets[line - 1]:self.offsets[line]]
+        prefix = raw.decode(self.encoding).encode("utf-8")[:column].decode("utf-8")
+        return len(prefix.encode(self.encoding))
 
     def visit_FunctionDef(self, node: _Declaration) -> None:
         parent = self.owner
@@ -86,8 +107,13 @@ class _Declarations(ast.NodeVisitor):
             for binding in self.imports.get(".".join(owners[:depth]), ())
             if binding[0] in used or binding[0] == "*" or binding[1] == "__future__"
         ]
-        start = node.decorator_list[0].lineno if node.decorator_list else node.lineno
+        start = node.lineno
+        if node.decorator_list:
+            # For @(\n expr\n) the AST points at expr, not the leading @.
+            start = self.decorators[bisect_right(self.decorators, node.decorator_list[0].lineno) - 1]
         end = node.end_lineno
+        start_column = self.byte_column(start, node.col_offset)
+        end_column = self.byte_column(end, node.end_col_offset)
         directives = [text for line, text in self.directives if start <= line <= end]
         # Independent imports can move freely. Preserve order for rebindings
         # of the same alias, where the final assignment changes its meaning.
@@ -98,8 +124,9 @@ class _Declarations(ast.NodeVisitor):
             "declaration": {
                 "language": "python", "version": _VERSION, "parser": _PARSER,
                 "qualified_name": name, "kind": type(node).__name__,
-                "start_byte": self.offsets[start - 1] + node.col_offset,
-                "end_byte": self.offsets[end - 1] + node.end_col_offset,
+                "start_column": start_column, "end_column": end_column,
+                "start_byte": self.offsets[start - 1] + start_column,
+                "end_byte": self.offsets[end - 1] + end_column,
                 "digest": hashlib.sha256(canonical.encode()).hexdigest(),
             },
         }
@@ -112,9 +139,27 @@ class AnchorSource:
         self._spans: dict[str, dict[str, Any]] = {}
 
     @cached_property
+    def offsets(self) -> list[int]:
+        return list(accumulate(map(len, self.data.splitlines(keepends=True)), initial=0))
+
+    def locate_unchanged(self, anchor: dict[str, Any]) -> None:
+        """A normalized hash hit can still represent a different CRLF checkout."""
+        span = anchor["declaration"]
+        if "start_column" not in span:
+            return
+        start, end = anchor["line"], anchor["end_line"]
+        if end >= len(self.offsets):
+            raise ValueError("Invalid symbol anchor line range.")
+        anchor["declaration"] = {
+            **span,
+            "start_byte": self.offsets[start - 1] + span["start_column"],
+            "end_byte": self.offsets[end - 1] + span["end_column"],
+        }
+
+    @cached_property
     def declarations(self) -> _Declarations | None:
         try:
-            return _Declarations(self.data)
+            return _Declarations(self.data, self.offsets)
         except (SyntaxError, UnicodeError, tokenize.TokenError, RecursionError):
             # Existing non-declaration symbol hints use whole-file validation.
             # A previously resolved declaration must fail closed on parse errors.
@@ -173,5 +218,5 @@ class AnchorSource:
             return str(exc)
         if current["declaration"]["digest"] != previous["digest"]:
             return "Python declaration or import binding changed"
-        anchor.update(current)
+        anchor.update(current, declaration=dict(current["declaration"]), sha256=self.sha256)
         return None

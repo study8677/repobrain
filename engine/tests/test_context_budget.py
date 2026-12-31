@@ -2,6 +2,7 @@
 
 import pytest
 from repobrain_engine.hub.context_evidence import EvidenceSet
+from repobrain_engine.hub.context_index import Checkout
 from repobrain_engine.hub.context_packing import _size
 from repobrain_engine.hub.context_pipeline import query_context
 from repobrain_engine.hub.context_response import Page, pack_task
@@ -139,6 +140,44 @@ def test_later_unit_that_fits_with_policy_is_not_repeated(tmp_path, commit_works
     more = query_context(tmp_path, **opts, cursor=first["continuations"]["evidence"])
     assert [r["path"] for r in more["evidence"]] == ["a.py"]
     assert "evidence" not in more["continuations"]
+
+
+@pytest.mark.parametrize("served", [None, 1])
+def test_final_unit_fits_exactly_without_provisional_cursors(served):
+    states = [{"id": "api", "state": "live"}]
+    items = [{"repo": "api", "path": "a.py", "kind": "source", "text": "x" * 300}]
+    if served is not None:
+        items.append({**items[0], "path": "b.py"})
+    result = EvidenceSet(items)
+    page = Page("test", is_continuation=True, served=served)
+    complete = pack_task(states, result, page=page, budget=2000)
+    assert complete["evidence"] == items[:1] and not complete["continuations"]
+    assert pack_task(states, result, page=page, budget=_size(complete)) == complete
+
+
+def test_policy_only_page_does_not_hash_unreturnable_lazy_hits(tmp_path):
+    checkout = Checkout("api", tmp_path, "head", {"a.py"}, False, {}, False)
+    checkout.matches["a.py"] = ["refund()"] * 300
+    result = EvidenceSet(tail=[(checkout, "a.py", i) for i in range(1, 300, 3)])
+    doc = pack_task(
+        [checkout.metadata()], result, budget=800, page=Page("test"),
+        living_knowledge={"rules": [{"content": "refund " * 500}]},
+    )
+    assert _size(doc) <= 800 and "evidence" in doc["continuations"]
+    assert not doc["evidence"] and not checkout.digests
+
+
+def test_windows_file_hints_respect_guardrail_exclusions(tmp_path, commit_workspace):
+    atomic_write_text(tmp_path / "src/说明.py", "def refund(): pass\n")
+    commit_workspace(tmp_path)
+    record_pitfall(
+        tmp_path, title="refund", symptom="loss", prevention_rule="Check first",
+        forbidden_regex="legacy", scope_glob=["**"], exclude_glob=["src/说明.py"],
+    )
+    for hints in ({"files": [r".\src\说明.py"]}, {"task": r"请看src\说明.py:2 refund"}):
+        doc = query_context(tmp_path, schema="context.v2", **hints)
+        assert [item["path"] for item in doc["evidence"]] == ["src/说明.py"]
+        assert "living_knowledge" not in doc
 
 
 def test_policy_only_page_reports_gap_and_continues(payments):

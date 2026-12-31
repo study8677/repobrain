@@ -680,6 +680,8 @@ def _build_anchor(root: Path, raw: object, sources: dict[str, AnchorSource]) -> 
     previous = data.get("declaration")
     if previous is not None:
         validate_declaration(previous, symbol)
+        if resolved.suffix.lower() not in PYTHON_SUFFIXES:
+            raise ValueError("Python declaration requires a Python source file.")
     span = None
     if symbol and resolved.suffix.lower() in PYTHON_SUFFIXES:
         span = source.resolve(symbol, line, end_line, previous)
@@ -700,7 +702,11 @@ def _build_anchor(root: Path, raw: object, sources: dict[str, AnchorSource]) -> 
         if quote and _squash(quote) not in _squash(region):
             raise ValueError(f"Anchor quote not found in {where}: {quote[:80]!r}")
         if span and quote and _squash(quote) not in _squash(_region(text, span["line"], span["end_line"])):
-            raise ValueError(f"Anchor quote not found in declaration of {symbol!r}.")
+            if previous or line is None:
+                raise ValueError(f"Anchor quote not found in declaration of {symbol!r}.")
+            # An explicit range may cite both a definition and its use. Keep
+            # the entire range under file validation, including the quote.
+            span = None
         if symbol and not span and symbol not in region:
             raise ValueError(f"Anchor symbol {symbol!r} not found in {where}.")
 
@@ -1732,21 +1738,25 @@ def _check_anchor(
     root: Path, anchor: dict[str, Any], index: StagedFiles | None, sources: dict[str, AnchorSource],
 ) -> DriftDetail | None:
     relative = str(anchor["file"])
-    candidate = root / relative
-    if index is None and not is_safe_path(root, candidate.resolve()):
-        raise LivingKnowledgeError(f"Anchor path escapes the workspace: {relative!r}")
     expected = str(anchor["sha256"])
-    if relative not in sources and index is None and not candidate.is_file():
-        return {
-            "file": relative,
-            "reason": "missing",
-            "expected_sha256": expected,
-            "actual_sha256": None,
-            "detail": f"anchor missing: {relative} was deleted or moved",
-        }
     try:
         if relative not in sources:
-            sources[relative] = AnchorSource(index.read(relative) if index else candidate.read_bytes())
+            if index is not None:
+                data = index.read(relative)
+            else:
+                candidate = (root / relative).resolve()
+                if not candidate.is_relative_to(root):
+                    raise LivingKnowledgeError(f"Anchor path escapes the workspace: {relative!r}")
+                if not candidate.is_file():
+                    return {
+                        "file": relative,
+                        "reason": "missing",
+                        "expected_sha256": expected,
+                        "actual_sha256": None,
+                        "detail": f"anchor missing: {relative} was deleted or moved",
+                    }
+                data = candidate.read_bytes()
+            sources[relative] = AnchorSource(data)
         source = sources[relative]
         actual = source.sha256
     except OSError as exc:
@@ -1758,14 +1768,28 @@ def _check_anchor(
             "detail": f"anchor unreadable: {relative} ({exc.__class__.__name__}: {exc})",
         }
     if actual == expected:
+        if "declaration" in anchor:
+            try:
+                source.locate_unchanged(anchor)
+            except ValueError as exc:
+                raise LivingKnowledgeError(f"Anchor {relative}: {exc}") from exc
         return None
     detail = f"anchor changed: {relative} (sha256 {expected[:12]} -> {actual[:12]})"
+    quote, symbol = anchor.get("quote") or "", anchor.get("symbol") or ""
     if "declaration" in anchor:
-        reason = source.check_symbol(anchor)
+        relocated = dict(anchor)
+        reason = source.check_symbol(relocated)
+        if reason is None and quote:
+            region = _region(
+                source.data.decode("utf-8", errors="replace"),
+                relocated["line"], relocated["end_line"],
+            )
+            if _squash(quote) not in _squash(region):
+                reason = "quoted evidence no longer present in declaration"
         if reason is None:
+            anchor.update(relocated)
             return None
         detail += f"; {reason}"
-    quote, symbol = anchor.get("quote") or "", anchor.get("symbol") or ""
     if quote or symbol:
         region = _region(
             source.data.decode("utf-8", errors="replace"),
@@ -3131,7 +3155,7 @@ def query_living_knowledge(
     root = _workspace_root(workspace)
     moment = _utc_now(now)
     warnings: list[str] = []
-    path_list: list[str] = []
+    unique_paths: dict[str, None] = {}
     for index, raw in enumerate(paths or []):
         text = str(raw).strip()
         if len(text) > MAX_GLOB_CHARS and ("*" in text or "?" in text):
@@ -3141,8 +3165,9 @@ def query_living_knowledge(
             _, relative = _resolve_inside(root, raw, what="Query")
         except ValueError:
             relative = text.removeprefix("./").rstrip("/")  # Non-path module names.
-        if relative and relative not in path_list:
-            path_list.append(relative)
+        if relative:
+            unique_paths[relative] = None
+    path_list = list(unique_paths)
     symbol_list = _str_list(list(symbols or []), "symbols", case_insensitive=True)
     query_text = (query or "").strip()
     query_cf = query_text.casefold()

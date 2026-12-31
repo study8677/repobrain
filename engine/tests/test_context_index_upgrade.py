@@ -3,11 +3,14 @@
 import json
 
 import pytest
-
 from repobrain_engine.hub import context_index
 from repobrain_engine.hub.context_pipeline import query_context
 from repobrain_engine.hub.project_pipeline import refresh_project
-from repobrain_engine.hub.storage import atomic_write_json, atomic_write_text, knowledge_root
+from repobrain_engine.hub.storage import (
+    atomic_write_json,
+    atomic_write_text,
+    knowledge_root,
+)
 
 
 @pytest.mark.parametrize("mixed", [False, True])
@@ -275,3 +278,39 @@ def test_bom_context_reader_stays_consistent_with_fact_inputs(tmp_path):
     atomic_write_text(tmp_path / "orders.py", "\ufeffdef load_orders():\n    return requests.get('/orders')\n")
     group = FileGroup("orders", load_module_files(tmp_path, tmp_path))
     assert "def load_orders():" in fact_prompt(tmp_path, group, 0)
+
+
+def test_bom_quote_validates_against_original_input_before_display(tmp_path):
+    import hashlib
+
+    from repobrain_engine.hub.context_knowledge import Match, _current
+    from repobrain_engine.hub.contracts import EvidenceSpan, ModuleClaim
+
+    path = "orders.py"
+    source = "\ufeffdef load_orders(): pass"
+    (tmp_path / path).write_bytes((source + "\r\n").encode())
+    checkout = context_index.Checkout("api", tmp_path, "head", {path}, False, {}, False)
+    span = EvidenceSpan(file=path, start_line=1, end_line=1, excerpt=source)
+    claim = ModuleClaim(claim_id="orders", claim_type="contract", symbol="load_orders",
+                        statement="Call load_orders", evidence=[span])
+    inputs = {path: hashlib.sha256((tmp_path / path).read_bytes()).hexdigest()}
+    assert _current(Match("api", claim, 1), checkout, inputs, {})
+    assert checkout.lines(path) == ["def load_orders(): pass"]
+
+
+def test_source_replacement_during_open_does_not_mix_file_identities(tmp_path, monkeypatch):
+    import os
+
+    source = tmp_path / "orders.py"
+    replacement = tmp_path / "new.py"
+    atomic_write_text(source, "before")
+    atomic_write_text(replacement, "after!")
+    original = os.open
+
+    def replace_before_open(name, flags, *args, **kwargs):
+        if str(source) == name:
+            replacement.replace(source)
+        return original(name, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", replace_before_open)
+    assert context_index.read_source(tmp_path, source.name) is None

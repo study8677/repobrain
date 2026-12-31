@@ -7,12 +7,10 @@ import os
 import re
 from collections.abc import Sequence
 from datetime import datetime
-from functools import cache
 from pathlib import Path
 from typing import Any
 
-import regex
-
+from repobrain_engine.hub._path_hints import _PATH_HINT_RE, _question_path_hints
 from repobrain_engine.hub._utils import redact_secrets
 from repobrain_engine.hub.living_knowledge import (
     DEFAULT_MAX_RULES_CHARS,
@@ -253,23 +251,6 @@ def _match_to_known_modules(
     return list(dict.fromkeys(selected)), missing
 
 
-# Keep combining marks in the spelling supplied by the user, including Indic
-# vowel signs. Capture line references separately so they never become hints.
-_PATH_CHARS = r"\p{L}\p{N}\p{M}\p{So}_\u200c\u200d.-"
-_PATH_HINT_RE = regex.compile(
-    rf"(?<![:/{_PATH_CHARS}])(?P<path>(?:[{_PATH_CHARS}]++/)+[{_PATH_CHARS}]*+)"
-    r"(?::\d+(?:-\d+)?|#L\d+(?:-L?\d+)?)?"
-)
-_CJK_PREFIX = regex.compile(r"^[\p{Han}\p{Hiragana}\p{Katakana}]+")
-_CJK_SUFFIX = regex.compile(
-    r"\.[A-Za-z][A-Za-z0-9]*(?P<prose>[\p{Han}\p{Hiragana}\p{Katakana}][^/.]*)\Z"
-)
-_GENERIC_PATH_ROOTS = frozenset(
-    {"src", "lib", "pkg", "app", "apps", "packages", "engine", "cli", "tests", "test"}
-)
-_MODULE_SUFFIXES = (
-    ".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs", ".java", ".rb"
-)
 _SYMBOL_HINT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
 _QUERY_STOPWORDS = frozenset(
     {
@@ -291,81 +272,6 @@ def _resolve_workspace_from_rb_dir(rb_dir: Path) -> Path:
     if resolved.name == ".repobrain":
         return resolved.parent
     return resolved.parent
-
-
-def _question_path_hints(question: str, workspace: Path | None) -> tuple[list[str], str]:
-    """Extract and sanitize the same spans, probing only ambiguous CJK boundaries."""
-    hints: dict[str, None] = {}
-
-    @cache
-    def root_names() -> set[str]:
-        # When prose and the entire root share a script there is no lexical
-        # boundary. Read the names once instead of probing every possible cut.
-        if workspace is None:
-            return set()
-        try:
-            return {entry.name for entry in workspace.iterdir()}
-        except OSError as exc:
-            logger.debug("ask: unavailable workspace names (%s)", type(exc).__name__)
-            return set()
-
-    @cache
-    def exists(candidate: str) -> bool:
-        if workspace is None or ".." in candidate.split("/"):
-            return False
-        try:
-            # Strict resolution checks existence and containment in one pass.
-            target = (workspace / candidate).resolve(strict=True)
-            return target.is_relative_to(workspace.resolve())
-        except (FileNotFoundError, NotADirectoryError):
-            return False
-        except (OSError, RuntimeError) as exc:
-            logger.debug("ask: unavailable path hint (%s)", type(exc).__name__)
-            return False
-
-    def replace(match: regex.Match) -> str:
-        raw = match["path"]
-        if ".." in raw.split("/") or "//" in raw:
-            return match[0]
-        raw = raw.rstrip(".")
-
-        # A real mixed-script name wins over an inferred prose boundary. Try
-        # each side independently when prose touches both ends of the path.
-        leading = _CJK_PREFIX.match(raw)
-        trailing = _CJK_SUFFIX.search(raw)
-        start = leading.end() if leading else 0
-        if start and raw[start] == "/":
-            first = raw[:start]
-            longest = max((name for name in root_names() if first.endswith(name)), key=len, default=first)
-            start -= len(longest)
-        end = trailing.start("prose") if trailing else len(raw)
-        if (start or trailing) and exists(raw):
-            start, end = 0, len(raw)
-        elif start and trailing:
-            if exists(raw[:end]):
-                start = 0
-            elif exists(raw[start:]):
-                end = len(raw)
-
-        path = re.sub(r"^(?:\./)+", "", raw[start:end]).rstrip("/")
-        if not path or ".." in path.split("/"):
-            return match[0]
-        hints[path] = None
-        useful: list[str] = []
-        for idx, part in enumerate(path.split("/")):
-            if idx == 0 and part.casefold() in _GENERIC_PATH_ROOTS:
-                continue
-            stem = part
-            for suffix in _MODULE_SUFFIXES:
-                if stem.endswith(suffix):
-                    stem = stem[: -len(suffix)]
-                    break
-            if stem and stem not in ("__init__", "index", "main"):
-                useful.append(stem)
-        return raw[:start] + " ".join(useful) + raw[end:]
-
-    sanitized = _PATH_HINT_RE.sub(replace, question)
-    return list(hints), sanitized
 
 
 def _extract_question_paths(question: str, workspace: Path | None = None) -> list[str]:
@@ -448,7 +354,7 @@ def _query_living_knowledge_for_ask(
     question_paths, sanitized_query = _question_path_hints(question, workspace)
     merged_paths: list[str] = []
     for raw in (*(paths or ()), *question_paths):
-        cleaned = str(raw).strip().removeprefix("./").rstrip("/")
+        cleaned = str(raw).strip().replace("\\", "/").removeprefix("./").rstrip("/")
         if cleaned and cleaned not in merged_paths:
             merged_paths.append(cleaned)
 

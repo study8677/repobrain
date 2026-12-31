@@ -17,7 +17,6 @@ from urllib.parse import urlsplit
 
 from repobrain_engine.hub._utils import redact_secrets
 
-
 _EXTS = {
     ".py",
     ".js",
@@ -75,7 +74,7 @@ _CONTRACT_HINT = re.compile(
     r"\b(?:"
     + "|".join(sorted(_CALLS))
     + r"|\w*Mapping|\w*Stub|New\w+Client|APIRouter)\s*\(",
-    re.I,
+    re.IGNORECASE,
 )
 _JS_EXTS = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"}
 _WORD = r"[A-Za-z_]\w*"
@@ -116,7 +115,9 @@ def _literal(tokens: list[str]) -> str:
     return value
 
 
-def _field(tokens: list[str], *keys: str, computed_keys: bool = False) -> str | None:
+def _field(
+    tokens: list[str], *keys: str, computed_keys: bool = False, scalar: bool = False,
+) -> str | None:
     """Inspect outer arguments or a flat options object, never nested payloads.
 
     None means absent. Empty string means dynamic or conflicting.
@@ -169,7 +170,7 @@ def _field(tokens: list[str], *keys: str, computed_keys: bool = False) -> str | 
             return ""
         j = i + 2
         if j < len(tokens) and tokens[j] in ("[", "{"):
-            if computed_keys or tokens[j + 2 : j + 3] not in (["]"], ["}"]):
+            if scalar or computed_keys or tokens[j + 2 : j + 3] not in (["]"], ["}"]):
                 return ""
             j += 1
         if j + 1 < len(tokens) and tokens[j + 1] not in (",", "}", "]"):
@@ -573,11 +574,18 @@ def _event_options(
     A positional payload is never an options object.
     """
     js = ext in _JS_EXTS
-    if ext == ".py" and "*" in body:
+    if ext == ".py":
+        if "*" not in body:
+            # Do not let _field unwrap a positional dictionary as keyword options.
+            return [*body, ","] if body[0] == "{" else body
         spread = ["*", "*"]
-    elif js and "." in body and body[0] == "{":
+    elif js and body[0] == "{":
         last = pairs[start] - (2 if body[-1] == "," else 1)
         if pairs.get(start + 1) != last:
+            return []
+        if body[-1] == ",":
+            body = body[:-1]
+        if "." not in body:
             return body
         start += 1
         spread = [".", ".", "."]
@@ -614,7 +622,7 @@ def _event(
     lower = name.lower()
     role = _EVENTS.get(lower)
     if lower == "send" and re.search(
-        r"producer|kafka|queue|broker|bus|pubsub", receiver, re.I
+        r"producer|kafka|queue|broker|bus|pubsub", receiver, re.IGNORECASE
     ):
         role = "publisher"
     if not role:
@@ -631,7 +639,7 @@ def _event(
         return None
     fields = {}
     for key in EVENT_SCOPE_FIELDS:
-        value = _field(body, key)
+        value = _field(body, key, scalar=True)
         if value is None:
             continue
         if "://" in value:
@@ -687,17 +695,17 @@ def _proto(tokens: list[str], lines: list[int], pairs: dict[int, int]) -> list[d
                     key = service + "/" + tokens[j + 1]
                     if _RPC_PATH.fullmatch(key):
                         records.append(
-                            dict(
-                                kind="rpc",
-                                role="server",
-                                key=key,
-                                line=lines[j],
-                                end=lines[pairs.get(j + 2, j + 2)],
+                            {
+                                "kind": "rpc",
+                                "role": "server",
+                                "key": key,
+                                "line": lines[j],
+                                "end": lines[pairs.get(j + 2, j + 2)],
                                 # Same method names on distinct services must not
                                 # be treated as two outputs of the same handler.
-                                symbol=f"{service}.{tokens[j + 1]}",
-                                declaration=True,
-                            )
+                                "symbol": f"{service}.{tokens[j + 1]}",
+                                "declaration": True,
+                            }
                         )
     return records
 
@@ -776,26 +784,26 @@ def _attach_owners(
             record["end"] = max(record["end"], owner[1])
 
 
-def _assignment_target(
-    tokens: list[str], lines: list[int], eq: int, python_openings: dict[int, int] | None
-) -> str:
-    """Find the bound name before '=' or Go ':=', skipping a Python type hint."""
-    pos = eq - 1
-    if tokens[pos] == ":":
-        pos -= 1
-    elif python_openings is not None:
-        # Only cross lines inside a balanced annotation. Jump over nested
-        # metadata too, including keyword arguments containing their own '='.
-        start = eq
-        while (
-            start > 0
-            and lines[start - 1] == lines[start]
-            and tokens[start - 1] not in (";", "=")
+def _python_assignments(tokens: list[str], lines: list[int], pairs: dict[int, int]) -> dict[int, str]:
+    """Locate simple name assignments, skipping calls, defaults and annotation metadata."""
+    targets = {}
+    start = pos = 0
+    while pos < len(tokens):
+        if pos and (lines[pos] != lines[pos - 1] or tokens[pos - 1] == ";"):
+            start = pos
+        if tokens[pos] == ":" and keyword.iskeyword(tokens[start]):
+            start = pos + 1  # A one-line function body or conditional suite.
+        if (
+            tokens[pos] == "=" and pos > start and tokens[pos + 1 : pos + 2] != ["="]
+            and tokens[start].isidentifier() and not keyword.iskeyword(tokens[start])
         ):
-            start = python_openings.get(start - 1, start - 1)
-        if start < eq and tokens[start + 1] == ":" and not keyword.iskeyword(tokens[start]):
-            pos = start
-    return tokens[pos] if pos >= 0 and tokens[pos].isidentifier() else ""
+            end = start + 1
+            while end + 1 < pos and tokens[end] == "." and tokens[end + 1].isidentifier():
+                end += 2
+            if pos == end or tokens[end] == ":":
+                targets[pos] = "".join(tokens[start:end])
+        pos = pairs.get(pos, pos) + 1
+    return targets
 
 
 def extract_relations(path: str, text: str) -> list[dict]:
@@ -818,7 +826,17 @@ def extract_relations(path: str, text: str) -> list[dict]:
     js_bodies = []  # Active token ranges, innermost registration last.
     js_handlers = []  # Each group starts with its route, followed by calls in its body.
     stubs = {}
-    python_openings = None
+    python_targets = None
+
+    def assignment_target(eq: int) -> str:
+        nonlocal python_targets
+        if ext == ".py":
+            if python_targets is None:
+                python_targets = _python_assignments(tokens, lines, pairs)
+            return python_targets.get(eq, "")
+        pos = eq - 2 if tokens[eq - 1] == ":" else eq - 1
+        return tokens[pos] if pos >= 0 and tokens[pos].isidentifier() else ""
+
     owners = None
     prefixes = {}
     class_prefix, class_end = "", -1
@@ -827,7 +845,7 @@ def extract_relations(path: str, text: str) -> list[dict]:
         wrappers = _fetch_wrappers(tokens, lines, pairs)
     for i, name in enumerate(tokens):
         if stubs and name == "=" and i:
-            target = _assignment_target(tokens, lines, i, python_openings)
+            target = assignment_target(i)
             stubs.pop((owners.get(lines[i]), target), None)
         if i + 1 not in pairs or tokens[i + 1] != "(" or not name.isidentifier():
             continue
@@ -837,16 +855,18 @@ def extract_relations(path: str, text: str) -> list[dict]:
         close = pairs[i + 1]
         service = _stub_service(name, receiver)
         if service and root >= 2 and tokens[root - 1] == "=":
-            if ext == ".py" and python_openings is None:
-                python_openings = {end: start for start, end in pairs.items()}
-            target = _assignment_target(tokens, lines, root - 1, python_openings)
+            target = assignment_target(root - 1)
             if target:
                 if owners is None:
                     owners = _functions(text, ext == ".py", tokens, lines, pairs)
                 stubs[owners.get(lines[i]), target] = service
-        rpc_stub = (
-            stubs.get((owners.get(lines[i]), receiver)) if owners is not None else None
-        )
+        rpc_stub = None
+        if stubs and receiver:
+            start = root
+            if ext == ".py":
+                while start >= 2 and tokens[start - 1] == "." and tokens[start - 2].isidentifier():
+                    start -= 2
+            rpc_stub = stubs.get((owners.get(lines[i]), "".join(tokens[start:i - 1])))
         if name in _PREFIX_FIELDS and root >= 2 and tokens[root - 1] == "=":
             key = _PREFIX_FIELDS[name]
             fields = _without_empty_prefix(
@@ -914,7 +934,7 @@ def extract_relations(path: str, text: str) -> list[dict]:
                 scope = ", ".join(f"{k}={v}" for k, v in fields.items() if v)
         if redact_secrets(key) != key or redact_secrets(scope) != scope:
             continue
-        record = dict(kind=kind, role=role, key=key, line=lines[i], end=lines[close])
+        record = {"kind": kind, "role": role, "key": key, "line": lines[i], "end": lines[close]}
         record.update(fields)
         records.append(record)
         if decorated:
@@ -942,7 +962,7 @@ def extract_relations(path: str, text: str) -> list[dict]:
                     # Neither inline nor unresolved routes belong to the setup function.
                     continue
                 record["symbol"] = symbol
-            elif "{" in args[1]:
+            elif "{" in args[1] and not (kind == "event" and ext == ".py"):
                 record["end"] = lines[i + 2]
                 inline.append((lines[i], lines[close]))
             elif len(args[1]) == 1 and args[1][0].isidentifier():

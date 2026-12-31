@@ -115,7 +115,7 @@ def _terms(task: str, anchors: list[str], *, bounded_task: bool = False) -> list
 
 def _normalized_file_path(value: str) -> str:
     path = value.split(":", 1)[1] if ":" in value else value
-    path = path.strip()
+    path = path.strip().replace("\\", "/")
     while path.startswith("./"):
         path = path[2:].strip()
     if not path:

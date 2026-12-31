@@ -33,6 +33,8 @@ def _source(workspace: Path, name: str) -> None:
     ("src/core.py的实现", "src/core.py"),
     ("src/説明.pyの役割は？", "src/説明.py"),
     ("请看./src/说明.py#L2-L3的实现", "src/说明.py"),
+    (r"请看.\src\说明.py#L2-L3的实现", "src/说明.py"),
+    (r"src\हिंदी.py:2-3", "src/हिंदी.py"),
 ])
 def test_question_preserves_exact_spelling(tmp_path: Path, question: str, expected: str) -> None:
     _source(tmp_path, expected)
@@ -45,6 +47,7 @@ def test_question_preserves_exact_spelling(tmp_path: Path, question: str, expect
     ("中文src/core.py的实现", "中文src/core.py"),
     ("请看src/core.py版本", "src/core.py版本"),
     ("请看src/core.py", "请看src/core.py"),
+    ("请看中文src/core.py的实现", "中文src/core.py"),
 ])
 def test_existing_mixed_script_names_take_priority(tmp_path: Path, question, expected) -> None:
     _source(tmp_path, "src/core.py")
@@ -77,6 +80,17 @@ def test_intentional_directories_and_unavailable_paths() -> None:
     assert ask_context._extract_question_paths(
         "https://host/说明.py ../src/file.py /etc/passwd src/../other.py src/.. ./"
     ) == []
+    assert ask_context._extract_question_paths(
+        r"C:\work\src\file.py \\host\share\file.py src\..\file.py src//file.py src\\file.py"
+    ) == []
+
+
+def test_windows_paths_and_posix_paths_are_the_same_hint(tmp_path: Path) -> None:
+    question = r"请看src\说明.py:45 和 src/说明.py#L20"
+    assert ask_context._question_path_hints(question, tmp_path) == (
+        ["src/说明.py"], "请看说明 和 说明",
+    )
+    assert ask_context._extract_question_symbols(question) == []
 
 
 def test_ambiguous_path_probed_once_even_when_repeated(

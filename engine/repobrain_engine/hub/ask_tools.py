@@ -22,10 +22,15 @@ import subprocess
 import threading
 from collections.abc import Callable
 from pathlib import Path
-from stat import S_ISREG
 
 from repobrain_engine.hub._constants import SKIP_DIRS
-from repobrain_engine.hub._utils import is_safe_path, run_git, should_skip_dir
+from repobrain_engine.hub._utils import (
+    is_safe_path,
+    linked_directory,
+    read_source_bytes,
+    run_git,
+    should_skip_dir,
+)
 from repobrain_engine.hub.retrieval_graph import wrap_retrieval_tools
 from repobrain_engine.hub.storage import knowledge_root
 
@@ -61,7 +66,7 @@ def _is_git_ere_compatible(pattern: str) -> bool:
 def _compile_file_pattern(pattern: str) -> Callable[[str], bool]:
     """Match POSIX workspace paths without backtracking or expanding brace products."""
     negate = pattern.startswith("!")
-    pattern = pattern.removeprefix("!")
+    pattern = pattern.removeprefix("!").replace("\\", "/")
     basename = "/" not in pattern
     tokens = [
         "*" if match["star"] else match[0]
@@ -83,21 +88,26 @@ def _compile_file_pattern(pattern: str) -> Callable[[str], bool]:
         groups: list[tuple[set[int], set[int]]] = []
         for token in tokens:
             if balanced and token == "{":
-                groups.append((offsets.copy(), set()))
+                groups.append((offsets, set()))
             elif groups and token == ",":
                 start, ends = groups[-1]
                 ends.update(offsets)
-                offsets = start.copy()
+                offsets = start
             elif groups and token == "}":
-                offsets.update(groups.pop()[1])
+                ends = groups.pop()[1]
+                if ends:
+                    offsets = offsets | ends
             elif not offsets:
                 if not groups:
                     return negate
             elif token == "**/":
-                offsets.update(i + 1 for i in range(min(offsets), end) if target[i] == "/")
+                offsets = offsets.union(i + 1 for i in range(min(offsets), end) if target[i] == "/")
             elif token == "**":
                 offsets = set(range(min(offsets), end + 1))
             elif token == "*":
+                # Preserve the shared starting offsets of nested brace groups.
+                if groups:
+                    offsets = offsets.copy()
                 for i in range(min(offsets), end):
                     if i in offsets and target[i] != "/":
                         offsets.add(i + 1)
@@ -120,16 +130,6 @@ def _native_file_pattern(pattern: str) -> bool:
         and not {".", ".."}.intersection(pattern.split("/"))
         and pattern.count("*") <= 3 and re.fullmatch(r"[\w./*-]+", pattern) is not None
     )
-
-
-def _normalize_match_line(raw_line: str) -> str:
-    clean = raw_line.rstrip("\r\n").removeprefix("./").removeprefix(".\\")
-    if not clean:
-        return ""
-    head, sep, tail = clean.partition(":")
-    if sep and "\\" in head:
-        return f"{head.replace(chr(92), '/')}:{tail}"
-    return clean
 
 
 def _stream_search_command(
@@ -180,21 +180,30 @@ def _stream_search_command(
     try:
         assert proc.stdout is not None
         for raw_line in proc.stdout:
-            clean = _normalize_match_line(raw_line)
-            if accepts:
-                path = re.split(r":\d+:", clean, maxsplit=1)[0]
-                if path != previous_path:
-                    previous_path = path
-                    accepted = accepts(path)
-                if not accepted:
-                    continue
-            if clean:
-                matches.append(clean)
-                if len(matches) >= limit:
-                    stopped_early = True
-                    break
+            # Both commands delimit the filename with NUL. Git also uses NUL
+            # after the line number. Colons and quotes can belong to a path.
+            path, sep, rest = raw_line.rstrip("\r\n").partition("\0")
+            if not sep:
+                continue
+            path = path.replace(os.sep, "/").removeprefix("./")
+            if path != previous_path:
+                previous_path = path
+                accepted = not accepts or accepts(path)
+                if accepted and os.name == "nt":
+                    # Native walkers can treat junctions as ordinary directories.
+                    accepted = is_safe_path(cwd, cwd / path)
+            if not accepted:
+                continue
+            matches.append(path + ":" + rest.replace("\0", ":", 1))
+            if len(matches) >= limit:
+                stopped_early = True
+                break
+        if not stopped_early:
+            # EOF can precede process exit. Leave the timeout active until
+            # wait returns so a successful search isn't killed in that window.
+            proc.wait()
     except OSError:
-        pass
+        return None
     finally:
         timer.cancel()
         if proc.stdout is not None:
@@ -226,6 +235,9 @@ def _search_with_rg(ws: Path, query: str, file_pattern: str) -> list[str] | None
         return None
     base_cmd = [
         "rg",
+        "--no-config",
+        "--null",
+        "--with-filename",
         "--no-heading",
         "--line-number",
         "--color=never",
@@ -292,7 +304,7 @@ def _search_with_git_grep(ws: Path, query: str, file_pattern: str) -> list[str] 
         pathspecs = ["--", ".", *exclusions]
 
     cmd = [
-        "git", "-c", "core.quotePath=false", "grep", "-n", "-I", "-i",
+        "git", "grep", "-H", "-z", "-n", "-I", "-i", "--no-color", "--no-textconv",
         "--no-index", "--no-exclude-standard", mode_flag, "-e", query, *pathspecs,
     ]
     outcome = _stream_search_command(cmd, cwd=ws, file_pattern=file_pattern)
@@ -340,9 +352,12 @@ def create_ask_tools(workspace: Path) -> dict[str, Callable]:
         """
         if not query:
             return "Error: query must not be empty."
+        if "\0" in query or "\0" in file_pattern:
+            return "Error: query and file_pattern must not contain NUL."
         if len(file_pattern) > _MAX_FILE_PATTERN_CHARS:
             return f"Error: file_pattern exceeds {_MAX_FILE_PATTERN_CHARS} characters."
 
+        file_pattern = file_pattern.replace("\\", "/")
         matches = _search_with_rg(ws, query, file_pattern)
         if matches is None:
             matches = _search_with_git_grep(ws, query, file_pattern)
@@ -357,7 +372,7 @@ def create_ask_tools(workspace: Path) -> dict[str, Callable]:
             for dirpath_str, dirnames, filenames in os.walk(ws, followlinks=False):
                 directory = Path(dirpath_str)
                 dirnames[:] = [
-                    d for d in dirnames if not should_skip_dir(d) and not (directory / d).is_symlink()
+                    d for d in dirnames if not should_skip_dir(d) and not linked_directory(directory / d)
                 ]
                 for fname in filenames:
                     fpath = directory / fname
@@ -365,19 +380,10 @@ def create_ask_tools(workspace: Path) -> dict[str, Callable]:
                     if accepts and not accepts(rel):
                         continue
                     try:
-                        if fpath.is_symlink():
+                        data = read_source_bytes(ws, fpath, _MAX_SEARCH_FILE_BYTES)
+                        if data is None:
                             continue
-                        target = fpath.resolve(strict=True)
-                        if not target.is_relative_to(ws):
-                            continue
-                        info = target.stat()
-                        if not S_ISREG(info.st_mode) or info.st_size > _MAX_SEARCH_FILE_BYTES:
-                            continue
-                        with target.open("rb") as fh:
-                            head = fh.read(2048)
-                            if b"\x00" in head:
-                                continue
-                            text = (head + fh.read()).decode("utf-8", errors="replace")
+                        text = data.decode("utf-8", errors="replace")
                     except (OSError, RuntimeError):
                         continue
                     for lineno, line in enumerate(text.splitlines(), 1):

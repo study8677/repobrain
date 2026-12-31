@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import subprocess
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
@@ -81,6 +82,34 @@ def is_safe_path(workspace: Path, target: Path) -> bool:
 def should_skip_dir(name: str) -> bool:
     """Return True if a directory name matches the global skip list."""
     return name in SKIP_DIRS or name.endswith(".egg-info")
+
+
+def linked_directory(path: Path) -> bool:
+    """Also prune Windows junctions on Python versions without Path.is_junction."""
+    if os.name != "nt":
+        return path.is_symlink()
+    return bool(path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def read_source_bytes(root: Path, path: Path, limit: int) -> bytes | None:
+    """Read a bounded regular file, rejecting links and replacements during open."""
+    def open_file(name: str, flags: int) -> int:
+        return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+        return None
+    target = path.resolve(strict=True)
+    if not target.is_relative_to(root) and not target.is_relative_to(root.resolve()):
+        return None
+    with open(target, "rb", opener=open_file) as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            return None
+        head = stream.read(min(info.st_size + 1, 2048))
+        if b"\0" in head:
+            return None
+        data = head + stream.read(info.st_size + 1 - len(head))
+    return data if len(data) == info.st_size and b"\0" not in data else None
 
 
 _refresh_inputs: ContextVar[frozenset[Path] | None] = ContextVar("rb_refresh_inputs", default=None)

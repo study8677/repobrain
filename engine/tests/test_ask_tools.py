@@ -1,4 +1,5 @@
 """Tests for hub.ask_tools — code exploration tools for the ask swarm."""
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -81,6 +82,8 @@ def search_paths(request, monkeypatch: pytest.MonkeyPatch):
     ("/a.ts", set()),
     ("src/**", {"src/a.ts", "src/ui/b.tsx", "src/ui/c.ts", "src/说明.py"}),
     ("src/**/*.{ts,tsx}", {"src/a.ts", "src/ui/b.tsx", "src/ui/c.ts"}),
+    (r"src\**\*.{ts,tsx}", {"src/a.ts", "src/ui/b.tsx", "src/ui/c.ts"}),
+    (r".\src\*.ts", {"src/a.ts"}),
     ("*.{py,tsx}", {"src/说明.py", "src/ui/b.tsx"}),
     ("{src,lib/src}/?.ts", {"src/a.ts", "lib/src/d.ts"}),
     ("src/*.[!p]*", {"src/a.ts"}),
@@ -104,6 +107,13 @@ def test_search_filters_before_result_limit(tmp_path: Path, search_paths) -> Non
     (tmp_path / "a.txt").write_text("needle\n" * 60, encoding="utf-8")
     (tmp_path / "z.py").write_text("needle\n", encoding="utf-8")
     assert search_paths(tmp_path, "*.{py,ts}") == {"z.py"}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows filenames cannot contain double quotes")
+def test_search_delimits_filename_before_filtering(tmp_path: Path, search_paths) -> None:
+    filename = 'source"v2.py'
+    (tmp_path / filename).write_bytes(b"needle:1: text\r\n")
+    assert search_paths(tmp_path, "*.{ts,py}") == {filename}
 
 
 @pytest.mark.parametrize("count", [12, 24])

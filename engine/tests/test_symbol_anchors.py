@@ -115,13 +115,65 @@ def test_hash_fast_path_and_one_parse_per_snapshot(tmp_path, monkeypatch):
     monkeypatch.setattr(living_anchors.ast, "parse", counted)
     path = tmp_path / "pay.py"
     path.write_bytes(SOURCE.replace("\n", "\r\n").encode())
-    assert lk.query_living_knowledge(tmp_path)["pitfalls"][0]["is_fresh"]
+    pitfall = lk.query_living_knowledge(tmp_path)["pitfalls"][0]
+    assert pitfall["is_fresh"]
+    span = pitfall["anchors"][0]["declaration"]
+    expected = SOURCE[SOURCE.index("@audit"):].rstrip().replace("\n", "\r\n").encode()
+    assert path.read_bytes()[span["start_byte"]:span["end_byte"]] == expected
     assert not calls
     atomic_write_text(path, "# moved\n" + SOURCE)
     result = lk.query_living_knowledge(tmp_path)
     assert result["pitfalls"][0]["is_fresh"]
     assert len(result["decisions"][0]["drift"]) == 1  # file anchor only
     assert calls == [path.read_bytes()]
+
+
+@pytest.mark.parametrize(("prefix", "declaration"), [
+    (b"\xef\xbb\xbf", "def refund(): return '金额'".encode()),
+    (b"\xef\xbb\xbf", b"@(\n    audit\n)\ndef refund(): return 1"),
+    (b"# coding: latin-1\n", b"def refund(): return '\xe9'"),
+])
+def test_symbol_spans_slice_original_source_bytes(tmp_path, prefix, declaration):
+    path = tmp_path / "pay.py"
+    original = prefix + declaration + b"\n"
+    path.write_bytes(original.replace(b"\n", b"\r\n"))
+    lk.record_decision(tmp_path, decision="Round", rationale="Precision",
+                       anchors=[{"file": "pay.py", "symbol": "refund"}])
+    path.write_bytes(original)
+    view, = lk.load_decisions(tmp_path)
+    anchor, = view["anchors"]
+    span = anchor["declaration"]
+    assert view["is_fresh"]
+    assert original[span["start_byte"]:span["end_byte"]] == declaration
+
+
+def test_rechecking_relocated_view_returns_to_original_lines(tmp_path):
+    recorded = _record(tmp_path)
+    atomic_write_text(tmp_path / "pay.py", "# moved\n" + SOURCE)
+    moved = lk.verify_record_freshness(tmp_path, recorded)
+    atomic_write_text(tmp_path / "pay.py", SOURCE)
+    restored = lk.verify_record_freshness(tmp_path, moved)
+    assert restored["is_fresh"] and restored["anchors"] == recorded["anchors"]
+
+
+def test_explicit_quote_outside_definition_keeps_full_file_validation(tmp_path):
+    source = "class Request: pass\nctx = register(Request)\n"
+    record = _record(tmp_path, source, {
+        "file": "pay.py", "line": 1, "end_line": 2, "symbol": "Request", "quote": "register(Request)",
+    })
+    anchor, = record["anchors"]
+    assert "declaration" not in anchor and anchor["end_line"] == 2
+    atomic_write_text(tmp_path / "pay.py", source.replace("register", "reset"))
+    assert lk.load_pitfalls(tmp_path)[0]["is_drifted"]
+
+
+def test_relocated_symbol_must_still_contain_explicit_quote(tmp_path):
+    source = "def refund():\n    # round once\n    return 1\n"
+    _record(tmp_path, source, {"file": "pay.py", "symbol": "refund", "quote": "round once"})
+    atomic_write_text(tmp_path / "pay.py", "# moved\n" + source)
+    assert lk.load_pitfalls(tmp_path)[0]["is_fresh"]
+    atomic_write_text(tmp_path / "pay.py", source.replace("round once", "round twice"))
+    assert lk.load_pitfalls(tmp_path)[0]["is_drifted"]
 
 
 def test_index_snapshot_independent_of_dirty_tree(tmp_path, commit_workspace):
