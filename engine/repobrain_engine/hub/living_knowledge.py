@@ -253,23 +253,23 @@ def _iso(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).isoformat()
 
 
-def expiry_cutoff(expires_at: str) -> datetime:
-    """Return the first UTC instant at which ``expires_at`` counts as expired.
+def _expiry_utc(moment: datetime) -> datetime:
+    if moment.tzinfo is None:
+        raise ValueError("Invalid expires_at: datetimes must include a timezone ('Z' or '+HH:MM').")
+    try:
+        return moment.astimezone(timezone.utc)
+    except OverflowError:
+        raise ValueError("Invalid expires_at: UTC instant is out of range.") from None
 
-    ``YYYY-MM-DD`` stays valid through the end of that UTC day, so the cutoff is
-    the next day's midnight.  Datetimes must include a timezone (``Z`` or an
-    offset) and expire at that instant.
 
-    Raises:
-        ValueError: If the value is not a supported ISO-8601 date/datetime.
-    """
+def _parse_expiry(expires_at: str) -> date | datetime:
+    """Keep inclusive calendar days distinct from exact UTC instants."""
     text = str(expires_at).strip()
     if _DATE_ONLY_RE.fullmatch(text):
         try:
-            day = date.fromisoformat(text)
+            return date.fromisoformat(text)
         except ValueError:
             raise ValueError(f"Invalid expires_at {text!r}: not a real calendar date.") from None
-        return datetime.combine(day + timedelta(days=1), time(), tzinfo=timezone.utc)
     raw = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
     try:
         moment = datetime.fromisoformat(raw)
@@ -278,11 +278,17 @@ def expiry_cutoff(expires_at: str) -> datetime:
             f"Invalid expires_at {text!r}: expected 'YYYY-MM-DD' or an ISO-8601 "
             "datetime with timezone such as '2026-12-31T00:00:00Z'."
         ) from None
-    if moment.tzinfo is None:
-        raise ValueError(
-            f"Invalid expires_at {text!r}: datetimes must include a timezone ('Z' or '+HH:MM')."
-        )
-    return moment.astimezone(timezone.utc)
+    return _expiry_utc(moment)
+
+
+def expiry_cutoff(expires_at: str) -> datetime | None:
+    """First expired UTC instant, or None if midnight after the day is unrepresentable."""
+    expiry = _parse_expiry(expires_at)
+    if isinstance(expiry, datetime):
+        return expiry
+    if expiry == date.max:
+        return None
+    return datetime.combine(expiry + timedelta(days=1), time(), tzinfo=timezone.utc)
 
 
 def normalize_expires_at(value: object) -> str | None:
@@ -294,9 +300,7 @@ def normalize_expires_at(value: object) -> str | None:
     if value is None:
         return None
     if isinstance(value, datetime):
-        if value.tzinfo is None:
-            raise ValueError("expires_at datetimes must be timezone-aware.")
-        return _iso(value)
+        return _expiry_utc(value).isoformat()
     if isinstance(value, date):
         return value.isoformat()
     if not isinstance(value, str):
@@ -304,8 +308,7 @@ def normalize_expires_at(value: object) -> str | None:
     text = value.strip()
     if not text:
         return None
-    cutoff = expiry_cutoff(text)
-    return text if _DATE_ONLY_RE.fullmatch(text) else _iso(cutoff)
+    return _parse_expiry(text).isoformat()
 
 
 # ---------------------------------------------------------------------------
@@ -320,19 +323,25 @@ def _safe_control_path(root: Path, *parts: str, directory: bool = False) -> Path
     if not path.is_relative_to(control) or ".." in path.parts:
         raise LivingKnowledgeError(f"Invalid control path: {path}")
     current = root
+    existing_dir = root
     for part in path.relative_to(root).parts:
         current /= part
         try:
-            mode = current.lstat().st_mode
+            info = current.lstat()
         except FileNotFoundError:
             break
-        if stat.S_ISLNK(mode) or (hasattr(current, "is_junction") and current.is_junction()):
+        mode = info.st_mode
+        if stat.S_ISLNK(mode) or (os.name == "nt" and info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT):
             raise LivingKnowledgeError(f"Refusing symlink at {current}")
-        if (current != path or directory) and not stat.S_ISDIR(mode):
-            raise LivingKnowledgeError(f"Expected a directory at {current}")
-        if current == path and not directory and not stat.S_ISREG(mode):
+        if current != path or directory:
+            if not stat.S_ISDIR(mode):
+                raise LivingKnowledgeError(f"Expected a directory at {current}")
+            existing_dir = current
+        elif not stat.S_ISREG(mode):
             raise LivingKnowledgeError(f"Expected a regular file at {path}")
-    if not is_safe_path(root, path):
+    # Resolve only existing directories. Windows realpath can retain a different
+    # drive prefix if the lock file appears between its final-path lookups.
+    if not is_safe_path(root, existing_dir):
         raise LivingKnowledgeError(f"Control path escapes the workspace: {path}")
     return path
 
@@ -461,7 +470,8 @@ def _region(text: str, line: int | None, end_line: int | None) -> str:
 # Normalisation helpers
 # ---------------------------------------------------------------------------
 
-_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_MAX_ID_LENGTH = 128
+_ID_RE = re.compile(rf"[A-Za-z0-9][A-Za-z0-9._-]{{0,{_MAX_ID_LENGTH - 1}}}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _ANCHOR_STRING_RE = re.compile(r"^(?P<file>.+?)(?::(?P<line>\d+)(?:-(?P<end>\d+))?)?$")
 _TEST_ONLY_ANCHORS = "Test-only anchors are excluded. Supply at least one production source file."
@@ -508,7 +518,7 @@ def _str_list(values: object, field: str, *, case_insensitive: bool = False) -> 
 def _validate_id(value: str, field: str) -> str:
     if not isinstance(value, str) or not _ID_RE.fullmatch(value):
         raise ValueError(
-            f"{field} {value!r} is invalid: use 1-128 characters of letters, digits, '.', '_' or '-'."
+            f"{field} {value!r} is invalid: use 1-{_MAX_ID_LENGTH} characters of letters, digits, '.', '_' or '-'."
         )
     return value
 
@@ -517,6 +527,15 @@ def _derive_id(prefix: str, title: str, body: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", title.casefold()).strip("-")[:48].strip("-")
     digest = hashlib.sha256(f"{title}\n{body}".encode()).hexdigest()[:8]
     return f"{slug}-{digest}" if slug else f"{prefix}-{digest}"
+
+
+def _guardrail_id(pitfall_id: str) -> str:
+    """Preserve existing IDs that fit and distinguish long IDs sharing a prefix."""
+    rule_id = f"guardrail-{pitfall_id}"
+    if len(rule_id) > _MAX_ID_LENGTH:
+        suffix = "-" + hashlib.sha256(pitfall_id.encode()).hexdigest()[:16]
+        rule_id = rule_id[:_MAX_ID_LENGTH - len(suffix)] + suffix
+    return _validate_id(rule_id, "guardrail id")
 
 
 def _redact(value: str) -> str:
@@ -1150,7 +1169,7 @@ def _build_guardrail(
     elif not calls:
         return None
     matcher = "ast_call" if calls else "regex"
-    guardrail_id = f"guardrail-{record['id']}"
+    guardrail_id = _guardrail_id(record["id"])
     return {
         "id": guardrail_id,
         "pitfall_id": record["id"],
@@ -1456,10 +1475,28 @@ def _invalid_constant(value: str) -> None:
     raise ValueError(f"Invalid JSON constant {value}.")
 
 
+def _repair_legacy_guardrail_id(rule: object) -> bool:
+    """Upgrade only the exact overlong ID produced by earlier pitfall writers."""
+    if not isinstance(rule, dict) or rule.get("source") not in ("explicit", "derived"):
+        return False
+    pid = rule.get("pitfall_id")
+    if not isinstance(pid, str) or not _ID_RE.fullmatch(pid):
+        return False
+    old = f"guardrail-{pid}"
+    if len(old) <= _MAX_ID_LENGTH or rule.get("id") != old:
+        return False
+    rule["id"] = _guardrail_id(pid)
+    snippet = rule.get("ci_check_snippet")
+    if isinstance(snippet, str):
+        rule["ci_check_snippet"] = snippet.replace(old, rule["id"], 1)
+    return True
+
+
 def _read_store(
     root: Path, filename: str, *, diagnose: bool = False, staged: bool = False, report_unsupported: bool = False,
+    proposed: str | None = None,
 ) -> _Store:
-    """Use the same validation for strict reads, migration and per-line diagnostics."""
+    """Validate disk or proposed content. Only disk reads can repair legacy IDs."""
     store = _Store(control_root(root) / filename)
     seen: set[str] = set()
 
@@ -1481,7 +1518,10 @@ def _read_store(
 
     try:
         store.present = True
-        data = _read_control_bytes(_safe_control_path(root, filename))
+        if proposed is None:
+            data = _read_control_bytes(_safe_control_path(root, filename))
+        else:
+            data = proposed.encode("utf-8")
     except FileNotFoundError:
         store.present = False
         return store
@@ -1512,6 +1552,8 @@ def _read_store(
                 break
             where = f"{store.path}#guardrails[{index}]"
             try:
+                if proposed is None and _repair_legacy_guardrail_id(item):
+                    store.upgrades[1] = {**payload, "schema_version": SCHEMA_VERSION}
                 add(_validate_stored_guardrail(item, where, report_unsupported=report_unsupported), where)
             except (ValueError, OverflowError, RecursionError) as exc:
                 issue(exc)
@@ -1528,12 +1570,16 @@ def _read_store(
             if not isinstance(payload, dict):
                 raise LivingKnowledgeError(f"{where}: record must be a JSON object.")
             version = _schema(store, payload, where)
+            repaired = False
             if filename == PITFALLS_FILENAME:
+                rule = payload.get("guardrail")
+                if proposed is None and isinstance(rule, dict) and rule.get("pitfall_id") == payload.get("id"):
+                    repaired = _repair_legacy_guardrail_id(rule)
                 record = _validate_pitfall(None if staged else root, payload, where)
             else:
                 record = _validate_decision(root, payload, where)
             add(record, where)
-            if version < SCHEMA_VERSION:
+            if version < SCHEMA_VERSION or repaired:
                 upgraded = {**payload, "schema_version": SCHEMA_VERSION,
                             "recurrence_count": record["recurrence_count"]}
                 if filename == PITFALLS_FILENAME:
@@ -1584,7 +1630,7 @@ def migrate_living_knowledge(workspace: Path | str, *, dry_run: bool = False) ->
         store.path.name: {
             "lines": list(store.upgrades) if store.path.name != GUARDRAILS_FILENAME else [],
             "envelope": store.path.name == GUARDRAILS_FILENAME,
-            "from_version": 1,
+            "from_version": min(store.versions),
             "to_version": SCHEMA_VERSION,
         }
         for store, _ in pending
@@ -1625,10 +1671,12 @@ def _save_records(root: Path, store: _Store, *, dry_run: bool = False) -> None:
         store.path.name,
     )
     if guardrails:
+        _read_store(root, PITFALLS_FILENAME, proposed=content)
         ordered = _merged_guardrails(store.records, guardrails.records)
         envelope = _checked_content(json.dumps(
             {"schema_version": SCHEMA_VERSION, "guardrails": ordered}, ensure_ascii=False, indent=2,
         ) + "\n", GUARDRAILS_FILENAME)
+        _read_store(root, GUARDRAILS_FILENAME, proposed=envelope)
     affected = [store, guardrails] if guardrails else [store]
     if dry_run:
         if any(item.upgrades for item in affected):
@@ -1776,7 +1824,10 @@ def verify_record_freshness(
     if base_status == "needs_review":
         reasons.append("marked needs_review in the store")
     expires_at = record.get("expires_at")
-    is_expired = base_status == "expired" or bool(expires_at and moment >= expiry_cutoff(expires_at))
+    is_expired = base_status == "expired"
+    if expires_at and not is_expired:
+        expiry = _parse_expiry(expires_at)
+        is_expired = moment >= expiry if isinstance(expiry, datetime) else moment.date() > expiry
     is_drifted = bool(reasons)
     if is_expired:
         status = "expired"
@@ -2032,7 +2083,7 @@ def diagnose_living_knowledge(
     for store in stores:
         files[store.path.name] = {
             "present": store.present, "schema_versions": sorted(store.versions),
-            "migration_needed": 1 in store.versions, "valid_records": len(store.records),
+            "migration_needed": bool(store.upgrades), "valid_records": len(store.records),
             "errors": store.errors, "errors_truncated": store.errors_truncated,
         }
     files[RULES_FILENAME]["nonempty"] = bool(legacy.get(RULES_FILENAME))
@@ -2044,7 +2095,7 @@ def diagnose_living_knowledge(
         "legacy_only": [_redact(d["id"]) for d in legacy_only],
         "structured_only": [_redact(d["id"]) for d in decisions.records if d["id"] not in matched],
     }
-    migration_needed = any(1 in store.versions for store in stores)
+    migration_needed = any(store.upgrades for store in stores)
     errors = any(info["errors"] for info in files.values())
     warning = (advisories or freshness["expired"] or freshness["needs_review"] or anchor_issues
                or migration_needed or truncated or clock_skew or low_confidence or decayed or duplicates

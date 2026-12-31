@@ -116,7 +116,7 @@ def _format_tool_error(tool_name: str, exc: Exception) -> str:
     message = _redact_secrets(str(exc) or exc.__class__.__name__)
     log_path = _log_mcp_event(f"{tool_name} failed: {exc.__class__.__name__}: {message}")
 
-    if "No LLM configured" in message:
+    if message.startswith("No LLM configured"):
         return (
             "Error: No LLM configured for this project. Run "
             "`/repobrain:rb-setup` (Claude Code) or `/rb-setup` (Codex CLI), "
@@ -291,12 +291,10 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
         from repobrain_engine.hub.pipeline import ask_pipeline
 
         target = await resolve(ctx)
-        with ExitStack() as scope:
-            try:
-                scope.enter_context(use_workspace_settings(target))
-                return await ask_pipeline(target, question)
-            except Exception as exc:  # noqa: BLE001
-                return _format_tool_error("ask_project", exc)
+        # Redact exceptions while the request's credentials are still in scope.
+        with ExitStack() as scope, _tool_errors("ask_project"):
+            scope.enter_context(use_workspace_settings(target))
+            return await ask_pipeline(target, question)
 
     async def refresh_project(full: bool = False, ctx: Context = None) -> str:
         """Automatically build, update or resume the project knowledge base.
@@ -314,25 +312,24 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
         from repobrain_engine.hub.pipeline import refresh_pipeline
 
         target = await resolve(ctx)
-        with ExitStack() as scope:
-            try:
-                scope.enter_context(use_workspace_settings(target))
-                status = await refresh_pipeline(target, full=full)
-                from repobrain_engine.hub.refresh_result import format_refresh_result
+        with ExitStack() as scope, _tool_errors("refresh_project"):
+            scope.enter_context(use_workspace_settings(target))
+            status = await refresh_pipeline(target, full=full)
+            from repobrain_engine.hub.refresh_result import format_refresh_result
 
-                summary = format_refresh_result(status)
-                if status.overall_status != "success" or status.mode == "noop":
-                    return summary
-                from repobrain_engine.hub.storage import knowledge_root
+            summary = format_refresh_result(status)
+            if status.overall_status != "success":
+                raise RuntimeError(summary)
+            if status.mode == "noop":
+                return summary
+            from repobrain_engine.hub.storage import knowledge_root
 
-                rb_dir = knowledge_root(target)
-                return (
-                    f"{summary}\n"
-                    f"  {rb_dir / 'conventions.md'}\n"
-                    f"  {rb_dir / 'structure.md'}"
-                )
-            except Exception as exc:  # noqa: BLE001
-                return _format_tool_error("refresh_project", exc)
+            rb_dir = knowledge_root(target)
+            return (
+                f"{summary}\n"
+                f"  {rb_dir / 'conventions.md'}\n"
+                f"  {rb_dir / 'structure.md'}"
+            )
 
     async def record_pitfall(
         title: str,

@@ -6,7 +6,7 @@ import json
 import os
 
 import pytest
-
+from mcp.shared.memory import create_connected_server_and_client_session
 from repobrain_engine import _cli_entry
 from repobrain_engine.config import get_settings
 from repobrain_engine.hub import ask_evidence, mcp_server, pipeline
@@ -32,7 +32,7 @@ def _server(root, monkeypatch, **kwargs):
     monkeypatch.setenv("CLAUDE_PLUGIN_DATA_DIR", str(root / ".logs"))
     monkeypatch.setattr(mcp_server.RepoBrainMCP, "run", lambda self, **k: result.append(self))
     mcp_server.serve(root, **kwargs)
-    return result[0]._tool_manager
+    return result[0]
 
 
 @pytest.mark.asyncio
@@ -40,7 +40,7 @@ async def test_task_shortcut_matches_mcp_without_exposing_project_writes(project
     _cli_entry.context_main(["chosen", "--project", str(project), "--impact"])
     doc = json.loads(capsys.readouterr().out)
     assert doc["schema"] == "context.v2"
-    server = _server(project.parent, monkeypatch, project=str(project))
+    server = _server(project.parent, monkeypatch, project=str(project))._tool_manager
     assert server.get_tool("ask_project") is None
     assert server.get_tool("refresh_project") is None
     tool = server.get_tool("get_context")
@@ -124,8 +124,11 @@ async def test_mcp_errors_scrub_scoped_secret_before_releasing_request(tmp_path,
         raise RuntimeError("error " + get_settings().OPENAI_API_KEY)
 
     monkeypatch.setattr(pipeline, tool.split("_")[0] + "_pipeline", fail)
-    fn = _server(tmp_path, monkeypatch).get_tool(tool).fn
-    result = await fn("chosen", None) if tool == "ask_project" else await fn()
+    server = _server(tmp_path, monkeypatch)
+    async with create_connected_server_and_client_session(server) as client:
+        response = await client.call_tool(tool, {"question": "chosen"} if tool == "ask_project" else {})
+    assert response.isError
+    result = response.content[0].text
     assert "error" in result.lower()
     assert "offline-marker-never-echo" not in result
     assert "offline-marker-never-echo" not in (tmp_path / ".logs/rb-mcp.log").read_text()

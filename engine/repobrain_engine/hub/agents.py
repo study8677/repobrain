@@ -1,36 +1,39 @@
 """Create model-bound agents for refresh, routing and direct workspace review."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING
 
 from ._utils import redact_secrets
 from .agent_prompts import (
-    _SCAN_ANALYST_INSTRUCTIONS,
     _ARCHITECTURE_REVIEWER_INSTRUCTIONS,
+    _COMPACT_MODULE_TEMPLATE,
     _CONVENTION_WRITER_INSTRUCTIONS,
-    _SINGLE_TURN_CONVENTION_INSTRUCTIONS,
-    _ROUTER_INSTRUCTIONS,
-    _MODULE_AGENT_INSTRUCTIONS_TEMPLATE,
     _GIT_AGENT_INSTRUCTIONS,
     _MCP_TOOLS_ADDENDUM,
-    _REFRESH_MODULE_INSTRUCTIONS_TEMPLATE,
+    _MODULE_AGENT_INSTRUCTIONS_TEMPLATE,
     _REFRESH_GIT_INSTRUCTIONS,
+    _REFRESH_MODULE_INSTRUCTIONS_TEMPLATE,
     _REFRESH_PRELOADED_INSTRUCTIONS_TEMPLATE,
-    _COMPACT_MODULE_TEMPLATE,
+    _ROUTER_INSTRUCTIONS,
+    _SCAN_ANALYST_INSTRUCTIONS,
+    _SINGLE_TURN_CONVENTION_INSTRUCTIONS,
 )
 
 if TYPE_CHECKING:
-    from repobrain_engine.config import Settings
     from agents.models.interface import Model
+
+    from repobrain_engine.config import Settings
     from repobrain_engine.hub.host_runner import HostRunnerModel
+    from repobrain_engine.mcp_client import MCPTool
 
 
 # Sent when a custom endpoint is configured without a key.
 _NO_API_KEY = "no-key-required"
 
 
-def create_model(settings: "Settings") -> "Model | HostRunnerModel":
+def create_model(settings: Settings) -> Model | HostRunnerModel:
     """Bind credentials and endpoint to this operation, including on failover."""
     from repobrain_engine.hub._providers import current_provider_override
 
@@ -107,6 +110,7 @@ def _get_model_settings_kwargs() -> dict:
     Returns empty dict if env var is not set (for SDK compatibility).
     """
     import os
+
     from agents import ModelSettings
 
     effort = os.environ.get("RB_REASONING_EFFORT", "").strip()
@@ -180,8 +184,27 @@ def build_single_turn_convention_agent(model):
 # -- Refresh Module Agents --------------------------------------------------
 
 
+def _mcp_function_tool(fn, tool: MCPTool):
+    """Expose the server's named inputs instead of inferring a **kwargs parameter."""
+    from agents import FunctionTool
+
+    async def invoke(_context, raw: str):
+        arguments = json.loads(raw)
+        if not isinstance(arguments, dict):
+            raise TypeError(f"{fn.__name__} expects a JSON object.")
+        return await fn(**arguments)
+
+    return FunctionTool(
+        name=fn.__name__,
+        description=tool.description,
+        params_json_schema=tool.input_schema,
+        strict_json_schema=False,
+        on_invoke_tool=invoke,
+    )
+
+
 def _wrap_tools(tool_dict: dict) -> list:
-    """Wrap plain functions with the Agent SDK ``function_tool`` decorator.
+    """Use discovered MCP schemas and infer schemas for plain Python functions.
 
     Args:
         tool_dict: Mapping of tool name to callable (from create_ask_tools).
@@ -193,7 +216,11 @@ def _wrap_tools(tool_dict: dict) -> list:
         from agents import function_tool
     except ImportError:
         raise ImportError("OpenAI Agent SDK function_tool is required for source inspection.") from None
-    return [function_tool(fn) for fn in tool_dict.values()]
+    wrapped = []
+    for fn in tool_dict.values():
+        tool = getattr(fn, "mcp_tool", None)
+        wrapped.append(_mcp_function_tool(fn, tool) if tool is not None else function_tool(fn))
+    return wrapped
 
 
 def _detect_areas(workspace: Path) -> list[str]:
@@ -242,10 +269,14 @@ def build_refresh_module_swarm(
     """
     Agent = _import_agent()
 
-    from repobrain_engine.hub.scanner import detect_modules, generate_module_context, resolve_module_path
     from repobrain_engine.hub.ask_tools import (
         create_ask_tools,
         create_write_tools,
+    )
+    from repobrain_engine.hub.scanner import (
+        detect_modules,
+        generate_module_context,
+        resolve_module_path,
     )
 
     modules = detect_modules(workspace)
@@ -304,14 +335,13 @@ def build_refresh_module_swarm_v2(
     """
     Agent = _import_agent()
 
-    from repobrain_engine.hub.scanner import detect_modules, resolve_module_path
-    from repobrain_engine.hub.module_grouping import (
-        load_module_files,
-        group_files,
-        format_group_context,
-    )
-
     from repobrain_engine.config import get_settings
+    from repobrain_engine.hub.module_grouping import (
+        format_group_context,
+        group_files,
+        load_module_files,
+    )
+    from repobrain_engine.hub.scanner import detect_modules, resolve_module_path
 
     from .fact_extraction import fact_prompt
     from .group_facts import facts_enabled
@@ -375,11 +405,11 @@ def build_refresh_git_agent(model: str, workspace: Path):
     """
     Agent = _import_agent()
 
-    from repobrain_engine.hub.scanner import extract_git_insights
     from repobrain_engine.hub.ask_tools import (
         create_git_tools,
         create_git_write_tools,
     )
+    from repobrain_engine.hub.scanner import extract_git_insights
 
     git_data = redact_secrets(extract_git_insights(workspace))
     git_tools = create_git_tools(workspace)
@@ -416,8 +446,8 @@ def _router_instructions(
 
 def build_ask_swarm(
     model: str,
-    workspace: Optional[Path] = None,
-    mcp_tools: Optional[dict] = None,
+    workspace: Path | None = None,
+    mcp_tools: dict | None = None,
 ):
     """Build the Ask Swarm using a dynamic module-based Router-Worker pattern.
 
@@ -454,6 +484,7 @@ def build_ask_swarm(
         create_git_tools,
     )
     from repobrain_engine.skills.loader import load_skills
+
     from .ask_documents import DocumentInventory
 
     inventory = DocumentInventory.collect(workspace)
@@ -566,8 +597,8 @@ def build_refresh_agent(model: str):
 
 def build_reviewer_agent(
     model: str,
-    workspace: Optional[Path] = None,
-    mcp_tools: Optional[dict] = None,
+    workspace: Path | None = None,
+    mcp_tools: dict | None = None,
 ):
     """Build the ask swarm entry-point agent.
 

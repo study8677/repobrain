@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from rb_cli import cli
 from rb_cli.cli import app
 from typer.testing import CliRunner
@@ -143,6 +144,20 @@ def test_log_pitfall_json_output_and_explicit_guardrail(tmp_path: Path) -> None:
     assert payload["guardrail"]["forbidden_regex"] == r"\beval\("
     assert payload["guardrail"]["scope_glob"] == ["app/**/*.py"]
     assert payload["guardrail"]["exclude_glob"] == ["app/tests/**"]
+
+
+def test_long_pitfall_id_keeps_strict_check_readable(tmp_path: Path) -> None:
+    _write_file(tmp_path / "app.py", "x = 1\n")
+    options = ["-w", str(tmp_path), "--json"]
+    logged = runner.invoke(app, [
+        "log-pitfall", "-t", "Retired API", "-s", "Bad result", "-r", "Use v2",
+        "--id", "a" * 119, "--forbidden-regex", "old_api", "--scope-glob", "*.py", *options,
+    ])
+    assert logged.exit_code == 0, logged.output
+    assert json.loads(logged.output)["status"] == "graduated_to_guardrail"
+    checked = runner.invoke(app, ["check-guardrails", "--strict", *options])
+    assert checked.exit_code == 0, checked.output
+    assert json.loads(checked.output)["checked_guardrails"] == 1
 
 
 def test_log_pitfall_validation_errors_and_home_expansion(tmp_path: Path, monkeypatch) -> None:
@@ -329,6 +344,17 @@ def test_check_guardrails_pass_fail_path_json_and_drift(tmp_path: Path) -> None:
     )
     assert pass_fixed.exit_code == 0, pass_fixed.output
     assert "PASS" in pass_fixed.output
+
+
+@pytest.mark.parametrize("day", ["9999-12-30", "9999-12-31"])
+def test_log_decision_last_calendar_days_json(tmp_path: Path, day: str) -> None:
+    args = ["log-decision", "Keep API v1", "Compatibility", "--expires-at", day, "-w", str(tmp_path), "--json"]
+    for options in (["--dry-run"], []):
+        result = runner.invoke(app, [*args, *options])
+        assert result.exit_code == 0, result.exception
+        payload = json.loads(result.output)
+        assert payload["expires_at"] == day and not payload["is_expired"]
+        assert (tmp_path / ".repobrain/decisions.jsonl").exists() == (not options)
 
 
 def test_upgraded_log_decision_writes_jsonl_and_log_md(tmp_path: Path) -> None:
