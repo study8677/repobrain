@@ -155,7 +155,9 @@ class TypeScriptLanguageAdapter:
             stripped = original.strip()
             depth_before = brace_depth
 
-            if depth_before == 0 and stripped and not stripped.startswith(("//", "*")):
+            # A declaration written inside a block comment or a template literal is
+            # illustrative text: the masked line is blank there and the original is not.
+            if depth_before == 0 and masked_line.strip() and not stripped.startswith(("//", "*")):
                 declaration = self._collect_declaration(lines, index, local_masks)
                 symbol = self._parse_top_level_symbol(
                     declaration=declaration,
