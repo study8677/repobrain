@@ -201,6 +201,11 @@ def _has_candidate(source: str, targets: set[str], *, shell: bool) -> bool:
     return any(name in normalized for name in targets)
 
 
+def _python_source_lines(source: str) -> list[str]:
+    """Split normalized source on physical Python line boundaries only."""
+    return source.removesuffix("\n").split("\n") if source else []
+
+
 def _candidates(
     workspace: Path, files: list[Path], targets: set[str], *, shell: bool = False,
 ) -> Iterator[tuple[Path, str, list[str]]]:
@@ -211,7 +216,7 @@ def _candidates(
             continue
         if not _has_candidate(source, targets, shell=shell):
             continue
-        yield path, source, source.splitlines()
+        yield path, source, _python_source_lines(source)
 
 
 def _extract_identifiers(question: str) -> list[str]:
@@ -321,7 +326,7 @@ def _single_name_sites(workspace: Path, name: str, limit: int, *, shell: bool) -
             tree = _ast.parse(source)
         except (SyntaxError, ValueError):
             continue
-        sites.collect_ast(rel, source.splitlines(), tree)
+        sites.collect_ast(rel, _python_source_lines(source), tree)
         if len(sites.calls.get(name, ())) >= sites.limit:
             break
     return sites.calls.get(name, [])
