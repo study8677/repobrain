@@ -12,7 +12,7 @@ from repobrain_engine.hub.language_adapters.go_adapter import GoLanguageAdapter
 from repobrain_engine.hub.module_grouping import build_file_dependency_graph, group_files, load_module_files
 from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
 from repobrain_engine.hub.scanner import full_scan
-from repobrain_engine.hub.semantic_index import analyze_source_file
+from repobrain_engine.hub.semantic_index import analyze_source_file, build_semantic_index
 
 
 def test_python_semantic_graph_preserves_imports_and_definitions(tmp_path: Path) -> None:
@@ -390,6 +390,34 @@ def test_typescript_adapter_extracts_imports_symbols_and_tests(tmp_path: Path) -
 
     assert test_semantics.is_test_file is True
     assert test_semantics.test_targets == ["src/components/widget"]
+
+
+@pytest.mark.parametrize("extension", ["ts", "js"])
+def test_ts_js_index_ignores_declarations_in_comments_and_template_text(tmp_path: Path, extension: str) -> None:
+    path = tmp_path / f"main.{extension}"
+    _write_text(
+        path,
+        'import dep from "./dep";\n'
+        "/*\n"
+        "export function commentExample() {}\n"
+        "class CommentExample {}\n"
+        "*/\n"
+        "const guide = `\n"
+        "export function templateExample() {}\n"
+        "class TemplateExample {}`;\n"
+        "export function main() { return dep; }\n"
+        "class RealClass {}\n"
+        "if (import.meta.main) main();\n",
+    )
+
+    [record] = build_semantic_index(tmp_path).files
+
+    assert [(symbol.name, symbol.line) for symbol in record.symbols] == [("main", 9), ("RealClass", 10)]
+    assert record.imports == ["dep"]
+    assert record.entrypoints == ["main"]
+    assert "export function main()" in record.symbols[0].signature
+    assert "class RealClass" in record.signature_summary
+    assert "Example" not in record.signature_summary and "example" not in record.signature_summary
 
 
 def test_javascript_adapter_extracts_commonjs_and_export_symbols(tmp_path: Path) -> None:

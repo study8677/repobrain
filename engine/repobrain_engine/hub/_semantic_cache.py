@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from .language_adapters import FileSemantics
 
 # Bump for changes to adapter output, classification or extraction inputs.
-SEMANTIC_VERSION = f"1:{__version__}:{sys.version}"
+SEMANTIC_VERSION = f"2:{__version__}:{sys.version}"
 _FILENAME = "semantic_cache.json"
 
 

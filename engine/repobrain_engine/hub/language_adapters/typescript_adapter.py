@@ -152,10 +152,10 @@ class TypeScriptLanguageAdapter:
 
         for index, masked_line in enumerate(masked_lines):
             original = lines[index] if index < len(lines) else ""
-            stripped = original.strip()
+            declaration_start = len(original) - len(original.lstrip())
             depth_before = brace_depth
 
-            if depth_before == 0 and stripped and not stripped.startswith(("//", "*")):
+            if depth_before == 0 and self._match_starts_in_code(masked_line, declaration_start):
                 declaration = self._collect_declaration(lines, index, local_masks)
                 symbol = self._parse_top_level_symbol(
                     declaration=declaration,
@@ -549,7 +549,7 @@ class TypeScriptLanguageAdapter:
         return value
 
     def _match_starts_in_code(self, masked_content: str, start: int) -> bool:
-        """Return whether a regex import match starts outside strings/comments."""
+        """Return whether the candidate starts outside strings and comments."""
         return start < len(masked_content) and not masked_content[start].isspace()
 
     def _source_views(self, content: str) -> tuple[str, str]:
