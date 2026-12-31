@@ -151,7 +151,7 @@ class Source:
                 # Incomplete editors' buffers still get the universal scan.
                 hits = {}
         for match in call.finditer(code):
-            if match.end(1) not in hits and not _is_declaration(code, match.start(), match.end()):
+            if match.end(1) not in hits and not _is_declaration(code, match.start(), match.end(), self.suffix):
                 hits[match.end(1)] = _hit(starts, match.start(), "universal_lexer")
         return sorted(hits.values(), key=lambda hit: (hit["line"], hit["column"]))
 
@@ -201,7 +201,7 @@ _METHOD_BODY = re.compile(r"[^(){};]*\)\s*(?::[\w.$<>\[\]|\s]+)?\{")
 _CONTROL = re.compile(r"\b(?:if|while|for|switch|when|match|guard)\s+\Z")
 
 
-def _is_declaration(code: str, start: int, args: int) -> bool:
+def _is_declaration(code: str, start: int, args: int, suffix: str) -> bool:
     prefix = code[max(0, start - 256):start]
     if _DECLARATION.search(prefix):
         return True
@@ -209,6 +209,9 @@ def _is_declaration(code: str, start: int, args: int) -> bool:
         return False
     if _TYPED_DECLARATION.search(prefix):
         return True
+    # Swift and Ruby use explicit declaration keywords. A call can take a block.
+    if suffix in {".swift", ".rb"}:
+        return False
     return bool(_METHOD_BODY.match(code, args) and not _CONTROL.search(prefix))
 
 
