@@ -291,6 +291,17 @@ def test_false_positive_on_clean_control_prevents_approval(tmp_path, staged):
     assert not lk.load_guardrails(tmp_path)
 
 
+def test_interrupted_replay_keeps_counterexample_and_blocks_approval(tmp_path, staged):
+    assert fs.verify_candidate_replay(tmp_path, staged)["verified"]
+    with pytest.raises(ValueError, match="Cannot replay pay.py"):
+        fs.verify_candidate_replay(tmp_path, staged, clean_controls=["round(3)", "(!"])
+    with pytest.raises(ValueError, match="replay"):
+        fs.approve_candidate_rule(tmp_path, staged, approver="reviewer")
+    assert not lk.load_guardrails(tmp_path) and not lk.load_pitfalls(tmp_path)
+    result = fs.verify_candidate_replay(tmp_path, staged)
+    assert not result["verified"] and result["control_hits"] == [[1]]
+
+
 def test_edit_after_replay_invalidates_approval(tmp_path, staged):
     fs.verify_candidate_replay(tmp_path, staged)
     path = tmp_path / ".repobrain" / fs.DRAFTS_FILENAME

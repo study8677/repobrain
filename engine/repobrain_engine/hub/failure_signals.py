@@ -9,7 +9,7 @@ import json
 import re
 import tokenize
 import xml.etree.ElementTree as ET
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from subprocess import TimeoutExpired
@@ -380,7 +380,8 @@ def _rule(root: Path, row: Row) -> lk.Guardrail:
     return rule
 
 
-def _replay(root: Path, row: Row, controls: Iterable[str | bytes]) -> Row:
+def _replay_snapshots(root: Path, row: Row) -> tuple[Row, Callable[[bytes], list[int]]]:
+    """Replay the captured pair and return the same matcher for any clean controls."""
     path, = row["scope"]
     rule = _rule(root, row)
     pattern = lk._executable_pattern(rule["forbidden_regex"], True)
@@ -411,13 +412,10 @@ def _replay(root: Path, row: Row, controls: Iterable[str | bytes]) -> Row:
         raise ValueError("Corrected snapshot no longer matches the captured anchor.")
     bad_hits, good_hits = hits(bad), hits(good)
     start, end = row["bad_span"]
-    if isinstance(controls, (bytes, str)):
-        controls = [controls]
-    false_blocks = [hits(c.encode() if isinstance(c, str) else c) for c in controls]
-    passed = bool(bad_hits) and all(start <= n <= end for n in bad_hits) and not good_hits and not any(false_blocks)
-    return {"verified": passed, "bad_hits": bad_hits, "good_hits": good_hits, "control_hits": false_blocks,
+    passed = bool(bad_hits) and all(start <= n <= end for n in bad_hits) and not good_hits
+    return {"verified": passed, "bad_hits": bad_hits, "good_hits": good_hits, "control_hits": [],
             "normalized_sha256": sha256(good.replace(b"\r\n", b"\n")).hexdigest(),
-            "evidence": _digest(rule, before, after, row["anchors"], row["bad_span"])}
+            "evidence": _digest(rule, before, after, row["anchors"], row["bad_span"])}, hits
 
 
 def verify_candidate_replay(workspace: Path | str, incident_id: str, *,
@@ -429,14 +427,23 @@ def verify_candidate_replay(workspace: Path | str, incident_id: str, *,
         row = _candidate(rows, incident_id)
         if row["status"] != "candidate_draft":
             raise ValueError("Expected a pending candidate.")
-        result = _replay(root, row, clean_controls)
+        result, hits = _replay_snapshots(root, row)
         prior = row.get("replay", {})
-        # Omitting a known counterexample on a subsequent run cannot clear it.
-        if prior.get("evidence") == result["evidence"] and any(prior["control_hits"]):
-            return prior
-        if prior != result:
-            row["replay"] = result
-            _write(root, rows)
+        if isinstance(clean_controls, (bytes, str)):
+            clean_controls = [clean_controls]
+        complete = False
+        try:
+            for control in clean_controls:
+                result["control_hits"].append(hits(control.encode() if isinstance(control, str) else control))
+            complete = True
+        finally:
+            # Keep observed counterexamples even if a later control raises.
+            result["verified"] = complete and result["verified"] and not any(result["control_hits"])
+            if prior.get("evidence") == result["evidence"] and any(prior["control_hits"]):
+                result = prior
+            elif prior != result:
+                row["replay"] = result
+                _write(root, rows)
         return result
 
 
@@ -456,7 +463,7 @@ def approve_candidate_rule(workspace: Path | str, incident_id: str, *, approver:
         receipt = row.get("replay", {})
         if row["status"] != "candidate_draft" or receipt.get("verified") is not True or any(receipt["control_hits"]):
             raise ValueError("Successful bad/good replay required before approval.")
-        result = _replay(root, row, ())
+        result, _ = _replay_snapshots(root, row)
         if not result["verified"] or result["evidence"] != receipt["evidence"]:
             raise ValueError("Candidate changed since replay.")
         path, = row["scope"]
