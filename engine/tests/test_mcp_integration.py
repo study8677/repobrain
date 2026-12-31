@@ -2,6 +2,54 @@
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
+
+@pytest.mark.asyncio
+async def test_discovered_tools_keep_named_schemas_and_forward_json(tmp_path, monkeypatch):
+    from mcp.shared.memory import create_connected_server_and_client_session
+    from repobrain_engine.config import MCPServerConfig
+    from repobrain_engine.hub import mcp_server
+    from repobrain_engine.hub.agents import build_reviewer_agent
+    from repobrain_engine.mcp_client import (
+        MCPClientManager,
+        MCPServerConnection,
+        MCPToolError,
+    )
+
+    captured = []
+    monkeypatch.setenv("CLAUDE_PLUGIN_DATA_DIR", str(tmp_path / "logs"))
+    monkeypatch.setattr(mcp_server.RepoBrainMCP, "run", lambda self, **kwargs: captured.append(self))
+    mcp_server.serve(tmp_path)
+    manager = MCPClientManager()
+    async with create_connected_server_and_client_session(captured[0]) as session:
+        connection = MCPServerConnection(config=MCPServerConfig(name="repo"), session=session, connected=True)
+        manager.servers["repo"] = connection
+        await manager._discover_tools(connection)
+        schemas = {t.get_prefixed_name(manager.tool_prefix): t.input_schema for t in connection.tools}
+        prefix = manager.tool_prefix + "repo_"
+        assert "task" in schemas[prefix + "get_context"]["properties"]
+        reviewer = build_reviewer_agent("offline", workspace=tmp_path, mcp_tools=manager.get_all_tools_as_callables())
+        registered = [{t.name: t for t in worker.tools if t.name in schemas} for worker in reviewer.handoffs]
+        assert registered
+        for tools in registered:
+            assert {name: tool.params_json_schema for name, tool in tools.items()} == schemas
+            assert all(not tool.strict_json_schema for tool in tools.values())
+
+        decision = registered[0][prefix + "record_decision"]
+        response = await decision.on_invoke_tool(
+            None, '{"decision":"Keep v1","rationale":"Compatibility","dry_run":true}'
+        )
+        assert "Keep v1" in response and not (tmp_path / ".repobrain/decisions.jsonl").exists()
+        with pytest.raises(TypeError, match="object"):
+            await decision.on_invoke_tool(None, "[]")
+        raw = await session.call_tool("get_context", {})
+        assert raw.isError
+        name = prefix + "get_context"
+        assert await manager.call_tool(name, {}) == (False, raw.content[0].text)
+        with pytest.raises(MCPToolError) as error:
+            await registered[0][name].on_invoke_tool(None, "{}")
+        assert str(error.value) == raw.content[0].text
 
 
 def test_build_ask_swarm_without_mcp(tmp_path: Path) -> None:
@@ -120,9 +168,9 @@ def test_ask_pipeline_mcp_disabled(tmp_path: Path, monkeypatch) -> None:
         new_callable=AsyncMock,
         return_value=mock_result,
     ):
-        from repobrain_engine.hub.pipeline import ask_pipeline
-
         import asyncio
+
+        from repobrain_engine.hub.pipeline import ask_pipeline
 
         result = asyncio.run(ask_pipeline(tmp_path, "test question"))
 
@@ -164,9 +212,9 @@ def test_ask_pipeline_mcp_enabled_without_runtime_opt_in(tmp_path: Path, monkeyp
         "repobrain_engine.mcp_client.MCPClientManager.initialize",
         new_callable=AsyncMock,
     ) as mock_mcp_init:
-        from repobrain_engine.hub.pipeline import ask_pipeline
-
         import asyncio
+
+        from repobrain_engine.hub.pipeline import ask_pipeline
 
         result = asyncio.run(ask_pipeline(tmp_path, "test question"))
 

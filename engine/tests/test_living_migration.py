@@ -28,6 +28,46 @@ def snapshot(root):
             for p in root.rglob("*") if p.is_file()}
 
 
+def test_migration_repairs_both_copies_of_overlong_generated_id(tmp_path):
+    lk.record_pitfall(tmp_path, title="Retired API", symptom="Bad result", prevention_rule="Use v2",
+                      pitfall_id="short", forbidden_regex="old_api")
+    control = tmp_path / ".repobrain"
+    pid = "a" * 128
+    old_id = "guardrail-" + pid
+    names = {lk.PITFALLS_FILENAME, lk.GUARDRAILS_FILENAME}
+    for name in names:
+        path = control / name
+        atomic_write_text(path, path.read_text(encoding="utf-8").replace("short", pid))
+    before = snapshot(control)
+    pitfall, = lk.load_pitfalls(tmp_path)
+    rule, = lk.load_guardrails(tmp_path)
+    assert rule == pitfall["guardrail"] and rule["pitfall_id"] == pid
+    assert len(rule["id"]) <= 128 and rule["id"] in rule["ci_check_snippet"]
+    assert lk.diagnose_living_knowledge(tmp_path)["migration_needed"]
+    preview = lk.migrate_living_knowledge(tmp_path, dry_run=True)
+    assert set(preview["changes"]) == names and snapshot(control) == before
+    done = lk.migrate_living_knowledge(tmp_path)
+    assert done["changes"] == preview["changes"]
+    for name in names:
+        backup, = (control / "backups").glob(f"{name}.*.bak")
+        assert backup.read_bytes() == before[Path(name)][0]
+        assert old_id not in (control / name).read_text(encoding="utf-8")
+    assert lk.load_guardrails(tmp_path) == [lk.load_pitfalls(tmp_path)[0]["guardrail"]] == [rule]
+    assert lk.migrate_living_knowledge(tmp_path)["files_changed"] == 0
+
+
+def test_migration_does_not_shorten_invalid_manual_ids(tmp_path):
+    pid = "a" * 119
+    rule = {"id": "guardrail-" + pid, "pitfall_id": pid, "source": "manual", "forbidden_regex": "old_api"}
+    control = tmp_path / ".repobrain"
+    atomic_write_text(control / lk.GUARDRAILS_FILENAME, json.dumps({"schema_version": 2, "guardrails": [rule]}))
+    before = snapshot(control)
+    for read in (lk.load_guardrails, lk.migrate_living_knowledge):
+        with pytest.raises(lk.LivingKnowledgeError, match="guardrail id"):
+            read(tmp_path)
+    assert snapshot(control) == before
+
+
 def test_migration_snapshots_only_changed_stores(tmp_path):
     control = legacy_stores(tmp_path)
     path = control / "pitfalls.jsonl"
@@ -175,6 +215,37 @@ def test_control_symlinks_never_read_or_replace_external_files(tmp_path, name):
                 lk.record_pitfall(root, title="a", symptom="b", prevention_rule="c")
     assert snapshot(outside) == before
     assert link.is_symlink()
+
+
+@pytest.mark.parametrize("failure", ["different_anchor", "sharing_violation"])
+def test_concurrent_first_writers_do_not_resolve_busy_lock_file(tmp_path, monkeypatch, failure):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    root = tmp_path.resolve()
+    lock = root / ".repobrain" / lk.LOCK_FILENAME
+    resolve = Path.resolve
+    start = Barrier(4)
+
+    def resolve_during_creation(path, *args, **kwargs):
+        if path == lock:
+            # Windows realpath can retain the extended path prefix if a file
+            # changes between its two final-path lookups.
+            if failure == "different_anchor":
+                return root.parent / "other-anchor" / lock.name
+            raise PermissionError("sharing violation")
+        return resolve(path, *args, **kwargs)
+
+    def acquire(_):
+        start.wait(timeout=5)
+        with lk._store_lock(root) as locked:
+            return locked
+
+    monkeypatch.setattr(Path, "resolve", resolve_during_creation)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert list(pool.map(acquire, range(4))) == [True] * 4
+    with lk._store_lock(root, read_only=True) as locked:
+        assert locked
 
 
 @pytest.mark.parametrize("reader", ["query", "diagnose", "check", "preview"])

@@ -137,10 +137,9 @@ async def test_rb_mcp_exposes_project_tools(tmp_path: Path, monkeypatch) -> None
         },
     )
 
-    async with stdio_client(params) as (read_stream, write_stream):
-        async with ClientSession(read_stream, write_stream) as session:
-            await session.initialize()
-            result = await session.list_tools()
+    async with stdio_client(params) as streams, ClientSession(*streams) as session:
+        await session.initialize()
+        result = await session.list_tools()
 
     names = {tool.name for tool in result.tools}
     assert {"ask_project", "refresh_project"} <= names
@@ -174,6 +173,7 @@ async def test_refresh_tool_schema_and_removed_arguments(tmp_path, monkeypatch):
     ('failed', 'full', True, 'refresh failed'),
 ])
 async def test_refresh_tool_reports_actual_result(state, mode, resumed, expected, tmp_path, monkeypatch):
+    from mcp.shared.memory import create_connected_server_and_client_session
     from repobrain_engine.hub import mcp_server, pipeline
     from repobrain_engine.hub.contracts import RefreshStatus
     captured = []
@@ -187,13 +187,21 @@ async def test_refresh_tool_reports_actual_result(state, mode, resumed, expected
             overall_status=state,
             mode=mode,
             resumed=resumed,
+            failures=[{"stage": "review", "reason": "No LLM configured. token=synthetic-marker"}]
+            if state == "failed" else [],
         )
     monkeypatch.setattr(pipeline, 'refresh_pipeline', fake_refresh)
     mcp_server.serve(tmp_path)
-    result = await captured[0]._tool_manager.get_tool('refresh_project').fn(full=True)
+    async with create_connected_server_and_client_session(captured[0]) as client:
+        response = await client.call_tool("refresh_project", {"full": True})
+    assert response.isError == (state != "success")
+    result = response.content[0].text
     assert calls == [(tmp_path, True)]
     assert expected in result
     if state != 'success' or mode == 'noop':
         assert 'conventions.md' not in result
     if state != 'success':
         assert 'Knowledge base updated' not in result
+        assert 'Run `rb-refresh`' in result
+    if state == 'failed':
+        assert 'review: No LLM configured' in result and 'synthetic-marker' not in result

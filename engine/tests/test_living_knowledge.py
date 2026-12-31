@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from repobrain_engine.hub import living_knowledge as lk
 from repobrain_engine.hub.contracts import EvidenceSpan
 from repobrain_engine.hub.living_knowledge import (
     DECISIONS_FILENAME,
@@ -241,6 +242,25 @@ def test_expires_at_validation_on_write(tmp_path: Path) -> None:
                 prevention_rule="Use ISO-8601",
                 expires_at=bad,
             )
+
+
+@pytest.mark.parametrize(("expiry", "cutoff"), [
+    ("9999-12-30", _utc(9999, 12, 31)),
+    ("9999-12-31", None),
+    ("9999-12-31T23:59:59.999999Z", datetime.max.replace(tzinfo=timezone.utc)),
+])
+def test_expiry_at_last_utc_instant(tmp_path, expiry, cutoff):
+    record_decision(tmp_path, decision="Keep API", rationale="Compatibility", expires_at=expiry)
+    record, = load_decisions(tmp_path, now=datetime.max.replace(tzinfo=timezone.utc))
+    assert lk.expiry_cutoff(expiry) == cutoff
+    assert record["is_expired"] == (cutoff is not None)
+
+
+@pytest.mark.parametrize("value", ["0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"])
+def test_unrepresentable_utc_expiry_is_a_validation_error(value):
+    for expiry in (value, datetime.fromisoformat(value)):
+        with pytest.raises(ValueError, match="expires_at"):
+            lk.normalize_expires_at(expiry)
 
 
 def test_malformed_jsonl_and_guardrails_raise_clearly(tmp_path: Path) -> None:
@@ -528,6 +548,45 @@ def test_derive_forbidden_regex_polarity_cases() -> None:
         r"except\ Exception:\ pass"
     )
     assert derive_forbidden_regex("Always pass `encoding='utf-8'`") is None
+
+
+def test_guardrail_ids_round_trip_across_length_boundary(tmp_path):
+    ids = ["Z", "a" * 118, *("a" * length for length in range(119, 129)), "a" * 127 + "_"]
+    expected = {}
+    for pid in ids:
+        args = {"title": "Retired API", "symptom": "Bad result", "prevention_rule": "Use v2",
+                "pitfall_id": pid, "forbidden_regex": "old_api"}
+        preview = record_pitfall(tmp_path, **args, dry_run=True)
+        saved = record_pitfall(tmp_path, **args)
+        assert saved["guardrail"] == preview["guardrail"]
+        rule = saved["guardrail"]
+        assert rule["pitfall_id"] == pid and rule["id"] in rule["ci_check_snippet"]
+        if len(pid) <= 118:
+            assert rule["id"] == "guardrail-" + pid
+        expected[pid] = rule
+        assert {p["id"]: p["guardrail"] for p in load_pitfalls(tmp_path)} == expected
+        assert {g["pitfall_id"]: g for g in load_guardrails(tmp_path)} == expected
+    assert len({rule["id"] for rule in expected.values()}) == len(ids)
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("target", ["pitfall", "envelope"])
+def test_preflight_rejects_invalid_generated_rule_before_either_write(tmp_path, monkeypatch, target, dry_run):
+    pid = "a" * 119
+    args = {"title": "Retired API", "symptom": "Bad result", "prevention_rule": "Use v2",
+            "pitfall_id": pid, "forbidden_regex": "old_api"}
+    record_pitfall(tmp_path, **args)
+    control = tmp_path / ".repobrain"
+    before = {p: p.read_bytes() for p in control.iterdir()}
+    if target == "pitfall":
+        build = lk._build_guardrail
+        monkeypatch.setattr(lk, "_build_guardrail", lambda *a, **kw: {**build(*a, **kw), "id": "guardrail-" + pid})
+    else:
+        merge = lk._merged_guardrails
+        monkeypatch.setattr(lk, "_merged_guardrails", lambda *a: [{**merge(*a)[0], "id": "guardrail-" + pid}])
+    with pytest.raises(LivingKnowledgeError, match="guardrail id"):
+        record_pitfall(tmp_path, **args, dry_run=dry_run)
+    assert {p: p.read_bytes() for p in control.iterdir()} == before
 
 
 def test_explicit_guardrail_graduates_immediately_and_survives_recurrence(tmp_path: Path) -> None:
