@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
-
-from repobrain_engine.hub import ask_pipeline, versions
+from repobrain_engine.hub import ask_pipeline, storage, versions
 from repobrain_engine.hub._utils import run_git
 from repobrain_engine.hub.refresh_lifecycle import valid_artifact
 from repobrain_engine.hub.storage import (
@@ -51,6 +52,80 @@ def test_clone_generation_hardlinks_agent_docs_and_isolates_atomic_writes(tmp_pa
     assert doc1.read_text(encoding="utf-8") == "# Original agent knowledge\n"
     assert doc2.read_text(encoding="utf-8") == "# Updated agent knowledge\n"
     assert doc1.stat().st_ino != doc2.stat().st_ino
+
+
+def test_prune_preserves_reactivated_generation_on_pointer_read_error(tmp_path, monkeypatch, caplog) -> None:
+    monkeypatch.setenv("RB_KEEP_GENERATIONS", "2")
+    older = create_generation(tmp_path, "20260101-older", clone_active=False)
+    promote_generation(tmp_path, generation=older.name, head_sha="a" * 40, merkle_root="m1")
+    newer = create_generation(tmp_path, "20260102-newer", clone_active=False)
+    promote_generation(tmp_path, generation=newer.name, head_sha="b" * 40, merkle_root="m2")
+
+    # Switching back to an older commit reactivates its saved generation.
+    monkeypatch.setenv("RB_KEEP_GENERATIONS", "1")
+    pointer = storage.control_root(tmp_path) / storage.CURRENT_FILENAME
+    read_text = Path.read_text
+
+    def fail_pointer_read(path, *args, **kwargs):
+        if path == pointer:
+            raise PermissionError("current.json unavailable")
+        return read_text(path, *args, **kwargs)
+
+    with patch.object(Path, "read_text", fail_pointer_read):
+        promote_generation(tmp_path, generation=older.name, head_sha="a" * 40, merkle_root="m1")
+
+    assert "Deferring generation pruning" in caplog.text
+    assert older.is_dir() and newer.is_dir()
+    assert read_current_pointer(tmp_path)["generation"] == older.name
+    assert prune_generations(tmp_path) == [newer.name]
+    assert older.is_dir() and not newer.exists()
+
+
+@pytest.mark.parametrize(
+    "pointer",
+    [
+        None,
+        "{",
+        '{"schema_version": 999, "generation": "123"}',
+        '{"schema_version": 1, "generation": "missing"}',
+        '{"schema_version": 1, "generation": " 123 "}',
+        '{"schema_version": 1, "generation": 123}',
+    ],
+    ids=["absent", "malformed", "schema", "missing-target", "padded", "non-string"],
+)
+def test_invalid_pointer_defers_all_generation_cleanup(tmp_path, caplog, pointer) -> None:
+    # The padded and numeric IDs would both resolve to a real directory if coerced.
+    older = create_generation(tmp_path, "123", clone_active=False)
+    newer = create_generation(tmp_path, "456", clone_active=False)
+    for generation in (older, newer):
+        atomic_write_json(generation / "published.json", {})
+    tombstone = older.parent / ".pruning-stale"
+    tombstone.mkdir()
+    if pointer is not None:
+        atomic_write_text(storage.control_root(tmp_path) / storage.CURRENT_FILENAME, pointer)
+
+    assert read_current_pointer(tmp_path) is None
+    with patch.object(storage, "_try_prune_generation") as prune:
+        assert prune_generations(tmp_path, keep_published=1) == []
+        prune.assert_not_called()
+    assert "Deferring generation pruning" in caplog.text
+    assert older.is_dir() and newer.is_dir() and tombstone.is_dir()
+
+
+def test_pruning_skips_pointer_lookup_when_disabled_or_no_generations(tmp_path) -> None:
+    with patch.object(storage, "read_current_pointer") as read:
+        assert prune_generations(tmp_path, keep_published=1) == []
+        create_generation(tmp_path, "candidate", clone_active=False)
+        assert prune_generations(tmp_path, keep_published=0) == []
+        read.assert_not_called()
+
+
+def test_pruning_protects_active_generation_even_with_tombstone_prefix(tmp_path) -> None:
+    active = create_generation(tmp_path, ".pruning-active", clone_active=False)
+    stale = active.parent / ".pruning-stale"
+    stale.mkdir()
+    promote_generation(tmp_path, generation=active.name, head_sha="a" * 40, merkle_root="m")
+    assert active.is_dir() and not stale.exists()
 
 
 def test_prune_generations_enforces_limit_and_protects_active_and_resumable(tmp_path, monkeypatch) -> None:
@@ -373,7 +448,7 @@ def test_read_current_pointer_rejects_invalid_generation_ids(tmp_path, bad_id: s
     assert read_current_pointer(tmp_path) is None
 
 
-@pytest.mark.parametrize("bad_id", ["", ".", "..", "../escape", "..\\escape", "a/b", "a\\b"])
+@pytest.mark.parametrize("bad_id", ["", ".", "..", "../escape", "..\\escape", "a/b", "a\\b", " padded "])
 def test_promote_generation_rejects_invalid_generation_ids(tmp_path, bad_id: str) -> None:
     rb_dir = tmp_path / ".repobrain"
     (rb_dir / "generations").mkdir(parents=True)
@@ -390,7 +465,7 @@ def test_write_run_record_rejects_invalid_run_ids(tmp_path, bad_id: str) -> None
         write_run_record(tmp_path, bad_id, {"status": "ok"})
 
 
-@pytest.mark.parametrize("bad_id", ["", ".", "..", "../escape", "..\\escape", "a/b", "a\\b"])
+@pytest.mark.parametrize("bad_id", ["", ".", "..", "../escape", "..\\escape", "a/b", "a\\b", " padded "])
 def test_create_generation_rejects_invalid_ids(tmp_path, bad_id: str) -> None:
     with pytest.raises(ValueError, match="Invalid generation id"):
         create_generation(tmp_path, bad_id, clone_active=False)

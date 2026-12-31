@@ -1430,3 +1430,57 @@ def test_openapi_unresolved_ref_is_unsupported_not_an_empty_schema(changed):
     response = specs[changed]["paths"]["/users"]["get"]["responses"]["200"]
     response["content"]["application/json"]["schema"] = {"$ref": ref}
     assert _response_field_changes(specs["before"], specs["after"], "/users") == {"unsupported": ref}
+
+
+def test_literal_hits_groups_scoped_paths_by_checkout(tmp_path: Path) -> None:
+    """PR #489: scoped files are bucketed once by checkout with identical multi-repo semantics."""
+    from repobrain_engine.hub.context_index import Checkout
+    from repobrain_engine.hub.context_pipeline import _literal_hits
+
+    repo_a = tmp_path / "repo_a"
+    repo_b = tmp_path / "repo_b"
+    repo_a.mkdir()
+    repo_b.mkdir()
+    (repo_a / "shared.py").write_text("def alpha_fn():\n    return 1\n", encoding="utf-8")
+    (repo_a / "unselected.py").write_text("def alpha_fn():\n    return 99\n", encoding="utf-8")
+    (repo_b / "shared.py").write_text("def beta_fn():\n    return 2\n", encoding="utf-8")
+    (repo_b / "empty.py").write_text("", encoding="utf-8")
+
+    checkouts = {
+        "a": Checkout("a", repo_a, "deadbeef", {"shared.py", "unselected.py"}, False, {}, True),
+        "b": Checkout("b", repo_b, "deadbeef", {"shared.py", "empty.py"}, False, {}, True),
+    }
+    # Pre-populate matches with an unselected file to ensure it remains excluded when files scope is set
+    checkouts["a"].lines("unselected.py")
+
+    class _CountingScope(set):
+        def __init__(self, items):
+            super().__init__(items)
+            self.iter_count = 0
+
+        def __iter__(self):
+            self.iter_count += 1
+            return super().__iter__()
+
+    # 1. Zero terms: each non-empty scoped file yields a 100 hit; empty file & unknown checkout skipped
+    scope_zero = _CountingScope([
+        ("a", "shared.py"),
+        ("b", "shared.py"),
+        ("b", "empty.py"),
+        ("missing", "shared.py"),
+    ])
+    zero_hits = _literal_hits(checkouts, [], scope_zero)
+    assert scope_zero.iter_count == 1
+    assert {(repo, path) for _, (repo, path, _) in zero_hits} == {("a", "shared.py"), ("b", "shared.py")}
+
+    # 2. Overlapping terms: only scoped files are searched, unselected cached file excluded
+    scope_terms = _CountingScope([("a", "shared.py"), ("b", "shared.py")])
+    term_hits = _literal_hits(checkouts, ["alpha_fn", "alpha", "beta_fn"], scope_terms)
+    assert scope_terms.iter_count == 1
+    hit_files = {(repo, path) for _, (repo, path, _) in term_hits}
+    assert hit_files == {("a", "shared.py"), ("b", "shared.py")}
+    assert ("a", "unselected.py") not in hit_files
+
+    # 3. Invalid path still raises through Checkout.lines
+    with pytest.raises(ValueError):
+        _literal_hits(checkouts, [], {("a", "../escape.py")})

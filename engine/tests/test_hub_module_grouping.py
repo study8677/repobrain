@@ -359,3 +359,71 @@ def test_classify_file_matches_test_directory_components(
 ) -> None:
     """Test directory detection should check exact parent path components."""
     assert _classify_file(path_cls(raw_path), "def helper():\n    return 1\n") == expected
+
+
+def test_dedupe_group_names_monotonic_suffix_and_collisions() -> None:
+    """PR #486: duplicate group renaming should resume numeric suffixes and honor reserved names."""
+    from repobrain_engine.hub.generation_snapshot import check_group_paths
+    from repobrain_engine.hub.module_grouping import FileGroup, SourceFile, _dedupe_group_names
+
+    def _grp(name: str, rel_path: str | None = None) -> FileGroup:
+        g = FileGroup(name=name, files=[])
+        if rel_path is not None:
+            g.add(
+                SourceFile(
+                    rel_path=rel_path,
+                    abs_path=Path(rel_path),
+                    content="x = 1\n",
+                    language="python",
+                    raw_tokens=2,
+                    category="implementation",
+                    effective_tokens=2,
+                    prefix=name,
+                )
+            )
+        return g
+
+    # Simple duplicate sequence -> views, views_2, views_3
+    simple = _dedupe_group_names([_grp("views"), _grp("views"), _grp("views")])
+    assert [g.name for g in simple] == ["views", "views_2", "views_3"]
+
+    # Reserved numeric suffix must not be stolen
+    reserved_seq = _dedupe_group_names([_grp("views"), _grp("views"), _grp("views_2")])
+    assert [g.name for g in reserved_seq] == ["views", "views_3", "views_2"]
+
+    # Existing gaps views_2 and views_4 -> allocate views_3 then views_5
+    gapped = _dedupe_group_names([
+        _grp("views"),
+        _grp("views"),
+        _grp("views"),
+        _grp("views_2"),
+        _grp("views_4"),
+    ])
+    assert [g.name for g in gapped] == ["views", "views_3", "views_5", "views_2", "views_4"]
+
+    # Parent qualification preferred over numeric suffix; deeper qualification when reserved
+    qualified = _dedupe_group_names([
+        _grp("views", "shop/north/views/a.py"),
+        _grp("views", "shop/south/views/b.py"),
+        _grp("south_views", "other/south_views/c.py"),
+        _grp("views", "app/south/views/d.py"),
+    ])
+    assert [g.name for g in qualified] == ["views", "shop_south_views", "south_views", "app_south_views"]
+
+    # Interleaved base names maintain independent cursors + shallow paths fall back cleanly
+    interleaved = _dedupe_group_names([
+        _grp("api", "api/a.py"),
+        _grp("web", "web/a.py"),
+        _grp("api", "api/b.py"),
+        _grp("web", "web/b.py"),
+        _grp("api", "api/c.py"),
+    ])
+    assert [g.name for g in interleaved] == ["api", "web", "api_2", "web_2", "api_3"]
+
+    # Large duplicate set: unique, deterministic, passes check_group_paths
+    many = _dedupe_group_names([_grp("chunk") for _ in range(250)])
+    names = [g.name for g in many]
+    assert len(names) == len(set(names)) == 250
+    assert names[0] == "chunk"
+    assert names[-1] == "chunk_250"
+    check_group_paths({"pkg": names})

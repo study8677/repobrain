@@ -405,26 +405,26 @@ def _dedupe_group_names(groups: list[FileGroup]) -> list[FileGroup]:
     may steal a name another group already owns.
     """
     reserved = {group.name for group in groups}
+    next_suffix: dict[str, int] = {}
     used: set[str] = set()
     for group in groups:
         if group.name not in used:
             used.add(group.name)
             continue
-        candidates: list[str] = []
-        if group.files:
-            parts = Path(group.files[0].rel_path).parent.parts
-            # Qualify with progressively more of the parent path:
-            # south_views, then shop_south_views, ...
-            for depth in range(2, len(parts) + 1):
-                candidates.append("_".join(parts[-depth:]))
-        suffix = 2
-        while True:
-            candidates.append(f"{group.name}_{suffix}")
-            suffix += 1
-            candidate = candidates.pop(0)
-            if candidate not in used and candidate not in reserved:
-                group.name = candidate
+        parts = Path(group.files[0].rel_path).parent.parts if group.files else ()
+        # Qualify with progressively more of the parent path:
+        # south_views, then shop_south_views, ...
+        for depth in range(2, len(parts) + 1):
+            candidate = "_".join(parts[-depth:])
+            if candidate not in reserved:
                 break
+        else:
+            suffix = next_suffix.get(group.name, 2)
+            while f"{group.name}_{suffix}" in reserved:
+                suffix += 1
+            candidate = f"{group.name}_{suffix}"
+            next_suffix[group.name] = suffix + 1
+        group.name = candidate
         used.add(group.name)
         reserved.add(group.name)
     return groups

@@ -509,3 +509,80 @@ def test_near_limit_row_after_an_oversized_row_is_still_returned():
         assert all(_size(page) <= MAX_BUDGET for page in pages)
         assert all(page["omitted"] == 3 - len(page["evidence"]) for page in pages)
         assert sum("no page can hold" in note for page in pages for note in page["limitations"]) == 1
+
+
+def test_add_test_locations_splits_matching_test_source_once(tmp_path: Path, commit_workspace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """PR #488: add_test_locations populates repo.matches at most once per matching test file."""
+    from repobrain_engine.hub import context_knowledge
+    from repobrain_engine.hub.context_index import Checkout
+
+    repo_root = tmp_path / "app"
+    (repo_root / "tests").mkdir(parents=True)
+    test_file = repo_root / "tests" / "test_billing.py"
+    source = (
+        "\ufefffrom billing import compute_tax as ct, apply_discount\n"
+        "def test_flow():\n"
+        "    ct(10)\n"
+        "    apply_discount(5)\n"
+        "    ct(20)\n"
+    )
+    test_file.write_text(source, encoding="utf-8")
+    (repo_root / "tests" / "test_noncall.py").write_text(
+        "# compute_tax(1)\nTEXT = 'apply_discount(2)'\n",
+        encoding="utf-8",
+    )
+    (repo_root / "tests" / "test_broken.py").write_text(
+        "def test_bad(:\n    compute_tax(1)\n",
+        encoding="utf-8",
+    )
+
+    commit_workspace(repo_root)
+
+    split_calls: list[str] = []
+    orig_read_source = context_knowledge.read_source
+
+    class _TrackedStr(str):
+        def splitlines(self, keepends: bool = False):
+            split_calls.append(self)
+            return super().splitlines(keepends=keepends)
+
+    def _wrapped_read_source(root: Path, rel: str):
+        text = orig_read_source(root, rel)
+        return _TrackedStr(text) if text is not None else None
+
+    monkeypatch.setattr(context_knowledge, "read_source", _wrapped_read_source)
+
+    repo = Checkout(
+        "app",
+        repo_root,
+        "deadbeef",
+        {"tests/test_billing.py", "tests/test_noncall.py", "tests/test_broken.py"},
+        False,
+        {},
+        True,
+    )
+    items = [
+        {"repo": "app", "path": "billing.py", "line": 1, "kind": "source", "symbol": "compute_tax"},
+        {"repo": "app", "path": "billing.py", "line": 5, "kind": "source", "symbol": "apply_discount"},
+    ]
+
+    context_knowledge.add_test_locations({"app": repo}, items)
+
+    # Exactly one splitlines() call for the two matched symbols in test_billing.py
+    assert len(split_calls) == 1
+    assert "tests/test_billing.py" in repo.matches
+    assert "tests/test_noncall.py" not in repo.matches
+    assert "tests/test_broken.py" not in repo.matches
+    test_rows = [row for row in items if row["kind"] == "test"]
+    assert {row["symbol"] for row in test_rows} == {"compute_tax", "apply_discount"}
+
+    # Pre-populated cache should not be re-split or overwritten
+    cached_list = repo.matches["tests/test_billing.py"]
+    split_calls.clear()
+    items_cached = [
+        {"repo": "app", "path": "billing.py", "line": 1, "kind": "source", "symbol": "compute_tax"},
+        {"repo": "app", "path": "billing.py", "line": 5, "kind": "source", "symbol": "apply_discount"},
+    ]
+    context_knowledge.add_test_locations({"app": repo}, items_cached)
+    assert len(split_calls) == 0
+    assert repo.matches["tests/test_billing.py"] is cached_list
