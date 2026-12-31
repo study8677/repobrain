@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from repobrain_engine.hub.ask_retrieval import _find_call_sites
 
 
@@ -187,3 +189,59 @@ def test_normalized_call_only_file_matches_both_ask_and_standalone_paths(tmp_pat
         tmp_path, ["orbit_flux"], files=[tmp_path / "impl.py", call_only], sites=sites2
     )
     assert sites2.calls["orbit_flux"] == [shifted]
+
+
+@pytest.mark.parametrize(
+    "mark", ["\x0c", "\x0b", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029", "\x07"]
+)
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"], ids=["lf", "crlf", "cr"])
+@pytest.mark.parametrize("trailing", [False, True], ids=["no-final-newline", "final-newline"])
+def test_python_evidence_uses_physical_lines(
+    tmp_path: Path, mark: str, newline: str, trailing: bool
+) -> None:
+    from repobrain_engine.hub import ask_retrieval
+
+    sample = tmp_path / "widget.py"
+    source = newline.join(
+        [
+            f"# before{mark}definition",
+            "def orbit_flux(value):",
+            f"    # inside{mark}body",
+            "    return value",
+            f"orbit_flux(1); orbit_flux(2)  # first{mark}pair",
+            "(client",
+            "    .orbit_flux(3))",
+        ]
+    )
+    if trailing:
+        source += newline
+    sample.write_bytes(source.encode("utf-8"))
+
+    expected = [
+        f"widget.py:5: orbit_flux(1); orbit_flux(2)  # first{mark}pair",
+        "widget.py:7: .orbit_flux(3))",
+    ]
+    for limit in (1, 8):
+        sites = ask_retrieval._CallSites(["orbit_flux"], limit=limit)
+        (definition,) = ask_retrieval._find_function_defs(
+            tmp_path, ["orbit_flux"], files=[sample], sites=sites
+        )
+        assert (definition["start"], definition["end"]) == (2, 4)
+        assert definition["snippet"] == (
+            f"def orbit_flux(value):\n    # inside{mark}body\n    return value"
+        )
+        assert sites.calls["orbit_flux"] == expected[:limit]
+        assert _find_call_sites(tmp_path, "orbit_flux", limit=limit) == expected[:limit]
+
+
+def test_shell_evidence_keeps_masked_comments_on_one_line(tmp_path: Path) -> None:
+    from repobrain_engine.hub import ask_retrieval
+
+    source = "orbit_flux() { true; }\r\n# note\u2028; orbit_flux hidden\r\norbit_flux now\r\n"
+    (tmp_path / "run.sh").write_bytes(source.encode("utf-8"))
+
+    sites = ask_retrieval._CallSites(["orbit_flux"], limit=8, shell=True)
+    ask_retrieval._find_shell_function_defs(tmp_path, ["orbit_flux"], sites=sites)
+    expected = ["run.sh:3: orbit_flux now"]
+    assert sites.calls["orbit_flux"] == expected
+    assert ask_retrieval._find_shell_call_sites(tmp_path, "orbit_flux") == expected
