@@ -2,9 +2,10 @@
 import shutil
 import subprocess
 from pathlib import Path
+from statistics import median
+from timeit import repeat
 
 import pytest
-
 from repobrain_engine.hub import ask_tools
 from repobrain_engine.hub._utils import run_git
 from repobrain_engine.hub.ask_tools import (
@@ -47,6 +48,92 @@ def test_search_code_with_file_pattern(tmp_path: Path) -> None:
     result = tools["search_code"]("login", file_pattern="*.py")
     assert "app.py" in result
     assert "app.js" not in result
+
+
+@pytest.fixture(params=["rg", "git", "python"])
+def search_paths(request, monkeypatch: pytest.MonkeyPatch):
+    """Call native backends directly so an accidental fallback fails the test."""
+    backend = request.param
+    if backend != "python" and not shutil.which(backend):
+        pytest.skip(f"{backend} unavailable")
+
+    def search(root: Path, glob: str) -> set[str]:
+        if backend == "python":
+            monkeypatch.setattr(ask_tools, "_search_with_rg", lambda *_: None)
+            monkeypatch.setattr(ask_tools, "_search_with_git_grep", lambda *_: None)
+            result = _make_tools(root)["search_code"]("needle", glob)
+            assert not result.startswith("Error")
+            lines = result.splitlines()[1:]
+        else:
+            run = ask_tools._search_with_rg if backend == "rg" else _search_with_git_grep
+            lines = run(root, "needle", glob)
+            assert lines is not None
+        return {line.partition(":")[0] for line in lines}
+
+    return search
+
+
+@pytest.mark.parametrize(("glob", "expected"), [
+    ("*.ts", {"root.ts", "src/a.ts", "src/ui/c.ts", "lib/src/d.ts"}),
+    ("**/*.ts", {"root.ts", "src/a.ts", "src/ui/c.ts", "lib/src/d.ts"}),
+    ("src/*.ts", {"src/a.ts"}),
+    ("./src/*.ts", {"src/a.ts"}),
+    ("/a.ts", set()),
+    ("src/**", {"src/a.ts", "src/ui/b.tsx", "src/ui/c.ts", "src/说明.py"}),
+    ("src/**/*.{ts,tsx}", {"src/a.ts", "src/ui/b.tsx", "src/ui/c.ts"}),
+    ("*.{py,tsx}", {"src/说明.py", "src/ui/b.tsx"}),
+    ("{src,lib/src}/?.ts", {"src/a.ts", "lib/src/d.ts"}),
+    ("src/*.[!p]*", {"src/a.ts"}),
+    ("**/[a-c].ts", {"src/a.ts", "src/ui/c.ts"}),
+    ("src/??.py", {"src/说明.py"}),
+    ("src/a**c.ts", set()),
+    ("*.[z-a]", set()),
+])
+def test_search_file_pattern_parity(tmp_path: Path, search_paths, glob, expected) -> None:
+    for name in (
+        "root.ts", "src/a.ts", "src/ui/b.tsx", "src/ui/c.ts", "lib/src/d.ts",
+        "src/说明.py", "src/node_modules/d.ts", "build/ignored.ts", "foo.egg-info/x.ts",
+    ):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("needle\n", encoding="utf-8")
+    assert search_paths(tmp_path, glob) == expected
+
+
+def test_search_filters_before_result_limit(tmp_path: Path, search_paths) -> None:
+    (tmp_path / "a.txt").write_text("needle\n" * 60, encoding="utf-8")
+    (tmp_path / "z.py").write_text("needle\n", encoding="utf-8")
+    assert search_paths(tmp_path, "*.{py,ts}") == {"z.py"}
+
+
+@pytest.mark.parametrize("count", [12, 24])
+def test_search_glob_repeated_wildcards_are_bounded(count: int) -> None:
+    name = "a" * (2 * count) + ".py"
+    for glob in ("*a" * count + "z.py", "{a,*}" * count + "z.py"):
+        matches = ask_tools._compile_file_pattern(glob)
+        assert matches(name.replace(".py", "z.py"))
+        assert not matches(name)
+        assert median(repeat(lambda matches=matches: matches(name), number=1, repeat=5)) < 0.005
+    recursive = ask_tools._compile_file_pattern("**/a/" * count + "z.py")
+    assert not recursive("a/" * (2 * count) + "x.py")
+
+
+def test_search_cannot_read_escaping_symlinks(tmp_path: Path, search_paths) -> None:
+    root = tmp_path / "work"
+    root.mkdir()
+    outside = tmp_path / "work-other"
+    outside.mkdir()
+    (outside / "secret.py").write_text("needle\n", encoding="utf-8")
+    (root / "visible.py").write_text("needle\n", encoding="utf-8")
+    try:
+        (root / "escape.py").symlink_to(outside / "secret.py")
+        (root / "linked").symlink_to(outside, target_is_directory=True)
+        (root / "loop.py").symlink_to("loop.py")
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+    for glob in ("*", "*.py", "**/*.{py,js}"):
+        assert search_paths(root, glob) == {"visible.py"}
+    assert search_paths(root, "linked/*.py") == set()
 
 
 def test_search_code_skips_node_modules(tmp_path: Path) -> None:
