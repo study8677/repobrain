@@ -62,10 +62,11 @@ def test_guardrail_offsets_reused_only_for_the_same_source_and_newlines():
 
 def test_retrieval_one_walk_and_exact_calls_per_name(tmp_path, monkeypatch):
     files = {
+        "calls.py": "Alpha(); Alpha(); beta()\n" * 10 + "gamma ()\n",
         "defs.py": "@wrap\nasync def Alpha(): pass\ndef enclosing():\n    def beta(): pass\n",
         "wide_name.py": "def ｇａｍｍａ(): pass\n",
         "unused.py": "def ignored(): pass\n" * 100,
-        "invalid.py": "def broken(:\n" + "Alpha(); Alpha(); beta()\n" * 10 + "gamma ()\n",
+        "invalid.py": "def broken(:\nAlpha(); beta()\n",
         "deploy": "#!/usr/bin/env bash\nrun_job() { true; }\n# run_job\nrun_job; run_job\n",
         "large.md": "irrelevant" * 20000,
         "node_modules/extra.py": "def beta(): pass\n",
@@ -86,8 +87,8 @@ def test_retrieval_one_walk_and_exact_calls_per_name(tmp_path, monkeypatch):
         with patch.object(os, "walk", wraps=os.walk) as walk, patch.object(ast, "parse", wraps=ast.parse) as parse:
             answer = ask._build_retrieval_semantic_answer(tmp_path, question)
             assert walk.call_count == 1
-            assert parse.call_count == 3
-    assert reads == Counter(["defs.py", "wide_name.py", "unused.py", "invalid.py"])
+            assert parse.call_count == 4
+    assert reads == Counter(["calls.py", "defs.py", "wide_name.py", "unused.py", "invalid.py"])
     expected = ["基于检索到的函数实现与调用关系:"]
     for name, location, snippet in (
         ("Alpha", "defs.py:2", "async def Alpha(): pass"),
@@ -96,15 +97,15 @@ def test_retrieval_one_walk_and_exact_calls_per_name(tmp_path, monkeypatch):
     ):
         expected.extend([f"- 函数 {name} 定义于 {location}", "```python", snippet, "```", "  相关调用:"])
         if name == "gamma":
-            expected.append("  - invalid.py:12: gamma ()")
+            expected.append("  - calls.py:11: gamma ()")
         else:
-            expected.extend(f"  - invalid.py:{n}: Alpha(); Alpha(); beta()" for n in range(2, 10))
+            expected.extend(f"  - calls.py:{n}: Alpha(); Alpha(); beta()" for n in range(1, 9))
     expected.extend([
         "- Shell 函数 run_job 定义于 deploy:2", "```bash", "run_job() { true; }", "```",
         "  相关调用:", "  - deploy:4: run_job; run_job",
     ])
     assert answer == "\n".join(expected)
-    assert ask._find_call_sites(tmp_path, "beta", limit=1) == ["invalid.py:2: Alpha(); Alpha(); beta()"]
+    assert ask._find_call_sites(tmp_path, "beta", limit=1) == ["calls.py:1: Alpha(); Alpha(); beta()"]
     assert ask._find_shell_call_sites(tmp_path, "run_job") == ["deploy:4: run_job; run_job"]
     atomic_write_text(tmp_path / "extra.py", "def beta(): pass\n")
     assert ask._build_retrieval_semantic_answer(tmp_path, question) is None
