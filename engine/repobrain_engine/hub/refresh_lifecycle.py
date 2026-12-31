@@ -91,8 +91,7 @@ def generation_config(
             "RB_SCAN_MAX_FILES", "RB_SCAN_TIMEOUT_SECONDS", "RB_SCAN_SAMPLE_FILES",
             "RB_KNOWLEDGE_GRAPH_FILE_LIMIT", "RB_SEMANTIC_FILE_LIMIT",
             "RB_AUTO_SPLIT_THRESHOLD", "RB_MAX_GROUP_CHARS", "RB_MAX_FILES_PER_GROUP",
-            "RB_REASONING_EFFORT",
-        )},
+        )} | {"RB_REASONING_EFFORT": settings.RB_REASONING_EFFORT},
     }
     if not scan_only:
         from .group_facts import FACTS_VERSION, facts_enabled

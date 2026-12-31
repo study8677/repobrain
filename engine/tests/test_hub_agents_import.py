@@ -54,6 +54,7 @@ def test_reasoning_effort_is_passed_through_model_settings_extra_body(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """RB_REASONING_EFFORT is sent through ModelSettings.extra_body."""
+    from repobrain_engine.config import Settings, use_request_settings
     from repobrain_engine.hub.agents import build_refresh_swarm
 
     class ModelSettings:
@@ -85,7 +86,8 @@ def test_reasoning_effort_is_passed_through_model_settings_extra_body(
     )
     monkeypatch.setenv("RB_REASONING_EFFORT", "high")
 
-    swarm = build_refresh_swarm("test-model")
+    with use_request_settings(Settings(_env_file=None)):
+        swarm = build_refresh_swarm("test-model")
 
     assert swarm.name == "ScanAnalyst"
     assert [agent.name for agent in Agent.instances] == [

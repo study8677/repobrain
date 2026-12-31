@@ -292,7 +292,7 @@ MCP server 实现：`engine/repobrain_engine/hub/mcp_server.py`
 ### 加快刷新速度
 - 提交后运行 `rb-refresh`，系统自动选择增量更新
 - 扫描排除项已内置（venv、node_modules、.git 等 — 参见 `engine/repobrain_engine/hub/_constants.py` 中的 `SKIP_DIRS`）
-- 使用更快的模型（例如 GPT-4o-mini 或 Claude 3.5 Haiku）
+- 使用 OpenAI 时，可尝试为 `gpt-6-luna` 设置 `RB_REASONING_EFFORT=low` 以加快刷新。
 
 ### 提高回答质量
 - 保持知识库最新（定期运行 `rb-refresh`）

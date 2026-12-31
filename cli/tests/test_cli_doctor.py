@@ -28,7 +28,7 @@ _CONFIG_HINT = (
 def isolated_provider(monkeypatch):
     """Keep the operator's real provider settings out of doctor tests."""
     for key in (
-        "OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL", "RB_HOST_RUNNER",
+        "OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_API_KEY", "OPENAI_MODEL", "RB_HOST_RUNNER",
         "RB_HOST_COMMAND", "RB_HOST_OUTPUT_MODE", "RB_REFRESH_SCAN_ONLY",
     ):
         monkeypatch.delenv(key, raising=False)
@@ -58,6 +58,18 @@ def test_export_quotes_and_empty_process_values_match_engine(tmp_path, monkeypat
         settings = Settings(PROJECT_ROOT=str(tmp_path), _env_file=str(tmp_path / ".env"))
         for name in values:
             assert getattr(settings, name) == values[name]
+
+
+def test_doctor_resolves_openai_api_base_before_probing(tmp_path, monkeypatch):
+    from rb_cli.doctor_provider import load_workspace_env, provider_routes
+
+    (tmp_path / ".env").write_text("OPENAI_BASE_URL=https://api.openai.com/v1\nOPENAI_MODEL=\n")
+    monkeypatch.setenv("OPENAI_BASE_URL", "")
+    monkeypatch.setenv("OPENAI_API_BASE", "https://gateway.invalid/v1")
+    _, values, _ = load_workspace_env(tmp_path)
+    assert values["OPENAI_BASE_URL"] == "https://gateway.invalid/v1"
+    assert provider_routes(values).ask == "api"
+    assert not provider_routes(values).problem
 
 
 def test_doctor_offline_by_default_and_explains_mixed_routes(tmp_path):

@@ -2,8 +2,9 @@ import os
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Iterator, List, Optional
-from pydantic import Field
+from typing import Iterator, List, Literal, Optional
+
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, EnvSettingsSource, SettingsConfigDict
 
 # Optional user-level defaults (~/.config/repobrain/.env). Only these two
@@ -13,6 +14,14 @@ from pydantic_settings import BaseSettings, EnvSettingsSource, SettingsConfigDic
 USER_ENV_RELATIVE_PATH = (".config", "repobrain", ".env")
 USER_ENV_KEYS = ("RB_HOST_RUNNER", "RB_HOST_COMMAND")
 API_BACKEND_KEYS = ("OPENAI_BASE_URL", "OPENAI_API_KEY")
+OPENAI_URL = "https://api.openai.com/v1"
+OPENAI_DEFAULT_MODEL = "gpt-6-luna"
+COMPATIBLE_DEFAULT_MODEL = "gpt-4o-mini"
+
+
+def is_openai_endpoint(base_url: str) -> bool:
+    """Only the implicit endpoint and OpenAI's public v1 URL have OpenAI capabilities."""
+    return not base_url or base_url.rstrip("/") == OPENAI_URL
 
 
 def read_user_env_defaults(home: Path | None = None) -> dict[str, str]:
@@ -117,7 +126,7 @@ class Settings(BaseSettings):
     # Stream Configuration
     STREAM_ENABLED: bool = Field(
         default=False,
-        description="Enable streaming for LLM responses via litellm. "
+        description="Enable streaming for LLM responses. "
         "Set to true for real-time token streaming.",
     )
     DEBUG_MODE: bool = False
@@ -135,14 +144,17 @@ class Settings(BaseSettings):
         default="",
         description="Base URL for OpenAI-compatible API (e.g., https://api.openai.com/v1 or http://localhost:11434/v1)",
     )
+    # Input-only alias. Resolve per source before Pydantic merges .env and process values.
+    OPENAI_API_BASE: str = Field(default="", exclude=True, repr=False)
     OPENAI_API_KEY: str = Field(
         default="",
         description="API key for OpenAI-compatible endpoint. Leave blank if not required.",
     )
     OPENAI_MODEL: str = Field(
-        default="gpt-4o-mini",
-        description="Default model name for OpenAI-compatible chat completions.",
+        default=OPENAI_DEFAULT_MODEL,
+        description="Model ID. Custom endpoints retain the previous default for compatibility.",
     )
+    RB_REASONING_EFFORT: Literal["", "none", "minimal", "low", "medium", "high", "xhigh", "max"] = ""
 
     # Local host runner (experimental, no API key) Configuration
     RB_HOST_RUNNER: str = Field(
@@ -246,8 +258,43 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
+    @classmethod
+    def settings_customise_sources(
+        cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings,
+    ):
+        def resolve_endpoint(source):
+            values = source()
+            # AliasChoices stops at a present but empty OPENAI_BASE_URL, which
+            # could send a custom provider's requests to OpenAI instead.
+            if "OPENAI_API_BASE" in values:
+                alias = values.pop("OPENAI_API_BASE")
+                if not str(values.get("OPENAI_BASE_URL", "")).strip():
+                    values["OPENAI_BASE_URL"] = alias
+            return values
+
+        return (
+            lambda: resolve_endpoint(init_settings),
+            lambda: resolve_endpoint(env_settings),
+            lambda: resolve_endpoint(dotenv_settings),
+            lambda: resolve_endpoint(file_secret_settings),
+        )
+
+    @field_validator("RB_REASONING_EFFORT", mode="before")
+    @classmethod
+    def normalize_reasoning_effort(cls, value: object) -> object:
+        return value.strip().lower() if isinstance(value, str) else value
+
+    @field_validator("OPENAI_BASE_URL", "OPENAI_MODEL")
+    @classmethod
+    def strip_provider_values(cls, value: str) -> str:
+        return value.strip()
+
     def model_post_init(self, __context) -> None:
-        """Apply the user-level runner defaults after normal env/.env loading."""
+        """Resolve endpoint-specific defaults after all settings sources have merged."""
+        if "OPENAI_MODEL" not in self.model_fields_set or not self.OPENAI_MODEL:
+            self.OPENAI_MODEL = (
+                OPENAI_DEFAULT_MODEL if is_openai_endpoint(self.OPENAI_BASE_URL) else COMPATIBLE_DEFAULT_MODEL
+            )
         _apply_user_env_defaults(self)
 
     @property

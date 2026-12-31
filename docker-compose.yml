@@ -6,9 +6,10 @@ services:
       - path: .env
         required: false
     environment:
-      - OPENAI_BASE_URL=${OPENAI_BASE_URL:-}
+      - OPENAI_BASE_URL=${OPENAI_BASE_URL:-${OPENAI_API_BASE:-}}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - OPENAI_MODEL=${OPENAI_MODEL:-}
+      - RB_REASONING_EFFORT=${RB_REASONING_EFFORT:-}
       - GOOGLE_API_KEY=${GOOGLE_API_KEY:-}
       - GEMINI_MODEL_NAME=${GEMINI_MODEL_NAME:-}
       - AGENT_NAME=${AGENT_NAME:-RepoBrainAgent}

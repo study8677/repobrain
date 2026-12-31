@@ -38,7 +38,7 @@ Present these options. **List the detected local CLIs first** (they need no API 
 向用户展示以下选项。**优先列出探测到的本地 CLI**（无需 API key），再列 API-key 提供商：
 
 - **本地 CLI（无 API key）** — pick this if `codex` / `trae-cli` / `claude` / `gemini` was detected. Drives your already-logged-in CLI for both `rb-ask` and `rb-refresh`.
-- **OpenAI** — gpt-4o-mini / gpt-4o
+- **OpenAI** — gpt-6-luna
 - **DeepSeek** — cheap, strong on code
 - **Groq** — fast, free tier
 - **阿里灵积 (DashScope)** — qwen 系列
@@ -60,13 +60,17 @@ Use this table to set the URL and suggest a model based on the provider:
 
 | Provider / 提供商 | `OPENAI_BASE_URL` | Suggested `OPENAI_MODEL` / 建议模型 |
 |---|---|---|
-| OpenAI | `https://api.openai.com/v1` | `gpt-4o-mini` |
+| OpenAI | `https://api.openai.com/v1` | `gpt-6-luna` |
 | DeepSeek | `https://api.deepseek.com/v1` | `deepseek-chat` |
 | Groq | `https://api.groq.com/openai/v1` | `llama-3.3-70b-versatile` |
 | 阿里灵积 | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-max` |
 | NVIDIA NIM | `https://integrate.api.nvidia.com/v1` | `meta/llama-3.3-70b-instruct` |
 | Ollama 本地 | `http://localhost:11434/v1` | `llama3.2` (key can be `ollama`) |
 | 其他 | ask the user | ask the user |
+
+For existing OpenAI setups, replace an explicit `OPENAI_MODEL=gpt-4o-mini` with `OPENAI_MODEL=gpt-6-luna` before [January 14, 2027](https://developers.openai.com/api/docs/deprecations). For a custom endpoint, including one configured with `OPENAI_API_BASE`, keep the provider's model ID. Confirm it supports Chat Completions and function tools.
+
+已有 OpenAI 配置如显式指定了 `OPENAI_MODEL=gpt-4o-mini`，请在 2027 年 1 月 14 日前改为 `OPENAI_MODEL=gpt-6-luna`。自定义端点（包括通过 `OPENAI_API_BASE` 配置的端点）请保留提供商的模型 ID，并确认支持 Chat Completions 和函数工具。
 
 For non-Ollama providers ask the user to paste their key. For Ollama use `OPENAI_API_KEY=ollama`, or leave it blank (a keyless server does not check it).
 

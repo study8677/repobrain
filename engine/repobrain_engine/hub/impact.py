@@ -159,16 +159,11 @@ def _extract_json(raw: object) -> dict[str, object]:
 
 
 async def _run_json_agent(*, name: str, instructions: str, prompt: str, model: object) -> dict[str, object]:
-    from agents import Agent, Runner
+    from agents import Runner
 
-    from repobrain_engine.hub.agents import _get_model_settings_kwargs
+    from .agents import create_agent
 
-    agent = Agent(
-        name=name,
-        instructions=instructions,
-        model=model,
-        **_get_model_settings_kwargs(),
-    )
+    agent = create_agent(name=name, instructions=instructions, model=model)
     result = await _run_with_retry(
         Runner.run, agent, prompt, max_turns=1, timeout=module_agent_timeout(),
         context=name, stage="impact_plan", status=_usage.get(),

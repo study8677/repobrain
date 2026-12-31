@@ -302,7 +302,7 @@ MCP server implementation: `engine/repobrain_engine/hub/mcp_server.py`
 ### Speed Up Refresh
 - Run `rb-refresh` after commits; it selects incremental updates automatically
 - Scan exclusions are built-in (venv, node_modules, .git, etc. — see `SKIP_DIRS` in `engine/repobrain_engine/hub/_constants.py`)
-- Use faster models (e.g., GPT-4o-mini or Claude 3.5 Haiku)
+- For faster OpenAI refreshes, try `gpt-6-luna` with `RB_REASONING_EFFORT=low`.
 
 ### Improve Answer Quality
 - Keep knowledge base up to date (run `rb-refresh` regularly)
