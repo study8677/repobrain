@@ -2,11 +2,15 @@
 
 import importlib.util
 import inspect
+import logging
 import os
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
+from repobrain_engine.hub._utils import redact_secrets
 
+logger = logging.getLogger(__name__)
 _SKILLS_CACHE: dict[str, tuple[dict[str, Callable[..., Any]], str]] = {}
 
 
@@ -76,9 +80,8 @@ def load_skills(agent_tools: dict[str, Callable[..., Any]]) -> str:
                             count += 1
                     if verbose:
                         print(f"     ✓ Loaded {count} tools from tools.py")
-            except Exception as e:
-                if verbose:
-                    print(f"     ❌ Failed to load tools: {e}")
+            except Exception as exc:  # noqa: BLE001 - isolate arbitrary skill import errors
+                logger.warning("Failed to load %s tools: %s", skill_name, redact_secrets(exc))
         
         # 2. Load Documentation (SKILL.md)
         doc_file = skill_path / "SKILL.md"
@@ -89,9 +92,8 @@ def load_skills(agent_tools: dict[str, Callable[..., Any]]) -> str:
                     skill_docs.append(f"\n--- SKILL: {skill_name} ---\n{content}")
                     if verbose:
                         print("     ✓ Loaded documentation from SKILL.md")
-            except Exception as e:
-                if verbose:
-                    print(f"     ❌ Failed to load docs: {e}")
+            except (OSError, UnicodeError) as exc:
+                logger.warning("Failed to load %s docs: %s", skill_name, redact_secrets(exc))
 
     docs = "\n".join(skill_docs)
     _SKILLS_CACHE[cache_key] = (discovered_tools, docs)

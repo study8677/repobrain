@@ -10,13 +10,14 @@ These tests verify:
 
 import json
 import os
-import pytest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch, AsyncMock
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 # Test configuration
-from repobrain_engine.config import settings, MCPServerConfig
+from repobrain_engine.config import MCPServerConfig, settings
 
 
 class TestMCPServerConfig:
@@ -124,7 +125,11 @@ class TestMCPClientManager:
     def test_import_mcp_client(self):
         """Test that mcp_client module can be imported."""
         try:
-            from repobrain_engine.mcp_client import MCPClientManager, MCPTool, MCPServerConnection
+            from repobrain_engine.mcp_client import (
+                MCPClientManager,
+                MCPServerConnection,
+                MCPTool,
+            )
 
             assert MCPClientManager is not None
             assert MCPTool is not None
@@ -168,9 +173,9 @@ class TestMCPTools:
     def test_import_mcp_tools(self):
         """Test that mcp_tools module can be imported."""
         from repobrain_engine.tools.mcp_tools import (
+            get_mcp_tool_help,
             list_mcp_servers,
             list_mcp_tools,
-            get_mcp_tool_help,
             mcp_health_check,
         )
 
@@ -181,7 +186,7 @@ class TestMCPTools:
 
     def test_list_mcp_servers_no_manager(self):
         """Test list_mcp_servers when manager is not initialized."""
-        from repobrain_engine.tools.mcp_tools import list_mcp_servers, _set_mcp_manager
+        from repobrain_engine.tools.mcp_tools import _set_mcp_manager, list_mcp_servers
 
         # Ensure no manager is set
         _set_mcp_manager(None)
@@ -191,7 +196,7 @@ class TestMCPTools:
 
     def test_list_mcp_tools_no_manager(self):
         """Test list_mcp_tools when manager is not initialized."""
-        from repobrain_engine.tools.mcp_tools import list_mcp_tools, _set_mcp_manager
+        from repobrain_engine.tools.mcp_tools import _set_mcp_manager, list_mcp_tools
 
         _set_mcp_manager(None)
 
@@ -200,7 +205,7 @@ class TestMCPTools:
 
     def test_get_mcp_tool_help_no_manager(self):
         """Test get_mcp_tool_help when manager is not initialized."""
-        from repobrain_engine.tools.mcp_tools import get_mcp_tool_help, _set_mcp_manager
+        from repobrain_engine.tools.mcp_tools import _set_mcp_manager, get_mcp_tool_help
 
         _set_mcp_manager(None)
 
@@ -209,7 +214,7 @@ class TestMCPTools:
 
     def test_mcp_health_check_no_manager(self):
         """Test mcp_health_check when manager is not initialized."""
-        from repobrain_engine.tools.mcp_tools import mcp_health_check, _set_mcp_manager
+        from repobrain_engine.tools.mcp_tools import _set_mcp_manager, mcp_health_check
 
         _set_mcp_manager(None)
 
@@ -220,9 +225,27 @@ class TestMCPTools:
 class TestMCPToolsMocked:
     """Tests for MCP tools with mocked manager."""
 
+    @pytest.mark.parametrize("tool", ["list_mcp_servers", "mcp_health_check"])
+    def test_status_diagnostics_redact_backend_errors(self, monkeypatch, tool):
+        from repobrain_engine.tools import mcp_tools
+
+        secret = "sk-test1234567890"
+        manager = MagicMock()
+        monkeypatch.setattr(mcp_tools, "_get_mcp_manager", lambda: manager)
+        manager.get_status.return_value = {
+            "enabled": True,
+            "servers": {"example": {"connected": False, "transport": "stdio", "error": f"offline {secret}"}},
+        }
+        report = getattr(mcp_tools, tool)
+        status = report()
+        assert "offline" in status and secret not in status
+        manager.get_status.side_effect = RuntimeError(f"disconnected {secret}")
+        error = report()
+        assert "disconnected" in error and secret not in error
+
     def test_list_mcp_servers_with_mock_manager(self):
         """Test list_mcp_servers with a mocked manager."""
-        from repobrain_engine.tools.mcp_tools import list_mcp_servers, _set_mcp_manager
+        from repobrain_engine.tools.mcp_tools import _set_mcp_manager, list_mcp_servers
 
         # Create mock manager
         mock_manager = MagicMock()
@@ -259,8 +282,8 @@ class TestMCPToolsMocked:
 
     def test_list_mcp_tools_with_mock_manager(self):
         """Test list_mcp_tools with mocked tools."""
-        from repobrain_engine.tools.mcp_tools import list_mcp_tools, _set_mcp_manager
         from repobrain_engine.mcp_client import MCPTool
+        from repobrain_engine.tools.mcp_tools import _set_mcp_manager, list_mcp_tools
 
         mock_tool = MCPTool(
             name="create_issue",
@@ -313,6 +336,7 @@ class TestMCPClientManagerConfigLoading:
     def test_load_config_filters_disabled_servers(self):
         """Test that disabled servers are filtered out."""
         import tempfile
+
         from repobrain_engine.mcp_client import MCPClientManager
 
         # Create temp config with one enabled, one disabled
@@ -352,7 +376,11 @@ class TestMCPToolWrapper:
 
     def test_tool_wrapper_metadata(self):
         """Test that tool wrappers have correct metadata."""
-        from repobrain_engine.mcp_client import MCPClientManager, MCPServerConnection, MCPTool
+        from repobrain_engine.mcp_client import (
+            MCPClientManager,
+            MCPServerConnection,
+            MCPTool,
+        )
 
         config = MCPServerConfig(name="test", transport="stdio", command="echo")
         connection = MCPServerConnection(config=config, connected=True)
