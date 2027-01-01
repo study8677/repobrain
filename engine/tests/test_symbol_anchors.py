@@ -5,7 +5,6 @@ import json
 import pytest
 from repobrain_engine.hub import living_anchors
 from repobrain_engine.hub import living_knowledge as lk
-from repobrain_engine.hub._guardrail_index import StagedFiles
 from repobrain_engine.hub._utils import run_git
 from repobrain_engine.hub.storage import atomic_write_text
 
@@ -183,7 +182,11 @@ def test_index_snapshot_independent_of_dirty_tree(tmp_path, commit_workspace):
     atomic_write_text(path, "# staged\n" + SOURCE)
     assert run_git(["add", "pay.py"], cwd=tmp_path).returncode == 0
     atomic_write_text(path, SOURCE.replace("20", "0"))
-    staged = lk.verify_record_freshness(tmp_path, record, index=StagedFiles(tmp_path, None))
+    snapshot = run_git(["show", ":pay.py"], cwd=tmp_path, binary=True)
+    assert snapshot.returncode == 0
+    staged = lk.verify_record_freshness(
+        tmp_path, record, _sources={"pay.py": living_anchors.AnchorSource(snapshot.stdout)}
+    )
     assert staged["is_fresh"] and staged["anchors"][0]["line"] == 4
     assert lk.verify_record_freshness(tmp_path, record)["is_drifted"]
 

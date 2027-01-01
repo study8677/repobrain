@@ -20,7 +20,7 @@ from repobrain_engine.hub._constants import SOURCE_CODE_EXTS
 from repobrain_engine.hub.semantic_index import SemanticIndex, build_semantic_index
 
 if TYPE_CHECKING:
-    from repobrain_engine.hub.language_adapters import FileSemantics, SymbolDef
+    from repobrain_engine.hub.language_adapters import SymbolDef
     from repobrain_engine.hub.scanner import ScanReport
 
 _DEFAULT_GRAPH_FILE_LIMIT: int | None = None

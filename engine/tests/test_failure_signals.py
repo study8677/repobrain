@@ -7,7 +7,7 @@ from repobrain_engine.hub import failure_signals as fs
 from repobrain_engine.hub import living_knowledge as lk
 from repobrain_engine.hub._utils import run_git
 from repobrain_engine.hub.pitfall_extraction import log_mistake
-from repobrain_engine.hub.storage import atomic_write_json, atomic_write_text
+from repobrain_engine.hub.storage import atomic_write_text
 
 PYTEST = """________________ test_round[usd] ________________
 tests/test_pay.py:14: in test_round
@@ -437,12 +437,10 @@ def test_idempotent_report_import_redacts_and_never_activates(tmp_path):
         assert item["occurrence_count"] == 1
         assert (item["status"], item["authority"], item["enforcement"]) == (
             "candidate_draft", "auto_captured", "advisory_only")
-        with pytest.raises(ValueError, match="corrective diff"):
-            fs.approve_candidate_rule(tmp_path, item["id"], approver="reviewer")
-    assert not lk.load_guardrails(tmp_path) and not lk.load_pitfalls(tmp_path)
+    assert not lk.load_pitfalls(tmp_path)
 
 
-def test_normalization_and_concurrent_replay(tmp_path):
+def test_normalization_and_concurrent_import(tmp_path):
     assert fs.incident_fingerprint("Go", ["a\\b.go", "c.go"], "foo  bar", "run") == (
         fs.incident_fingerprint("go", ["c.go", "./a/b.go"], "foo bar", "run"))
     def capture(i):
@@ -473,108 +471,6 @@ def staged(tmp_path):
     return log_mistake(tmp_path, from_diff="staged")["incident_id"]
 
 
-def test_explicit_approval_and_full_snapshot_replay_required(tmp_path, staged):
-    with pytest.raises(ValueError, match="replay"):
-        fs.approve_candidate_rule(tmp_path, staged, approver="reviewer")
-    result = fs.verify_candidate_replay(tmp_path, staged, clean_controls=["# round(value)\nexact(value)"])
-    assert result["verified"] and result["bad_hits"] == [1] and result["good_hits"] == []
-    with pytest.raises(ValueError, match="approver"):
-        fs.approve_candidate_rule(tmp_path, staged, approver=" ")
-    assert not lk.load_guardrails(tmp_path) and not lk.load_pitfalls(tmp_path)
-    approved = fs.approve_candidate_rule(tmp_path, staged, approver="reviewer")
-    assert approved["authority"] == "human_approved" and approved["enforcement"] == "blocking"
-    assert fs.approve_candidate_rule(tmp_path, staged, approver="reviewer") == approved
-    assert log_mistake(tmp_path, from_diff="staged")["occurrence_count"] == 1
-    pitfall, = lk.load_pitfalls(tmp_path)
-    assert pitfall["recurrence_count"] == 1
-    assert lk.check_guardrails(tmp_path)["passed"]
-    atomic_write_text(tmp_path / "pay.py", "total = round(value)\n")
-    assert lk.check_guardrails(tmp_path)["exit_code"] == 1
-
-
-@pytest.mark.parametrize("change", ["both_missing", "pitfall_missing", "rule_missing", "inactive", "rule_changed"])
-def test_repeat_approval_rejects_out_of_sync_stores(tmp_path, staged, change):
-    fs.verify_candidate_replay(tmp_path, staged)
-    approved = fs.approve_candidate_rule(tmp_path, staged, approver="alice")
-    assert fs.approve_candidate_rule(tmp_path, staged, approver="bob") == approved
-    control = tmp_path / ".repobrain"
-    pitfalls = control / lk.PITFALLS_FILENAME
-    rules = control / lk.GUARDRAILS_FILENAME
-    if change in {"both_missing", "pitfall_missing"}:
-        pitfalls.rename(tmp_path / pitfalls.name)
-    if change in {"both_missing", "rule_missing"}:
-        rules.rename(tmp_path / rules.name)
-    if change == "inactive":
-        record = json.loads(pitfalls.read_text(encoding="utf-8"))
-        record["status"] = "active"
-        atomic_write_text(pitfalls, json.dumps(record))
-    if change == "rule_changed":
-        envelope = json.loads(rules.read_text(encoding="utf-8"))
-        envelope["guardrails"][0]["forbidden_calls"] = ["other"]
-        atomic_write_json(rules, envelope)
-    with pytest.raises(ValueError, match="out of sync"):
-        fs.approve_candidate_rule(tmp_path, staged, approver="bob")
-
-
-def test_false_positive_on_clean_control_prevents_approval(tmp_path, staged):
-    result = fs.verify_candidate_replay(tmp_path, staged, clean_controls=["nearest = round\nnearest(other)"])
-    assert not result["verified"] and result["control_hits"] == [[2]]
-    assert not fs.verify_candidate_replay(tmp_path, staged)["verified"]
-    with pytest.raises(ValueError, match="replay"):
-        fs.approve_candidate_rule(tmp_path, staged, approver="reviewer")
-    assert not lk.load_guardrails(tmp_path)
-
-
-@pytest.mark.parametrize("control,hits", [
-    ("[f(1) for f in (str,)]", []),
-    ("[f for f in (str,)]\nf(1.5)", [3]),
-])
-def test_replay_distinguishes_comprehension_target_from_outer_alias(tmp_path, staged, control, hits):
-    result = fs.verify_candidate_replay(
-        tmp_path, staged, clean_controls=["from builtins import round as f\n" + control],
-    )
-    assert result["control_hits"] == [hits]
-    assert result["verified"] == (not hits)
-
-
-def test_interrupted_replay_keeps_counterexample_and_blocks_approval(tmp_path, staged):
-    assert fs.verify_candidate_replay(tmp_path, staged)["verified"]
-    with pytest.raises(ValueError, match="Cannot replay pay.py"):
-        fs.verify_candidate_replay(tmp_path, staged, clean_controls=["round(3)", "(!"])
-    with pytest.raises(ValueError, match="replay"):
-        fs.approve_candidate_rule(tmp_path, staged, approver="reviewer")
-    assert not lk.load_guardrails(tmp_path) and not lk.load_pitfalls(tmp_path)
-    result = fs.verify_candidate_replay(tmp_path, staged)
-    assert not result["verified"] and result["control_hits"] == [[1]]
-
-
-def test_edit_after_replay_invalidates_approval(tmp_path, staged):
-    fs.verify_candidate_replay(tmp_path, staged)
-    path = tmp_path / ".repobrain" / fs.DRAFTS_FILENAME
-    draft = json.loads(path.read_text(encoding="utf-8"))
-    draft["candidate_forbidden_call"] = "unrelated"
-    atomic_write_text(path, json.dumps(draft))
-    with pytest.raises(ValueError, match="changed"):
-        fs.approve_candidate_rule(tmp_path, staged, approver="reviewer")
-    assert not fs.verify_candidate_replay(tmp_path, staged)["verified"]
-    assert not lk.load_guardrails(tmp_path)
-
-
-def test_interrupted_approval_is_recoverable(tmp_path, staged, monkeypatch):
-    fs.verify_candidate_replay(tmp_path, staged)
-    def fail(*args, **kwargs):
-        raise OSError("disk full")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(fs, "atomic_write_text", fail)
-        with pytest.raises(OSError, match="disk full"):
-            fs.approve_candidate_rule(tmp_path, staged, approver="reviewer")
-    fs.approve_candidate_rule(tmp_path, staged, approver="reviewer")
-    pitfall, = lk.load_pitfalls(tmp_path)
-    assert pitfall["recurrence_count"] == 1
-    assert len(lk.load_guardrails(tmp_path)) == 1
-
-
 def test_capture_report_and_diff_links_only_matching_production_frame(tmp_path):
     def git(*args):
         result = run_git(args, cwd=tmp_path)
@@ -595,7 +491,7 @@ def test_capture_report_and_diff_links_only_matching_production_frame(tmp_path):
     assert preview == [failure, review, unrelated, draft]
     assert draft["related_incidents"] == sorted([failure["id"], review["id"]])
     assert draft["confidence"] == draft["specificity"]
-    assert fs.verify_candidate_replay(tmp_path, draft["id"])["bad_hits"] == [27]
+    assert draft["bad_span"] == [27, 27]
     assert not lk.load_pitfalls(tmp_path)
 
 
@@ -614,7 +510,6 @@ def test_reimport_correction_links_both_runs(tmp_path):
 
 
 def test_reimport_correction_merges_new_incidents_without_replacing_baseline(tmp_path, staged):
-    fs.verify_candidate_replay(tmp_path, staged)
     path = tmp_path / ".repobrain" / fs.DRAFTS_FILENAME
     original = json.loads(path.read_text(encoding="utf-8"))
     report = "pay.py:1: ValueError\nFAILED tests/test_pay.py::test_pay - ValueError"
@@ -631,17 +526,6 @@ def test_reimport_correction_merges_new_incidents_without_replacing_baseline(tmp
     assert preview == [two, expected]
     assert fs.ingest_failure_signals(tmp_path, source_id="two", dry_run=False, **args) == preview
     assert log_mistake(tmp_path, from_diff="staged")["draft"] == expected
-
-
-def test_replay_rejects_bad_and_good_both_matching(tmp_path, staged):
-    path = tmp_path / ".repobrain" / fs.DRAFTS_FILENAME
-    draft = json.loads(path.read_text(encoding="utf-8"))
-    draft.update(candidate_forbidden_call=None, candidate_matcher="regex", candidate_forbidden_regex="total")
-    atomic_write_text(path, json.dumps(draft))
-    replay = fs.verify_candidate_replay(tmp_path, staged)
-    assert not replay["verified"] and replay["bad_hits"] == replay["good_hits"] == [1]
-    with pytest.raises(ValueError, match="replay"):
-        fs.approve_candidate_rule(tmp_path, staged, approver="reviewer")
 
 
 def test_oversized_report_and_malformed_review_fail_before_writing(tmp_path):

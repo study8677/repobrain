@@ -1,9 +1,4 @@
-"""Code retrieval helpers for the ask pipeline.
-
-Lightweight AST/regex code evidence builders used by ``ask_pipeline`` to gather
-function definitions, call sites, and blueprint registrations directly from the
-workspace.
-"""
+"""Find source definitions, call sites and registrations for local Ask evidence."""
 from __future__ import annotations
 
 import json
@@ -13,7 +8,6 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from repobrain_engine.hub._constants import SKIP_DIRS
-from repobrain_engine.hub._universal_lexer import strip_comments_and_strings
 from repobrain_engine.hub._utils import (
     linked_directory,
     read_source_bytes,
@@ -182,10 +176,42 @@ def _find_call_sites(workspace: Path, func_name: str, limit: int = 12) -> list[s
     return calls
 
 
+_SHELL_TRIVIA = re.compile(
+    r"""(?<![^\s;&|()<>])\#[^\n]*|\\.|'[^']*(?:'|\Z)"""
+    r'''|\$'(?:\\[\s\S]|[^'\\])*(?:'|\Z)|"(?:\\[\s\S]|[^"\\])*(?:"|\Z)'''
+    r"|`(?:\\[\s\S]|[^`\\])*(?:`|\Z)"
+    r"""|(?<!<)<<(?P<tabs>-?)[ \t]*(?P<label>'[^'\n]+'|"[^"\n]+"|[a-zA-Z_][\w-]*)"""
+    r"(?=[ \t]*(?:[|;&#][^\n]*)?\n)"
+)
+
+
+def _mask_shell(source: str) -> str:
+    """Hide quoted text, comments and heredoc bodies while preserving line and column offsets."""
+    pieces = []
+    pos = 0
+    while match := _SHELL_TRIVIA.search(source, pos):
+        pieces.append(source[pos:match.start()])
+        pos = match.end()
+        if match["label"]:
+            label = match["label"].strip("'\"")
+            indent = r"\t*" if match["tabs"] else ""
+            body = source.index("\n", pos)
+            end = re.compile(rf"^{indent}{re.escape(label)}$", re.MULTILINE).search(source, body)
+            # Commands on a pipe after the delimiter are still code.
+            pieces.append(" " * len(match[0]))
+            pieces.append(_mask_shell(source[pos:body]))
+            pos = end.end() if end else len(source)
+            pieces.append(re.sub(r"[^\n]", " ", source[body:pos]))
+        else:
+            pieces.append(re.sub(r"[^\n]", " ", match[0]))
+    pieces.append(source[pos:])
+    return "".join(pieces)
+
+
 def _shell_lines(data: bytes) -> tuple[list[str], list[str]]:
     """Keep display text aligned with shell code, including for extensionless scripts."""
     source = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
-    masked = strip_comments_and_strings(source, "script.sh")
+    masked = _mask_shell(source)
     return source.removesuffix("\n").split("\n"), masked.removesuffix("\n").split("\n")
 
 

@@ -2,34 +2,29 @@
 from __future__ import annotations
 
 import re
-import tokenize
 from collections.abc import Iterator
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from subprocess import TimeoutExpired
 from typing import Any
 
-from . import living_knowledge as lk
 from ._constants import SOURCE_CODE_EXTS
-from ._guardrail_matchers import PYTHON_SUFFIXES, Source
 from ._mistake_patterns import Mistake, analyze_replacement
 from ._source_paths import is_test_path
 from ._utils import redact_secrets, run_git, should_skip_dir
-from .failure_signals import (
+from .failure_signals import ingest_failure_signals, parse_test_failures
+from .pitfalls.drafts import (
     DRAFTS_FILENAME,
-    _capture,
-    approve_candidate_rule,
     candidate_draft,
+    capture,
     incident_fingerprint,
-    ingest_failure_signals,
-    parse_test_failures,
-    read_blob,
-    verify_candidate_replay,
 )
+from .pitfalls.files import _workspace_root
+from .pitfalls.models import MAX_SCAN_BYTES
 
 __all__ = [
-    "DRAFTS_FILENAME", "approve_candidate_rule", "diff_candidate", "extract_pitfalls",
-    "incident_fingerprint", "ingest_failure_signals", "log_mistake", "verify_candidate_replay",
+    "DRAFTS_FILENAME", "diff_candidate", "extract_pitfalls",
+    "incident_fingerprint", "ingest_failure_signals", "log_mistake",
 ]
 
 _EXTENSIONS = SOURCE_CODE_EXTS | {".sql", ".bash", ".zsh", ".cc", ".cxx", ".mjs", ".cjs", ".mts", ".cts"}
@@ -44,6 +39,24 @@ def _git(root: Path, *args: str) -> str:
     if result.returncode:
         raise RuntimeError(redact_secrets(result.stderr.strip() or f"git {args[0]} failed."))
     return result.stdout
+
+
+def read_blob(root: Path, spec: str) -> bytes:
+    """Read bytes directly from the selected object, including :./path in the index."""
+    try:
+        size = run_git(["cat-file", "-s", spec], cwd=root)
+        if size.returncode:
+            raise RuntimeError(redact_secrets(size.stderr.strip() or "Cannot size Git blob."))
+        if int(size.stdout) > MAX_SCAN_BYTES:
+            raise ValueError("Git blob exceeds MAX_SCAN_BYTES.")
+        blob = run_git(["show", "--no-textconv", spec], cwd=root, binary=True)
+    except TimeoutExpired:
+        raise RuntimeError("Git blob read timed out.") from None
+    if blob.returncode:
+        raise RuntimeError(redact_secrets(blob.stderr.decode("utf-8", errors="replace").strip()))
+    if len(blob.stdout) != int(size.stdout):
+        raise ValueError("Git blob changed during capture.")
+    return blob.stdout
 
 
 def _production_path(name: str) -> bool:
@@ -139,7 +152,7 @@ def _draft(root: Path, raw: str, *, commit: str | None = None, message: str = ""
         elif removed and _production_path(name):
             current = root / name
             if source in {"staged", "commit"} or (
-                current.resolve() == current and current.is_file() and current.stat().st_size <= lk.MAX_SCAN_BYTES
+                current.resolve() == current and current.is_file() and current.stat().st_size <= MAX_SCAN_BYTES
             ):
                 production.append((name, added, removed, patch))
     primary = ""
@@ -153,39 +166,28 @@ def _draft(root: Path, raw: str, *, commit: str | None = None, message: str = ""
         blobs = re.search(r"(?m)^index ([0-9a-f]+)\.\.([0-9a-f]+)(?: (\d+))?$", patch)
         if not blobs or (blobs[3] and not blobs[3].startswith("100")):
             continue
-        snapshots = []
+        data = None
         for old, new, span in _edits(patch):
             candidate = analyze_replacement(old, new)
             if not candidate or candidate.specificity < minimum or (best and candidate.specificity < best.specificity):
                 continue
-            pattern = lk._executable_pattern(candidate.regex, True)
-            try:
-                if not snapshots:
-                    if source == "staged":
-                        data = read_blob(root, f":./{name}")
-                        if _git(root, "rev-parse", f":./{name}").strip() != blobs[2]:
-                            raise RuntimeError("Index changed during capture.")
-                    elif commit:
-                        data = read_blob(root, blobs[2])
-                    else:
-                        data = (root / name).read_bytes()
-                    snapshots.append(Source(name, data))
-                    if not source:
-                        snapshots.append(Source(name, (root / name).read_bytes()))
-                call = candidate.call if snapshots[0].suffix in PYTHON_SUFFIXES else None
-                if call:
-                    if any(snapshot.match_call_universal(call) for snapshot in snapshots):
-                        continue
-                elif any(pattern.search(snapshot.code, timeout=lk.REGEX_TIMEOUT_SECONDS) for snapshot in snapshots):
-                    continue
-            except (SyntaxError, tokenize.TokenError, RecursionError, UnicodeError, TimeoutError) as exc:
-                raise lk.LivingKnowledgeError(redact_secrets(f"Cannot analyze {name}: {exc}")) from exc
+            if data is None:
+                if source == "staged" or commit:
+                    data = read_blob(root, blobs[2])
+                else:
+                    data = (root / name).read_bytes()
+                # Historical lessons must still apply to the current file.
+                snapshots = [data]
+                if not source:
+                    snapshots.append((root / name).read_bytes())
+                texts = [snapshot.decode("utf-8", errors="replace") for snapshot in snapshots]
+            if any(re.search(candidate.regex, text) for text in texts):
+                continue
             if best and candidate.specificity == best.specificity:
                 if (name, candidate.regex) != (primary, best.regex):
                     tied = True
                 continue
             best, tied = candidate, False
-            forbidden_call = call
             primary = name
             digest = sha256(data).hexdigest()
             bad_blob, good_blob = blobs[1], blobs[2]
@@ -210,8 +212,6 @@ def _draft(root: Path, raw: str, *, commit: str | None = None, message: str = ""
         scope=[primary], anchors=[{"file": primary, "sha256": digest}],
         changes=[change], signals=signals, specificity=best.specificity,
         confidence=min(100, confidence), kind=best.kind,
-        candidate_matcher="ast_call" if forbidden_call else "regex",
-        candidate_forbidden_call=forbidden_call, candidate_forbidden_regex=best.regex,
     )
 
 
@@ -223,7 +223,7 @@ def extract_pitfalls(
     workspace: Path | str, *, since: str | None = None, limit: int = 50,
     write_drafts: bool = False, dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Inspect up to limit recent non-merge commits. Never record occurrences or guardrails."""
+    """Inspect up to limit recent non-merge commits. Only write advisory drafts when requested."""
     if type(limit) is not int or not 1 <= limit <= 500:
         raise ValueError("--limit must be between 1 and 500.")
     root = _workspace(workspace)
@@ -242,7 +242,7 @@ def extract_pitfalls(
         if draft:
             drafts.append(draft)
     preview = dry_run or not write_drafts
-    written = _capture(root, drafts, False)[1] if not preview else 0
+    written = capture(root, drafts, False)[1] if not preview else 0
     return {"scanned": len(fields) // 2, "drafts": drafts, "dry_run": preview,
             "draft_file": f".repobrain/{DRAFTS_FILENAME}", "written": written}
 
@@ -276,7 +276,7 @@ def diff_candidate(
         raw = _git(root, "diff", *flags, *_PATCH, "--")
         draft = _draft(root, raw, source=from_diff, failure=failure)
     if not draft:
-        raise ValueError("No concrete production mistake with a distinguishing matcher found in this change.")
+        raise ValueError("No concrete production correction found in this change.")
     return draft
 
 
@@ -284,11 +284,10 @@ def log_mistake(
     workspace: Path | str, *, from_diff: str | None = None, from_commit: str | None = None,
     test_failure: str | None = None, dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Log a review candidate. Only explicit approval can install a guardrail."""
-    root = lk._workspace_root(workspace)
+    """Capture an advisory draft without changing confirmed pitfalls."""
+    root = _workspace_root(workspace)
     draft = diff_candidate(root, from_diff=from_diff, from_commit=from_commit, test_failure=test_failure)
-    (recorded,), written = _capture(root, [draft], dry_run)
+    (recorded,), written = capture(root, [draft], dry_run)
     return {**recorded, "draft": recorded, "dry_run": dry_run, "source": f".repobrain/{DRAFTS_FILENAME}",
-            "guardrail": None, "recurrence_count": recorded["occurrence_count"],
-            "recording": {"action": "preview" if dry_run else "created" if written else "duplicate",
-                          "escalated": False}}
+            "recurrence_count": recorded["occurrence_count"],
+            "recording": {"action": "preview" if dry_run else "created" if written else "duplicate"}}

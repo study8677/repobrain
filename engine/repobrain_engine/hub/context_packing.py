@@ -64,11 +64,10 @@ def _compact_living_item(field: str, item: Any) -> Any | None:
     if not isinstance(item, dict):
         return None
     if field == "pitfalls":
+        # Only fresh reminders reach context. Prefer the actionable text over duplicate flags.
         keep = (
-            "id", "title", "tag", "priority", "status", "base_status",
-            "is_fresh", "is_drifted", "is_expired", "was_graduated",
-            "recurrence_count", "prevention_rule", "guardrail",
-            "drift_reasons", "expires_at", "repo",
+            "id", "title", "tag", "status", "is_fresh",
+            "recurrence_count", "prevention_rule", "repo",
         )
     elif field == "decisions":
         keep = (
@@ -76,104 +75,44 @@ def _compact_living_item(field: str, item: Any) -> Any | None:
             "is_fresh", "is_drifted", "is_expired", "decision",
             "invariants", "legacy", "drift_reasons", "expires_at", "repo",
         )
-    elif field == "guardrails":
-        keep = (
-            "id", "pitfall_id", "title", "matcher", "forbidden_calls", "forbidden_regex", "scope_glob",
-            "exclude_glob", "case_sensitive", "match_comments", "pitfall_status", "is_fresh", "repo",
-        )
     else:
         return None
     compact = {k: item[k] for k in keep if k in item}
     return compact if len(compact) < len(item) else None
 
 
-def pack_policy(out: dict, living: dict[str, Any], budget: int) -> dict:
-    """Reserve the smallest complete policy before considering any evidence.
-
-    Linked matchers live on the pitfall. The guardrails array indexes them by
-    repository and ID. Standalone matchers carry their own scope and exclusions.
-    """
+def pack_reminders(out: dict, living: dict[str, Any], budget: int) -> dict:
+    """Add optional reminders only when they fit alongside the first code unit."""
+    fields = ("warnings", "pitfalls", "decisions", "rules")
     lk: dict[str, Any] = {
         "priority": "highest",
-        "guardrails": [],
-        "pitfalls": [],
-        "decisions": [],
-        "rules": [],
-        "warnings": [],
-        "omitted": sum(len(living.get(key, [])) for key in ("decisions", "rules", "warnings"))
-        + sum(not p.get("guardrail") for p in living.get("pitfalls", [])),
+        **{key: [] for key in fields},
+        "omitted": sum(len(living.get(key, [])) for key in fields),
     }
     packed = _insert_living_knowledge_top(out, lk)
-    linked = set()
-    for pitfall in living.get("pitfalls", []):
-        if not pitfall.get("guardrail"):
-            continue
-        linked.add((pitfall.get("repo"), pitfall["guardrail"]["id"]))
-        required = ("id", "repo", "tag", "priority", "status", "was_graduated", "guardrail")
-        lk["pitfalls"].append({k: pitfall[k] for k in required if k in pitfall})
-    for rule in living.get("guardrails", []):
-        if (rule.get("repo"), rule["id"]) in linked:
-            ref = {k: rule[k] for k in ("id", "repo", "pitfall_id", "pitfall_status", "is_fresh") if k in rule}
-            ref["enforced"] = rule.get("pitfall_status") != "expired"
-            lk["guardrails"].append(ref)
-        else:
-            lk["guardrails"].append(_compact_living_item("guardrails", rule) or rule)
-    size = _size(packed)
-    if size > budget:
-        raise ValueError(
-            f"Budget too small for repository status and living knowledge policy ({size} characters). "
-            "Increase --budget."
-        )
-    return packed
-
-
-def pack_reminders(out: dict, living: dict[str, Any], budget: int) -> None:
-    """Use only space left after mandatory matchers and the first code unit."""
-    lk = out["living_knowledge"]
-    policy = {(p.get("repo"), p["id"]): p for p in living.get("pitfalls", []) if p.get("guardrail")}
-    standalone = {
-        (g.get("repo"), g["id"]): g for g in living.get("guardrails", []) if not g.get("pitfall_id")
-    }
-    optional = [p for p in living.get("pitfalls", []) if not p.get("guardrail")]
-    decisions = living.get("decisions", [])
-    rules = living.get("rules", [])
-    warnings = living.get("warnings", [])
+    if _size(packed) > budget:
+        return out
 
     def append(field: str, item: Any) -> None:
         lk["omitted"] -= 1
         lk[field].append(item)
-        if _size(out) <= budget:
+        if _size(packed) <= budget:
             return
         compact = _compact_living_item(field, item)
         if compact is not None:
             lk[field][-1] = compact
-            if _size(out) <= budget:
+            if _size(packed) <= budget:
                 return
         lk[field].pop()
         lk["omitted"] += 1
 
-    for warning in warnings:
-        append("warnings", warning)
-
-    # Restore optional review details when they fit, without duplicating matchers.
-    for field, originals in (("pitfalls", policy), ("guardrails", standalone)):
-        for index, compact in enumerate(lk[field]):
-            original = originals.get((compact.get("repo"), compact["id"]))
-            if original:
-                lk[field][index] = original
-                if _size(out) > budget:
-                    lk[field][index] = compact
-
-    for pitfall in optional:
-        append("pitfalls", pitfall)
-    for decision in decisions:
-        append("decisions", decision)
-    for rule in rules:
-        if _fit_rule_entry(out, lk, rule, budget):
+    for field in ("warnings", "pitfalls", "decisions"):
+        for item in living.get(field, []):
+            append(field, item)
+    for rule in living.get("rules", []):
+        if _fit_rule_entry(packed, lk, rule, budget):
             lk["omitted"] -= 1
-
-    # Stale linked rules were reserved up front but must follow fresh reminders.
-    lk["pitfalls"].sort(key=lambda p: {"needs_review": 1, "expired": 2}.get(p["status"], 0))
+    return packed
 
 
 def _pack(
@@ -200,10 +139,9 @@ def _pack(
             f"Budget too small for repository status ({used} characters). Increase --budget."
         )
     if living_knowledge is not None:
-        out = pack_policy(out, living_knowledge, budget)
         remaining = budget - _size(out)
         reserve = next((cost for row in items if (cost := _size(row)) <= remaining), 0)
-        pack_reminders(out, living_knowledge, budget - reserve)
+        out = pack_reminders(out, living_knowledge, budget - reserve)
         used = _size(out)
     # Evidence IDs are positions within this response. Stable refs are only for expansion.
     by_index = {}

@@ -1,14 +1,4 @@
-"""
-MCP Tools Integration Module.
-
-Provides utility functions and tools for interacting with MCP servers
-from within the RepoBrain agent ecosystem.
-
-These tools allow the agent to:
-- List connected MCP servers and their status
-- Dynamically discover available MCP tools
-- Get help and documentation for MCP tools
-"""
+"""Inspect connected MCP servers and expose their tools to RepoBrain agents."""
 
 import json
 from typing import Any, Dict, List, Optional
@@ -36,7 +26,7 @@ def list_mcp_servers() -> str:
 
         # Try to get the global manager instance
         # This will be set by the agent during initialization
-        manager = _get_mcp_manager()
+        manager: MCPClientManager | None = _get_mcp_manager()
 
         if manager is None:
             return "MCP integration is not initialized. Enable it in settings."
@@ -235,7 +225,7 @@ def mcp_health_check() -> str:
         total = len(servers)
 
         lines = [
-            f"🏥 MCP Health Check",
+            "🏥 MCP Health Check",
             f"   Status: {connected}/{total} servers connected",
             "",
         ]

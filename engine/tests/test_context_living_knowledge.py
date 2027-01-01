@@ -149,14 +149,13 @@ def test_query_hits_living_knowledge_by_path_symbol_english_and_chinese(billing_
 
 
 @pytest.mark.parametrize("schema", ["context.v1", "context.v2"])
-def test_graduated_guardrail_outranks_active_pitfalls_and_survives_tight_budget(billing_repo, schema):
+def test_recurring_advice_survives_tight_budget(billing_repo, schema):
     # Create many code hits so code evidence alone would overflow the budget.
     atomic_write_text(
         billing_repo / "src/payments/bulk.py",
         "\n".join(f"process_refund('ord-{i}', amount)  # bulk call {i}" for i in range(120)) + "\n",
     )
 
-    # First occurrence -> active; second occurrence -> auto-graduates to guardrail.
     record_pitfall(
         billing_repo,
         pitfall_id="forbid-float-money",
@@ -175,9 +174,9 @@ def test_graduated_guardrail_outranks_active_pitfalls_and_survives_tight_budget(
         scope=["src/payments/"],
         anchors=[{"file": "src/payments/refund.py", "line": 3, "symbol": "process_refund"}],
     )
-    assert second["status"] == "graduated_to_guardrail"
+    assert second["status"] == "advisory_reminder"
 
-    # Also record a non-graduated active pitfall in the same scope.
+    # Also record a one-off pitfall in the same scope.
     record_pitfall(
         billing_repo,
         pitfall_id="log-refund-trace",
@@ -188,7 +187,6 @@ def test_graduated_guardrail_outranks_active_pitfalls_and_survives_tight_budget(
         anchors=[{"file": "src/payments/refund.py", "line": 3, "symbol": "process_refund"}],
     )
 
-    # Tight budget: cannot fit all 120+ code matches, yet graduated guardrail MUST survive at top.
     budget = 1400 if schema == "context.v1" else 1700
     doc = query_context(billing_repo, anchors=["process_refund"], schema=schema, budget=budget)
     assert _size(doc) <= budget
@@ -196,15 +194,13 @@ def test_graduated_guardrail_outranks_active_pitfalls_and_survives_tight_budget(
     assert doc["omitted"] > 0
 
     lk = doc["living_knowledge"]
-    assert lk["pitfalls"], "Graduated guardrail pitfall must be preserved under tight budget"
     top = lk["pitfalls"][0]
     assert top["id"] == "forbid-float-money"
-    assert top["status"] == "graduated_to_guardrail"
-    assert top["was_graduated"] is True
-    assert top["tag"] == "[GUARDRAIL]"
-    assert top["priority"] == "guardrail"
-    assert top["guardrail"]["forbidden_regex"] == r"float\("
-    assert any(g["id"] == "guardrail-forbid-float-money" for g in lk["guardrails"])
+    assert top["status"] == "advisory_reminder"
+    assert top["tag"] == "[PITFALL]"
+    assert top["prevention_rule"] == second["prevention_rule"]
+    assert len(lk["pitfalls"]) == 1 and doc["evidence"]
+    assert "guardrails" not in lk
 
 
 @pytest.mark.parametrize("schema", ["context.v1", "context.v2"])
@@ -252,10 +248,10 @@ def test_rules_md_and_legacy_decisions_log_md_injection_and_rule_truncation(bill
 
 @pytest.mark.parametrize("schema", ["context.v1", "context.v2"])
 def test_drift_and_expiry_warnings_are_explicitly_surfaced_never_active(billing_repo, schema):
-    # 1. Record a graduated pitfall anchored to refund.py, then mutate refund.py to trigger drift.
-    record_pitfall(
+    # 1. Record a recurring pitfall anchored to refund.py, then mutate refund.py to trigger drift.
+    record_recurring(
         billing_repo,
-        pitfall_id="drifted-guardrail",
+        pitfall_id="drifted-advice",
         title="Refund currency lock",
         symptom="Concurrent refund calls race without lock",
         prevention_rule="Never call `unsafe_refund(` without row lock",
@@ -269,7 +265,6 @@ def test_drift_and_expiry_warnings_are_explicitly_surfaced_never_active(billing_
                 "quote": "def process_refund",
             }
         ],
-        forbidden_regex=r"unsafe_refund\(",
     )
     # 2. Record an already-expired decision (past UTC date).
     record_decision(
@@ -305,19 +300,9 @@ def test_drift_and_expiry_warnings_are_explicitly_surfaced_never_active(billing_
     doc = query_context(billing_repo, anchors=["process_refund"], schema=schema)
     lk = doc["living_knowledge"]
 
-    # Fresh item MUST outrank drifted item.
+    # Stale advice is reported in warnings only.
     pitfall_ids = [p["id"] for p in lk["pitfalls"]]
-    assert pitfall_ids == ["fresh-active-pitfall", "drifted-guardrail"]
-
-    drifted = next(p for p in lk["pitfalls"] if p["id"] == "drifted-guardrail")
-    assert drifted["status"] == "needs_review"
-    assert drifted["base_status"] == "graduated_to_guardrail"
-    assert drifted["was_graduated"] is True
-    assert drifted["is_drifted"] is True
-    assert drifted["is_fresh"] is False
-    assert drifted["tag"] == "[NEEDS_REVIEW - SOURCE DRIFTED]"
-    assert drifted["drift_reasons"]
-    assert any("anchor changed" in reason for reason in drifted["drift_reasons"])
+    assert pitfall_ids == ["fresh-active-pitfall"]
 
     expired = next(d for d in lk["decisions"] if d["id"] == "expired-temp-flag")
     assert expired["status"] == "expired"
@@ -327,37 +312,10 @@ def test_drift_and_expiry_warnings_are_explicitly_surfaced_never_active(billing_
     assert expired["expires_at"] == "2020-01-01"
 
     # Explicit warnings MUST be surfaced in living_knowledge["warnings"] (and limitations in v2).
-    assert any("[NEEDS_REVIEW]" in w and "drifted-guardrail" in w for w in lk["warnings"])
+    assert any("[NEEDS_REVIEW]" in w and "drifted-advice" in w for w in lk["warnings"])
     assert any("[EXPIRED]" in w and "expired-temp-flag" in w for w in lk["warnings"])
     if schema == "context.v2":
         assert any("needs_review" in lim and "expired" in lim for lim in doc["limitations"])
-
-
-def test_standalone_manual_guardrail_surfaces_on_matching_path(billing_repo):
-    atomic_write_json(
-        billing_repo / ".repobrain/guardrails.json",
-        {
-            "schema_version": 1,
-            "guardrails": [
-                {
-                    "id": "manual-no-eval",
-                    "pitfall_id": None,
-                    "title": "Forbid eval in payments",
-                    "forbidden_regex": r"\beval\(",
-                    "scope_glob": ["src/payments/**"],
-                    "exclude_glob": [],
-                    "case_sensitive": True,
-                    "message": "Never call eval() inside payments",
-                    "ci_check_snippet": "rb check-guardrails --workspace .",
-                    "source": "manual",
-                }
-            ],
-        },
-    )
-    doc = query_context(billing_repo, files=["src/payments/refund.py"], schema="context.v2")
-    lk = doc["living_knowledge"]
-    assert [g["id"] for g in lk["guardrails"]] == ["manual-no-eval"]
-    assert lk["guardrails"][0]["forbidden_regex"] == r"\beval\("
 
 
 def test_v2_tight_budget_pagination_with_living_knowledge_and_cursor_invalidation(billing_repo):
@@ -365,23 +323,22 @@ def test_v2_tight_budget_pagination_with_living_knowledge_and_cursor_invalidatio
         billing_repo / "src/payments/many.py",
         "\n".join(f"process_refund('o-{i}', amount)" for i in range(40)) + "\n",
     )
-    record_pitfall(
+    record_recurring(
         billing_repo,
-        pitfall_id="guardrail-big",
+        pitfall_id="ledger-lock",
         title="Always lock ledger row before process_refund",
         symptom="Concurrent refund requests corrupt balance when row lock is skipped",
         prevention_rule="Never call `process_refund_unlocked(` without transaction lock",
         scope=["src/payments/"],
-        forbidden_regex=r"process_refund_unlocked\(",
     )
 
-    # Budget big enough for living_knowledge shell + guardrail, tight enough that evidence spills to page 2.
+    # Budget big enough for a compact reminder, tight enough that evidence spills to page 2.
     budget = 1450
     page1 = query_context(
         billing_repo, anchors=["process_refund"], schema="context.v2", budget=budget
     )
     assert _size(page1) <= budget
-    assert page1["living_knowledge"]["pitfalls"][0]["id"] == "guardrail-big"
+    assert page1["living_knowledge"]["pitfalls"][0]["id"] == "ledger-lock"
     cursor = page1["continuations"]["evidence"]
 
     # Advancing to page 2 must NOT repeat living_knowledge and must make forward progress on evidence.
@@ -453,7 +410,7 @@ def test_malformed_living_knowledge_store_raises_explicit_error(billing_repo):
 
 
 def _seed_ranking_example(repo, prefix):
-    """Five one-offs that match the task better than two recurring, not graduated pitfalls."""
+    """Five one-offs that match the task better than two recurring pitfalls."""
     for index in range(5):
         record_pitfall(
             repo,
@@ -474,11 +431,6 @@ def _seed_ranking_example(repo, prefix):
             scope=["main.py"],
         )
     store = repo / ".repobrain/pitfalls.jsonl"
-    records = [json.loads(line) for line in store.read_text(encoding="utf-8").splitlines()]
-    for record in records:
-        record.update(status="active", guardrail=None)
-    atomic_write_text(store, "".join(json.dumps(r) + "\n" for r in records))
-    (repo / ".repobrain/guardrails.json").unlink(missing_ok=True)
     return store
 
 
@@ -536,65 +488,6 @@ def test_only_one_off_pitfalls_leave_no_living_knowledge(billing_repo):
     doc = query_context(billing_repo, anchors=["process_refund"], schema="context.v2")
     assert "living_knowledge" not in doc
     assert doc["evidence"]
-
-
-def test_authorized_guardrails_do_not_count_towards_the_pitfall_limit(shop_project):
-    for name in ("api", "worker"):
-        for index in range(3):
-            record_pitfall(
-                shop_project / name,
-                pitfall_id=f"{name}-explicit-{index}",
-                title=f"Forbidden refund helper {index}",
-                symptom=f"helper {index} skips the ledger",
-                prevention_rule=f"Never call helper {index}",
-                scope=["main.py"],
-                forbidden_regex=rf"unsafe_{index}\(",
-            )
-            record_recurring(
-                shop_project / name,
-                pitfall_id=f"{name}-reminder-{index}",
-                title=f"Recurring mistake {index}",
-                symptom=f"wrong total in report {index}",
-                prevention_rule=f"Recompute report {index}",
-                scope=["main.py"],
-            )
-
-    doc = query_context(shop_project, task="refund in main.py", schema="context.v2", budget=20000)
-    lk = doc["living_knowledge"]
-    explicit = {(n, f"{n}-explicit-{i}") for n in ("api", "worker") for i in range(3)}
-    authorized = [p for p in lk["pitfalls"] if (p["repo"], p["id"]) in explicit]
-    reminders = [p for p in lk["pitfalls"] if (p["repo"], p["id"]) not in explicit]
-
-    # Every authorized guardrail is kept, with its pitfall, and only those are enforced.
-    assert len(authorized) == len(explicit)
-    assert {p["guardrail"]["source"] for p in authorized} == {"explicit"}
-    assert {(g["repo"], g["id"]) for g in lk["guardrails"]} == {
-        (p["repo"], p["guardrail"]["id"]) for p in authorized
-    }
-    # Plain-prose reminders fill the limit and carry no guardrail.
-    assert len(reminders) == 3
-    assert all(p["recurrence_count"] == 2 and "guardrail" not in p for p in reminders)
-
-
-def test_derived_guardrails_follow_their_pitfall_out_of_the_limit(shop_project):
-    for name in ("api", "worker"):
-        for index in range(3):
-            record = record_recurring(
-                shop_project / name,
-                pitfall_id=f"{name}-derived-{index}",
-                title=f"Recurring mistake {index}",
-                symptom=f"wrong total in report {index}",
-                prevention_rule=f"Never use `legacy_total_{index}()`",
-                scope=["main.py"],
-            )
-            assert record["guardrail"]["source"] == "derived"
-
-    doc = query_context(shop_project, task="refund in main.py", schema="context.v2", budget=20000)
-    lk = doc["living_knowledge"]
-    assert len(lk["pitfalls"]) == 3
-    assert {(g["repo"], g["id"]) for g in lk["guardrails"]} == {
-        (p["repo"], p["guardrail"]["id"]) for p in lk["pitfalls"]
-    }
 
 
 def test_omitted_one_off_pitfall_keeps_its_freshness_warning(billing_repo):

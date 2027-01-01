@@ -61,7 +61,7 @@ def test_skill_with_tools_registers_functions(tmp_path: Path):
     try:
         loader_mod.__file__ = str(tmp_path / "loader.py")
         tools: dict = {}
-        result = load_skills(tools)
+        assert load_skills(tools) == ""
         assert "hello" in tools
         assert "_private" not in tools
     finally:
@@ -101,8 +101,7 @@ def test_bad_module_does_not_crash(tmp_path: Path):
     try:
         loader_mod.__file__ = str(tmp_path / "loader.py")
         tools: dict = {}
-        # Should not raise
-        result = load_skills(tools)
+        assert load_skills(tools) == ""
         assert len(tools) == 0
     finally:
         loader_mod.__file__ = original_file

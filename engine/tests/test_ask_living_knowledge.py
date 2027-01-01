@@ -45,7 +45,7 @@ def _setup_versioned_generation(workspace: Path, gen: str = "gen-1") -> Path:
 
 
 def _seed_living_workspace(workspace: Path) -> dict[str, Path]:
-    """Create source files and bilingual living knowledge (rules, pitfalls, decisions, guardrail)."""
+    """Create source files and bilingual living knowledge (rules, pitfalls, decisions)."""
     billing_py = _write(
         workspace,
         "billing/refund.py",
@@ -71,7 +71,7 @@ def _seed_living_workspace(workspace: Path) -> dict[str, Path]:
         "**Rationale:** Prevent phantom double refund writes across concurrent workers / 防止并发重复退款.\n",
     )
 
-    # 2-hit pitfall -> graduated guardrail in billing/
+    # Recurring advisory pitfall in billing/
     record_pitfall(
         workspace,
         title="Duplicate refund without idempotency key / 退款未校验幂等键导致重复退款",
@@ -150,7 +150,7 @@ def test_load_project_context_injects_living_knowledge_at_top_en_and_zh(
 
     assert section.startswith("## RepoBrain Living Knowledge")
     assert "RULE-TOP-PRIORITY" in section
-    assert "[GUARDRAIL]" in section
+    assert "[PITFALL]" in section
     assert "pitfall-billing-refund" in section
     assert "[DECISION]" in section
     assert "dec-billing-refund" in section
@@ -223,7 +223,7 @@ def test_build_ask_context_versioned_mode_top_priority_rules_pitfalls_decisions(
     ctx_all = ask_context._build_ask_context(tmp_path)
     assert ctx_all.startswith("## RepoBrain Living Knowledge")
     assert "RULE-TOP-PRIORITY" in ctx_all
-    assert "[GUARDRAIL]" in ctx_all
+    assert "[PITFALL]" in ctx_all
     assert "pitfall-billing-refund" in ctx_all
     assert "dec-billing-refund" in ctx_all
     assert "serializable transactions" in ctx_all
@@ -240,11 +240,11 @@ def test_build_ask_context_versioned_mode_top_priority_rules_pitfalls_decisions(
     assert ctx_scoped.index("## RepoBrain Living Knowledge") < ctx_scoped.index("DATA-SENTINEL")
 
 
-def test_build_ask_context_surfaces_drift_expiry_and_guardrail_markers(tmp_path: Path) -> None:
+def test_build_ask_context_surfaces_drift_expiry_and_pitfall_markers(tmp_path: Path) -> None:
     drifted_file = _write(tmp_path, "src/cache/store.py", "def get_item(k):\n    return k\n")
     _write(tmp_path, "src/cache/ttl.py", "TTL = 60\n")
 
-    # 1) Graduated guardrail (fresh)
+    # 1) Recurring pitfall (fresh)
     for _ in range(2):
         record_pitfall(
             tmp_path,
@@ -281,7 +281,7 @@ def test_build_ask_context_surfaces_drift_expiry_and_guardrail_markers(tmp_path:
 
     ctx = ask_context._build_ask_context(tmp_path, "How does src/cache/store.py work?")
 
-    assert "[GUARDRAIL]" in ctx
+    assert "[PITFALL]" in ctx
     assert "pitfall-cache-global" in ctx
     assert "[NEEDS_REVIEW - SOURCE DRIFTED]" in ctx
     assert "pitfall-cache-stampede" in ctx
@@ -291,7 +291,7 @@ def test_build_ask_context_surfaces_drift_expiry_and_guardrail_markers(tmp_path:
     # Stale/expired records must NOT be presented as active [PITFALL] or [DECISION].
     assert "- [PITFALL] **Cache stampede on cold key**" not in ctx
     assert "- [DECISION] **Temporary Redis 5 compatibility mode**" not in ctx
-    # Fresh guardrail ranks before drifted and expired records.
+    # Fresh pitfall ranks before drifted and expired records.
     assert ctx.index("pitfall-cache-global") < ctx.index("pitfall-cache-stampede")
 
 
@@ -389,7 +389,7 @@ async def test_answer_from_documents_uses_routed_module_paths_for_lookup(
 
     assert result is not None
     prompt = prompts["AnswerAgent"]
-    assert "[GUARDRAIL]" in prompt
+    assert "[PITFALL]" in prompt
     assert "pitfall-billing-refund" in prompt
     assert prompt.index("## RepoBrain Living Knowledge") < prompt.index("Module: billing")
 
@@ -497,7 +497,7 @@ async def test_ask_with_structured_facts_surfaces_living_knowledge_when_evidence
 
     assert result is not None
     assert "## RepoBrain Living Knowledge" in result.answer
-    assert "[GUARDRAIL]" in result.answer
+    assert "[PITFALL]" in result.answer
     assert "pitfall-billing-refund" in result.answer
     assert "No code match" in result.limitations
 
@@ -582,7 +582,7 @@ async def test_ask_with_legacy_swarm_injects_living_knowledge_at_top_of_prompt(
     assert len(observed_prompts) == 1
     prompt = observed_prompts[0]
     assert "Project context:\n## RepoBrain Living Knowledge" in prompt
-    assert "[GUARDRAIL]" in prompt
+    assert "[PITFALL]" in prompt
     assert "pitfall-billing-refund" in prompt
     assert "RULE-TOP-PRIORITY" in prompt
     assert prompt.index("## RepoBrain Living Knowledge") < prompt.index("LEGACY-STRUCTURE-SENTINEL")

@@ -1,3 +1,5 @@
+"""Verify task matching and preservation of advisory evidence across checkouts."""
+
 from repobrain_engine.hub.context_knowledge import _score, _tokens
 from repobrain_engine.hub.contracts import ModuleClaim
 
@@ -51,11 +53,9 @@ def test_project_and_checkout_knowledge_preserve_confidence_and_provenance(tmp_p
     assert "symbol:do_charge" in pitfall["match_reasons"]
     for item in (pitfall, decision):
         assert 0 < item["confidence"] <= 1 and item["decay_factor"] > 0
-        assert item["promotion_reason"]
-    assert pitfall["promotion_eligible"] and not decision["promotion_eligible"]
 
 
-def test_context_retains_review_evidence_and_guardrail_scope(tmp_path):
+def test_context_retains_review_evidence_and_pitfall_scope(tmp_path):
     from types import SimpleNamespace
 
     from repobrain_engine.hub.context_evidence import EvidenceSet
@@ -66,11 +66,11 @@ def test_context_retains_review_evidence_and_guardrail_scope(tmp_path):
     path = tmp_path / "pay.py"
     atomic_write_text(path, "process()")
     record_decision(tmp_path, decision="Record payments", rationale="Traceability", anchors=["pay.py"])
-    record_pitfall(tmp_path, title="Retries", symptom="Duplicated", prevention_rule="Check keys",
-                   root_cause="Missing key", expires_at="2099-01-01", anchors=["pay.py"],
-                   forbidden_regex="duplicate", exclude_glob=["tests/**"])
+    for _ in range(2):
+        record_pitfall(tmp_path, title="Retries", symptom="Duplicated", prevention_rule="Check keys",
+                       root_cause="Missing key", expires_at="2099-01-01", scope=["pay.py"])
     paths = living_knowledge_fingerprint_parts([tmp_path, tmp_path])
-    assert len(paths) == len(set(paths)) == 4
+    assert len(paths) == len(set(paths)) == 3
     atomic_write_text(path, "changed()")
     result = collect_living_knowledge(
         {"app": SimpleNamespace(root=tmp_path)}, task="", anchors=[], terms=[],
@@ -79,8 +79,6 @@ def test_context_retains_review_evidence_and_guardrail_scope(tmp_path):
     )
     decision, = result["decisions"]
     pitfall, = result["pitfalls"]
-    guardrail, = result["guardrails"]
     assert decision["drift"][0]["reason"] == "changed" and decision["drift_reasons"]
     assert pitfall["root_cause"] == "Missing key" and pitfall["expires_at"] == "2099-01-01"
-    assert guardrail["repo"] == "app"
-    assert guardrail["exclude_glob"] == pitfall["guardrail"]["exclude_glob"] == ["tests/**"]
+    assert pitfall["repo"] == "app" and pitfall["scope"] == ["pay.py"]

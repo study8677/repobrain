@@ -14,7 +14,6 @@ import pytest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch, AsyncMock
-from typing import Dict, Any
 
 # Test configuration
 from repobrain_engine.config import settings, MCPServerConfig
