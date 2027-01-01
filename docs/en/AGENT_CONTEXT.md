@@ -157,4 +157,9 @@ Existing snapshots without contract locations use live extraction until rebuilt.
 The plugin ships the [rb-context skill](../../skills/rb-context/SKILL.md).
 For MCP-only hosts, launch one `rb-mcp --project /absolute/path/shop.json`
 to expose only `get_context`. A client may narrow the bound project by alias.
-A single-checkout server also offers `ask_project` and `refresh_project`.
+A single-checkout server also offers `ask_project`, `refresh_project`,
+`list_pitfalls`, `record_pitfall`, `record_decision`, `extract_pitfalls`,
+`log_mistake`, `rebaseline_anchors` and `diagnose_living_knowledge`, for 10
+tools in total. See
+[MCP client compatibility](../../cli/README.md#mcp-compatibility) for their
+arguments and strict validation.

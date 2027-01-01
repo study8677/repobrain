@@ -39,6 +39,8 @@ or prior index. In your own Git repo, use a function name or route from your cod
 Use `rb pitfall add` to record a lesson, `rb pitfall list` to review saved
 lessons and `rb pitfall extract` to preview suggestions from Git history.
 See the [pitfall example](docs/en/USAGE.md#pitfall-example).
+Upgrading an older CLI install? See
+[the 3.0 command migration and MCP compatibility notes](cli/README.md#upgrading-from-cli-2x).
 
 ## From a question to a reusable tip
 

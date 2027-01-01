@@ -229,12 +229,24 @@ MCP host starts the server from another directory, pass the absolute path to
 `shop.json` instead.
 
 A single-repository `rb-mcp --workspace /path/to/repo` server exposes the
-following tools.
+following 10 tools.
 
-- `get_context` — local, model-free evidence and impact candidates
-
+- `get_context` — local, model-free evidence and impact candidates (read-only)
 - `ask_project(question)` — routed Q&A with file paths and line numbers
 - `refresh_project(full=False)` — automatically build, resume, update, or skip; `full=True` forces a new complete rebuild
+- `list_pitfalls(query="", paths=None, symbols=None, limit=10)` — advisory lessons, including one-off reports (read-only)
+- `record_pitfall(title, symptom, prevention_rule, …)` — save or preview a lesson
+- `record_decision(decision, rationale, …)` — save or update a decision
+- `extract_pitfalls(since=None, limit=50)` — preview lessons from recent Git fixes (read-only)
+- `log_mistake(from_diff=None, from_commit=None, test_failure=None, dry_run=False)` — capture a draft
+- `rebaseline_anchors(record_id=None, all_stale=False, kind=None, dry_run=True)` — preview or apply anchor updates
+- `diagnose_living_knowledge()` — inspect store integrity, duplicates, expiry and anchor drift (read-only)
+
+The removed `check_guardrails` tool is not registered, and a tool call that
+sends an undeclared argument is rejected. For the full tool contract, the CLI
+2.x command mapping and the `record_pitfall` argument list, see
+[command migration](cli/README.md#upgrading-from-cli-2x) and
+[MCP client compatibility](cli/README.md#mcp-compatibility).
 
 Example configs:
 

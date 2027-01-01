@@ -165,6 +165,21 @@ rb-refresh --workspace /path/to/project
 claude mcp add repobrain rb-mcp -- --workspace /path/to/project
 ```
 
-其他客户端可参考 [MCP 配置示例](../examples/repobrain.mcp.json)，替换项目路径，并确保客户端能从 PATH 找到 `rb-mcp`。服务提供 `ask_project(question)` 和 `refresh_project(full=False)`。提问只读；刷新会更新知识库，`full=True` 强制开始完整重建。
+其他客户端可参考 [MCP 配置示例](../examples/repobrain.mcp.json)，替换项目路径，并确保客户端能从 PATH 找到 `rb-mcp`。单仓库服务提供 10 个工具：
+
+| 工具 | 类型 | 用途 |
+| --- | --- | --- |
+| `get_context(...)` | 只读 | 本地、无需模型的源码证据与影响范围 |
+| `ask_project(question)` | 模型 | 结合源码回答，并给出文件路径和行号 |
+| `refresh_project(full=False)` | 写入 | 构建、续跑或更新知识库；`full=True` 强制完整重建 |
+| `list_pitfalls(query, paths, symbols, limit)` | 只读 | 列出提醒，包括只出现过一次的问题 |
+| `record_pitfall(title, symptom, prevention_rule, …)` | 写入 | 保存或预览一条经验 |
+| `record_decision(decision, rationale, …)` | 写入 | 保存或更新决策记录 |
+| `extract_pitfalls(since, limit)` | 只读 | 预览最近修复中值得记录的经验 |
+| `log_mistake(from_diff, from_commit, test_failure, dry_run)` | 写入 | 从改动或提交中抓取草稿 |
+| `rebaseline_anchors(record_id, all_stale, kind, dry_run)` | 写入 | 预览或应用源码位置更新 |
+| `diagnose_living_knowledge()` | 只读 | 检查记录完整性、重复项、过期和位置漂移 |
+
+提问不会改动知识库，只读工具也只检查本地状态；刷新和记录会写入本地数据。显式多仓服务（`rb-mcp --project /path/to/project.json`）只提供只读的 `get_context`。`check_guardrails` 已不再注册，调用时传入工具未声明的参数会被拒绝。参数约定见 [MCP 客户端兼容性](../../cli/README.md#mcp-compatibility)，从 2.x 升级时的命令对照见 [CLI 命令迁移](../../cli/README.md#upgrading-from-cli-2x)。
 
 服务端接入与 RepoBrain 连接数据库、GitHub 等外部 MCP 服务是两件事。外部工具配置见 [MCP 集成](MCP_INTEGRATION.md)，执行边界见 [Sandbox](SANDBOX.md)，内部路由和知识生成细节见 [Swarm 协议](SWARM_PROTOCOL.md)。
