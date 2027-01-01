@@ -37,6 +37,8 @@ rb context --anchor ensure_clean_worktree
 
 用 `rb pitfall add` 记录经验，`rb pitfall list` 查看已有记录，
 `rb pitfall extract` 从 Git 历史中提取建议并预览。参见[踩坑记录示例](docs/zh/USAGE.md#踩坑记录示例)。
+从旧版 CLI 升级？参见
+[3.0 命令迁移与 MCP 兼容性说明](cli/README.md#upgrading-from-cli-2x)。
 
 ## 从一次提问到一条提醒
 

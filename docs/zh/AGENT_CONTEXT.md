@@ -121,4 +121,4 @@ rb refresh --project shop.json --repo api --repo worker --jobs 2
 
 ## 仅支持 MCP 的宿主
 
-在宿主配置一次 `rb-mcp --project /absolute/path/shop.json`。此模式只注册 `get_context`，可传 `task`、`anchors`、`files`、`repos`、`expand`、`impact`、`budget`。调用方只能在启动时指定的清单中选择成员。单仓可使用 `rb-mcp --workspace /absolute/path/api`，不要同时传入两种范围参数。能执行 CLI 的 Agent 可直接用前面的命令。
+在宿主配置一次 `rb-mcp --project /absolute/path/shop.json`。此模式只注册 `get_context`，可传 `task`、`anchors`、`files`、`repos`、`expand`、`impact`、`budget`、`schema`、`cursor`。`budget` 取 512–100000，默认 6000；`schema` 默认 `context.v1`，传 `context.v2` 可复用已发布的模型知识；`cursor` 用于继续上一次查询。调用方只能在启动时指定的清单中选择成员。单仓可使用 `rb-mcp --workspace /absolute/path/api`，不要同时传入两种范围参数。单仓模式注册 10 个工具，参数和严格校验规则见 [MCP 客户端兼容性](../../cli/README.md#mcp-compatibility)。能执行 CLI 的 Agent 可直接用前面的命令。
