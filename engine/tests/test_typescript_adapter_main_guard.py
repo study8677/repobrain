@@ -73,6 +73,8 @@ def test_real_guards_mark_main_as_entry_point(guard: str) -> None:
         "if (myrequire.main === module) main();\n",
         "if (obj.require.main === module) main();\n",
         "if (obj.require.main == module) main();\n",
+        "if (obj. require.main === module) main();\n",
+        "if (obj.\trequire.main === module) main();\n",
         "if (require.main == moduleName) main();\n",
     ],
 )

@@ -542,7 +542,11 @@ class TypeScriptLanguageAdapter:
 
     def _has_main_guard(self, masked_content: str) -> bool:
         """Detect common JS/TS script entrypoint guards outside comments and strings."""
-        return _MAIN_GUARD_RE.search(masked_content) is not None
+        for match in _MAIN_GUARD_RE.finditer(masked_content):
+            before = masked_content[:match.start()].rstrip(" \t")
+            if not before.endswith("."):
+                return True
+        return False
 
     def _strip_module_suffix(self, value: str) -> str:
         """Remove JS/TS module file suffixes from a path-like value."""
