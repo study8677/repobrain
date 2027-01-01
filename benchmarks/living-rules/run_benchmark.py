@@ -11,18 +11,15 @@ Git workspaces inside ``tempfile.TemporaryDirectory()``:
   recovery + broken-anchor rejection).
 - Suite C: Deterministic Expiry Detection (past, future, UTC end-of-day
   boundaries, timezone offsets, permanent ``None``, and 0% silent-fresh leaks).
-- Suite D: 2-Hit Guardrail Escalation (1st hit stays ``active``, 2nd hit via
-  exact ID or bilingual EN/ZH similarity escalates to ``graduated_to_guardrail``)
-  and 100% Violation Interception with 0% Clean-Code False Positives.
+- Suite D: Advisory reminders for repeated observations and independent edits.
 - Suite E: Polyglot fix drafts and high-noise file-scoped reminders.
-- Suite F: Independent drift, age and graduation precision and recall.
+- Suite F: Independent drift, age and recurrence precision and recall.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import platform
-import re
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -44,10 +41,8 @@ from repobrain_engine.hub.context_pipeline import query_context  # noqa: E402
 from repobrain_engine.hub.living_knowledge import (  # noqa: E402
     LEGACY_DECISIONS_RELPATH,
     RULES_FILENAME,
-    check_guardrails,
     diagnose_living_knowledge,
     load_decisions,
-    load_guardrails,
     load_legacy_decisions_md,
     load_pitfalls,
     query_living_knowledge,
@@ -195,7 +190,7 @@ def run_suite_a(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
         raise RuntimeError(f"Expected 1 legacy decision entry, got {len(legacy_entries)}.")
     legacy_id = legacy_entries[0]["id"]
 
-    # Seed pitfalls (including 2-hit graduated guardrail + distractors)
+    # Seed pitfalls (including a recurring reminder + distractors)
     for p in spec["pitfalls"]:
         first = record_pitfall(
             ws,
@@ -209,7 +204,7 @@ def run_suite_a(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
             terms=p.get("terms"),
             now=seed_now,
         )
-        if p.get("graduate"):
+        if p.get("recurring"):
             second = record_pitfall(
                 ws,
                 pitfall_id=p["pitfall_id"],
@@ -219,8 +214,8 @@ def run_suite_a(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
                 scope=p.get("scope"),
                 now=seed_now,
             )
-            if second["status"] != "graduated_to_guardrail":
-                raise RuntimeError(f"Seeded pitfall {p['pitfall_id']} failed to graduate.")
+            if second["status"] != "advisory_reminder":
+                raise RuntimeError(f"Seeded pitfall {p['pitfall_id']} failed to recur.")
         elif first["status"] != "active":
             raise RuntimeError(f"Seeded pitfall {p['pitfall_id']} expected active status.")
 
@@ -305,14 +300,12 @@ def run_suite_a(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
                     f"{q['id']}: expected top pitfall {expected_top!r}, got {returned_pitfalls[:1]}"
                 )
 
-        expect_guardrail_id = q.get("expect_guardrail_id")
-        if expect_guardrail_id is not None:
-            guardrail_ids = [g["id"] for g in result["guardrails"]]
+        reminder_id = q.get("expect_reminder_id")
+        if reminder_id:
+            reminders = [p for p in result["pitfalls"] if p["status"] == "advisory_reminder"]
             rendered = render_living_knowledge_markdown(result)
-            if expect_guardrail_id not in guardrail_ids or "[GUARDRAIL]" not in rendered:
-                failures.append(
-                    f"{q['id']}: expected graduated guardrail {expect_guardrail_id!r} in output."
-                )
+            if reminder_id not in {p["id"] for p in reminders} or "[PITFALL]" not in rendered:
+                failures.append(f"{q['id']}: missing advisory reminder {reminder_id!r}.")
 
         per_query.append(
             {
@@ -326,8 +319,7 @@ def run_suite_a(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
             }
         )
 
-    # Tier priority ordering check on same scope:
-    # graduated_to_guardrail (tier 0) > active (tier 1) > needs_review (tier 2) > expired (tier 3)
+    # Fresh records share a tier, followed by drifted and then expired records.
     tier_ws = scratch / "suite_a_tier_order"
     _init_git_workspace(tier_ws, cases["workspace_files"])
     record_pitfall(
@@ -362,8 +354,8 @@ def run_suite_a(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
     for _ in range(2):
         record_pitfall(
             tier_ws,
-            pitfall_id="tier-guardrail",
-            title="Graduated MCP os.environ guardrail",
+            pitfall_id="tier-reminder",
+            title="Recurring MCP os.environ reminder",
             symptom="Concurrent requests leak os.environ state",
             prevention_rule="Never mutate `os.environ[` in MCP handlers.",
             scope=["src/mcp"],
@@ -378,7 +370,7 @@ def run_suite_a(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
     atomic_write_text(handler, source.replace("REQUEST_CTX.reset(reset_tok)", "pass"))
     ranked = query_living_knowledge(tier_ws, paths=["src/mcp/handlers.py"], now=eval_now)
     tier_order = [p["id"] for p in ranked["pitfalls"]]
-    expected_tier_order = ["tier-guardrail", "tier-active", "tier-drifted", "tier-expired"]
+    expected_tier_order = ["tier-active", "tier-reminder", "tier-drifted", "tier-expired"]
     top_den += 1
     if tier_order == expected_tier_order:
         top_hits += 1
@@ -390,7 +382,7 @@ def run_suite_a(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
     # End-to-End rb-context (query_context) top-priority injection across context.v1 & context.v2
     e2e_probes: list[tuple[str, dict[str, Any], set[str], set[str]]] = [
         (
-            "e2e_v1_file_mcp_guardrail",
+            "e2e_v1_file_mcp_reminder",
             {"files": ["src/mcp/handlers.py"], "schema": "context.v1"},
             {"pitfall-mcp-environ"},
             {"decision-mcp-contextvar"},
@@ -433,9 +425,9 @@ def run_suite_a(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
     e2e_total = len(e2e_probes) + 1  # +1 for tight-budget flooded code evidence probe
 
     # Direct queries above include first reports. Context only surfaces
-    # recurring reports and authorized guardrails. Exercise both states and
+    # fresh recurring reports. Exercise both states and
     # repeat distractors too, so they remain eligible for the pollution checks.
-    single_ids = {p["pitfall_id"] for p in spec["pitfalls"] if not p.get("graduate")}
+    single_ids = {p["pitfall_id"] for p in spec["pitfalls"] if not p.get("recurring")}
     for probe_id, kwargs, _, _ in e2e_probes:
         initial = query_context(ws, **kwargs).get("living_knowledge", {})
         if single_ids.intersection(p["id"] for p in initial.get("pitfalls", [])):
@@ -469,7 +461,7 @@ def run_suite_a(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
         else:
             failures.append(f"{probe_id}: living_knowledge missing or not top-priority key ({keys[:4]})")
 
-    # Tight-budget E2E probe: flood code evidence in a fresh checkout and ensure graduated guardrail survives first
+    # Tight-budget E2E probe: flood code evidence in a fresh checkout and ensure recurring reminder survives first
     tight_ws = scratch / "suite_a_tight_budget_e2e"
     flooded_files = dict(cases["workspace_files"])
     flooded_files["src/mcp/bulk_calls.py"] = (
@@ -506,7 +498,7 @@ def run_suite_a(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
     ):
         e2e_ok += 1
     else:
-        failures.append(f"e2e_v2_tight_budget_guardrail_survival failed: keys={list(tight_doc.keys())}")
+        failures.append(f"e2e_v2_tight_budget_reminder_survival failed: keys={list(tight_doc.keys())}")
 
     query_count = len(spec["queries"])
     metrics = [
@@ -629,8 +621,8 @@ def run_suite_b(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
     for _ in range(2):
         record_pitfall(
             ws,
-            pitfall_id="b-modified-graduated",
-            title="Graduated MCP ContextVar guardrail",
+            pitfall_id="b-modified-recurring",
+            title="Recurring MCP ContextVar reminder",
             symptom="os.environ leak across requests",
             prevention_rule="Never mutate `os.environ[` in MCP handlers.",
             scope=["src/mcp"],
@@ -725,7 +717,7 @@ def run_suite_b(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
         now=seed_now,
     )
 
-    # Phase 1: Baseline + CRLF conversion (7 active/graduated records, 0 false positives expected)
+    # Phase 1: Baseline + CRLF conversion (7 active/recurring records, 0 false positives expected)
     theme_bytes = (ws / "src/ui/theme.py").read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
     (ws / "src/ui/theme.py").write_bytes(theme_bytes)
 
@@ -750,7 +742,7 @@ def run_suite_b(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
     storage_src = (ws / "src/storage/state.py").read_text(encoding="utf-8")
     atomic_write_text(ws / "src/storage/state.py", storage_src + "\nDEFAULT_SUFFIX = \".tmp\"\n")
     for rec in [*load_pitfalls(ws, now=eval_now), *load_decisions(ws, now=eval_now)]:
-        if rec["id"] in ("b-modified-graduated", "b-multi-anchor-partial-edit"):
+        if rec["id"] in ("b-modified-recurring", "b-multi-anchor-partial-edit"):
             unchanged_total += 1
             if not rec["is_fresh"]:
                 unchanged_fp += 1
@@ -787,7 +779,7 @@ def run_suite_b(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
 
     # Check 3 modified records flipped to needs_review with reason == 'changed'
     modified_ids = (
-        "b-modified-graduated",
+        "b-modified-recurring",
         "b-modified-symbol-removed",
         "b-multi-anchor-partial-edit",
     )
@@ -825,17 +817,17 @@ def run_suite_b(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
     if not any("[NEEDS_REVIEW]" in w for w in drifted_query["warnings"]) or (
         "[NEEDS_REVIEW - SOURCE DRIFTED]" not in drifted_md
     ):
-        failures.append("query_living_knowledge failed to emit [NEEDS_REVIEW] warning/tag for drifted guardrail.")
+        failures.append("query_living_knowledge failed to emit [NEEDS_REVIEW] warning/tag for drifted reminder.")
 
     # Phase 3: Re-baseline valid refactors & reject broken/missing anchors (4 checks)
     rebaseline_ok = 0
     rebaseline_total = 4
 
-    rb_grad = rebaseline_anchors(ws, "b-modified-graduated", kind="pitfall", now=eval_now)
-    if rb_grad["status"] == "graduated_to_guardrail" and rb_grad["is_fresh"] and not rb_grad["is_drifted"]:
+    rebaselined = rebaseline_anchors(ws, "b-modified-recurring", kind="pitfall", now=eval_now)
+    if rebaselined["status"] == "advisory_reminder" and rebaselined["is_fresh"] and not rebaselined["is_drifted"]:
         rebaseline_ok += 1
     else:
-        failures.append(f"rebaseline b-modified-graduated did not restore graduated_to_guardrail: {rb_grad}")
+        failures.append(f"rebaseline b-modified-recurring did not restore advisory_reminder: {rebaselined}")
 
     rb_dec = rebaseline_anchors(ws, "b-multi-anchor-partial-edit", kind="decision", now=eval_now)
     if rb_dec["status"] == "active" and rb_dec["is_fresh"] and not rb_dec["is_drifted"]:
@@ -1012,8 +1004,8 @@ def run_suite_c(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
     for _ in range(2):
         record_pitfall(
             ws,
-            pitfall_id="c-expired-drifted-guardrail",
-            title="Expired + drifted temporary hotfix guardrail",
+            pitfall_id="c-expired-drifted-reminder",
+            title="Expired + drifted temporary hotfix reminder",
             symptom="Temporary forbid on `compile_palette` dark token during hotfix",
             prevention_rule="Do not call `compile_palette(\"legacy\")` during hotfix.",
             scope=["src/ui"],
@@ -1021,7 +1013,7 @@ def run_suite_c(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
             expires_at="2026-07-10",
             now=seed_now,
         )
-    # Also drift src/ui/theme.py to verify precedence: expired > needs_review > graduated_to_guardrail
+    # Also drift src/ui/theme.py to verify precedence: expired > needs_review > advisory_reminder
     atomic_write_text(
         ws / "src/ui/theme.py",
         (ws / "src/ui/theme.py").read_text(encoding="utf-8") + "\n# post-hotfix cleanup\n",
@@ -1042,7 +1034,7 @@ def run_suite_c(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
         ("c-past-date@eval", at_eval["c-past-date"]),
         ("c-past-utc-instant@eval", at_eval["c-past-utc-instant"]),
         ("c-exact-tz-offset-cutoff@eval", at_eval["c-exact-tz-offset-cutoff"]),
-        ("c-expired-drifted-guardrail@eval", at_eval["c-expired-drifted-guardrail"]),
+        ("c-expired-drifted-reminder@eval", at_eval["c-expired-drifted-reminder"]),
         ("c-same-day-date-only@eod_cutoff", at_eod_cutoff["c-same-day-date-only"]),
         ("c-future-date@far_future", at_far_future["c-future-date"]),
     ]
@@ -1069,7 +1061,7 @@ def run_suite_c(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
         else:
             failures.append(f"{label}: expected active, got status={rec['status']} is_expired={rec['is_expired']}")
 
-    # Verify zero silent-fresh leaks across query_living_knowledge, Markdown rendering, and check_guardrails
+    # Verify zero silent-fresh leaks across query_living_knowledge, Markdown rendering, and reminder selection
     silent_leak_checks = 4
     silent_leaks = 0
     q_all = query_living_knowledge(ws, max_pitfalls=20, max_decisions=20, now=eval_now)
@@ -1078,7 +1070,7 @@ def run_suite_c(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
             "c-past-date",
             "c-past-utc-instant",
             "c-exact-tz-offset-cutoff",
-            "c-expired-drifted-guardrail",
+            "c-expired-drifted-reminder",
         }
     ]
     # 1) Every expired item returned must carry status == 'expired' and is_fresh == False
@@ -1090,23 +1082,16 @@ def run_suite_c(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
     if len(expired_warnings) != 4:
         silent_leaks += 1
         failures.append(f"Expected 4 [EXPIRED] warnings, got {expired_warnings}")
-    # 3) Rendered markdown must tag expired items as [EXPIRED] and never [GUARDRAIL] for c-expired-drifted-guardrail
+    # 3) Readers must see an explicit expiry label, even for recurring reports.
     rendered = render_living_knowledge_markdown(q_all)
-    if "[GUARDRAIL] **Expired + drifted temporary hotfix guardrail**" in rendered or (
-        "- [EXPIRED] **Expired + drifted temporary hotfix guardrail**" not in rendered
-    ):
+    if "- [EXPIRED] **Expired + drifted temporary hotfix reminder**" not in rendered:
         silent_leaks += 1
-        failures.append("Expired graduated guardrail was rendered as active [GUARDRAIL] instead of [EXPIRED].")
-    # 4) check_guardrails must NOT enforce expired guardrails even if violating code exists
-    atomic_write_text(
-        ws / "src/ui/theme.py",
-        (ws / "src/ui/theme.py").read_text(encoding="utf-8") + "\ncompile_palette(\"legacy\")\n",
-    )
-    gate = check_guardrails(ws, now=eval_now)
-    if (gate["status"] != "no_executable_guardrails" or gate["passed"] or gate["exit_code"] != 0
-            or gate["checked_guardrails"] != 0 or gate["violations"]):
+        failures.append("Expired reminder is missing its expiry label.")
+    # 4) An expired record must not be returned as fresh advice.
+    recurring = query_living_knowledge(ws, recurring_only=True, now=eval_now)
+    if any(r["id"] == "c-expired-drifted-reminder" for r in recurring["pitfalls"]):
         silent_leaks += 1
-        failures.append(f"Expired guardrail was erroneously enforced by check_guardrails: {gate}")
+        failures.append("Expired reminder appeared in recurring advice.")
 
     metrics = [
         MetricRow(
@@ -1152,235 +1137,73 @@ def run_suite_c(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
 
 
 # ---------------------------------------------------------------------------
-# Suite D — 2-Hit Guardrail Escalation & 100% Violation Interception
+# Suite D — Advisory recurrence and source edits
 # ---------------------------------------------------------------------------
 
 
 def run_suite_d(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
     t0 = perf_counter()
     ws = scratch / "suite_d_workspace"
-    baseline_files: dict[str, str] = dict(cases["workspace_files"])
-    _init_git_workspace(ws, baseline_files)
+    _init_git_workspace(ws, cases["workspace_files"])
+    seed = _parse_utc(cases["reference_timestamps"]["seed_time"])
+    now = _parse_utc(cases["reference_timestamps"]["eval_time"])
+    spec = cases["suite_d_reminders"]
+    failures = []
+    ids = {}
+    for case in spec["recurrences"]:
+        first = record_pitfall(ws, now=seed, **case["first_hit"])
+        ids[case["case_id"]] = first["id"]
+        if (first["status"] != "active" or first["recurrence_count"] != 1
+                or first["recording"]["action"] != "created"):
+            failures.append(f"Unexpected first observation for {case['case_id']}")
+    if query_living_knowledge(ws, recurring_only=True, now=seed)["pitfalls"]:
+        failures.append("First observations surfaced as recurring reminders")
 
-    seed_now = _parse_utc(cases["reference_timestamps"]["seed_time"])
-    eval_now = _parse_utc(cases["reference_timestamps"]["eval_time"])
-    spec = cases["suite_d_guardrails"]
-    failures: list[str] = []
-
-    escalations = spec["pitfall_escalations"]
-    hit1_ok = 0
-    hit2_ok = 0
-    case_to_guardrail_id: dict[str, str] = {}
-
-    # Step 1: Record 1st hit for every pitfall -> must stay 'active', recurrence_count == 1, 0 guardrails
-    for item in escalations:
-        h1 = item["first_hit"]
-        res1 = record_pitfall(
-            ws,
-            pitfall_id=h1.get("pitfall_id"),
-            title=h1["title"],
-            symptom=h1["symptom"],
-            root_cause=h1.get("root_cause", ""),
-            prevention_rule=h1["prevention_rule"],
-            scope=h1.get("scope"),
-            now=seed_now,
-        )
-        if (
-            res1["status"] == "active"
-            and res1["recurrence_count"] == 1
-            and res1["guardrail"] is None
-            and res1["recording"]["action"] == "created"
-            and not res1["recording"]["escalated"]
+    for case in spec["recurrences"]:
+        second = record_pitfall(ws, now=now, **case["second_hit"])
+        if (second["id"] != ids[case["case_id"]] or second["recurrence_count"] != 2
+                or second["status"] != "advisory_reminder"
+                or second["recording"]["action"] != "merged"
+                or second["recording"]["match"] != case["match_mode"]):
+            failures.append(f"Wrong recurrence for {case['case_id']}")
+    for pair in spec["distinct_pairs"]:
+        first = record_pitfall(ws, now=seed, **pair["first"])
+        second = record_pitfall(ws, now=now, **pair["second"])
+        if first["id"] == second["id"] or any(
+            r["status"] != "active" or r["recurrence_count"] != 1 for r in (first, second)
         ):
-            hit1_ok += 1
-        else:
-            failures.append(f"{item['case_id']} hit 1 unexpected state: {res1}")
+            failures.append(f"Distinct reports merged for {pair['pair_id']}")
 
-    if load_guardrails(ws) != []:
-        failures.append(f"Expected 0 persisted guardrails after 1st hits, got {load_guardrails(ws)}")
-
-    pre_gate = check_guardrails(ws, now=eval_now)
-    if (pre_gate["status"] != "no_executable_guardrails" or pre_gate["passed"] or pre_gate["exit_code"] != 0
-            or pre_gate["checked_guardrails"] != 0 or pre_gate["violations"]):
-        failures.append(f"1st-hit pitfalls must not be enforced as hard guardrails: {pre_gate}")
-
-    # Step 2: Record 2nd hit (exact ID + EN similarity + ZH similarity + bilingual similarity)
-    for item in escalations:
-        h2 = item["second_hit"]
-        res2 = record_pitfall(
-            ws,
-            pitfall_id=h2.get("pitfall_id"),
-            title=h2["title"],
-            symptom=h2["symptom"],
-            prevention_rule=h2["prevention_rule"],
-            scope=h2.get("scope"),
-            now=eval_now,
-        )
-        guardrail = res2.get("guardrail")
-        if (
-            res2["status"] == "graduated_to_guardrail"
-            and res2["recurrence_count"] == 2
-            and res2["recording"]["action"] == "merged"
-            and res2["recording"]["match"] == item["match_mode"]
-            and res2["recording"]["escalated"] is True
-            and guardrail is not None
-            and bool(guardrail.get("forbidden_regex"))
-        ):
-            hit2_ok += 1
-            case_to_guardrail_id[item["case_id"]] = guardrail["id"]
-        else:
-            failures.append(f"{item['case_id']} hit 2 failed escalation: {res2}")
-
-    persisted_guardrails = load_guardrails(ws)
-    if len(persisted_guardrails) != len(escalations):
-        failures.append(
-            f"Expected {len(escalations)} guardrails in .repobrain/guardrails.json, got {len(persisted_guardrails)}"
-        )
-
-    # Step 2b: Non-escalation specificity on distinct single-hit bugs in same module
-    non_escalation_pairs = spec.get("non_escalation_pairs", [])
-    non_esc_ok = 0
-    for pair in non_escalation_pairs:
-        r_first = record_pitfall(ws, now=seed_now, **pair["first"])
-        r_second = record_pitfall(ws, now=eval_now, **pair["second"])
-        if (
-            r_first["status"] == "active"
-            and r_second["status"] == "active"
-            and r_first["recurrence_count"] == 1
-            and r_second["recurrence_count"] == 1
-            and r_second["recording"]["action"] == "created"
-            and not r_second["recording"]["escalated"]
-            and r_first["id"] != r_second["id"]
-        ):
-            non_esc_ok += 1
-        else:
-            failures.append(
-                f"{pair['pair_id']}: distinct single-hit pitfalls unexpectedly merged/escalated: "
-                f"first={r_first['id']}, second={r_second}"
-            )
-    if len(load_guardrails(ws)) != len(escalations):
-        failures.append("Single-hit non-escalation pairs unexpectedly wrote extra guardrails.")
-
-    # Helper to reset workspace source tree between isolated edit scenarios without touching .repobrain/
-    def _apply_isolated_tree(edits: dict[str, str]) -> list[Path]:
-        created_extra: list[Path] = []
-        for rel, content in baseline_files.items():
-            atomic_write_text(ws / rel, content)
-        for rel, content in edits.items():
-            target = ws / rel
-            if rel not in baseline_files:
-                created_extra.append(target)
-            atomic_write_text(target, content)
-        return created_extra
-
-    def _cleanup_extras(paths: list[Path]) -> None:
-        for p in paths:
-            if p.exists():
-                p.unlink()
-
-    # Step 3: Violating code edits -> must intercept 100% with exact (guardrail_id, file, line)
-    expected_total_violations = 0
-    intercepted_exact = 0
-    spurious_on_violation_runs = 0
-
-    for scenario in spec["violation_scenarios"]:
-        extras = _apply_isolated_tree(scenario["edits"])
-        try:
-            gate = check_guardrails(ws, now=eval_now)
-            expected_set = {
-                (case_to_guardrail_id[v["case_id"]], v["file"], int(v["line"]))
-                for v in scenario["expected_violations"]
-                if v["case_id"] in case_to_guardrail_id
-            }
-            actual_set = {
-                (v["guardrail_id"], v["file"], int(v["line"])) for v in gate["violations"]
-            }
-            expected_total_violations += len(scenario["expected_violations"])
-            matched = len(expected_set & actual_set)
-            intercepted_exact += matched
-            extra_unexpected = actual_set - expected_set
-            spurious_on_violation_runs += len(extra_unexpected)
-
-            if gate["passed"] or gate["exit_code"] != 1 or actual_set != expected_set:
-                failures.append(
-                    f"{scenario['scenario_id']}: expected violations {sorted(expected_set)}, "
-                    f"got {sorted(actual_set)} (status={gate['status']})"
-                )
-        finally:
-            _cleanup_extras(extras)
-
-    # Step 4: Clean & out-of-scope edits -> must pass with 0% false positives
-    clean_scenarios = spec["clean_scenarios"]
-    clean_false_positives = 0
-    clean_checked_files_total = 0
-
-    for scenario in clean_scenarios:
-        extras = _apply_isolated_tree(scenario["edits"])
-        try:
-            gate = check_guardrails(ws, now=eval_now)
-            clean_checked_files_total += gate["checked_files"]
-            if not gate["passed"] or gate["exit_code"] != 0 or gate["violations"]:
-                clean_false_positives += max(1, len(gate["violations"]))
-                failures.append(
-                    f"{scenario['scenario_id']}: false-positive guardrail violations: {gate['violations']}"
-                )
-        finally:
-            _cleanup_extras(extras)
-
-    clean_den = len(clean_scenarios)
-    total_fp = clean_false_positives + spurious_on_violation_runs
-
-    hit1_total = len(escalations) + len(non_escalation_pairs)
-    hit1_passed = hit1_ok + non_esc_ok
-    metrics = [
-        MetricRow(
-            "Suite D",
-            "1st-Hit & Distinct-Bug Non-Escalation Specificity",
-            _pct(hit1_passed, hit1_total),
-            hit1_passed,
-            hit1_total,
-            "==",
-            100.0,
-        ),
-        MetricRow(
-            "Suite D",
-            "2nd-Hit Auto-Graduation Accuracy (ID + EN/ZH Similarity)",
-            _pct(hit2_ok, len(escalations)),
-            hit2_ok,
-            len(escalations),
-            "==",
-            100.0,
-        ),
-        MetricRow(
-            "Suite D",
-            "Violation Interception Rate (Exact File & Line)",
-            _pct(intercepted_exact, expected_total_violations),
-            intercepted_exact,
-            expected_total_violations,
-            "==",
-            100.0,
-        ),
-        MetricRow(
-            "Suite D",
-            "Clean-Code False Positive Rate",
-            _pct(total_fp, clean_den),
-            total_fp,
-            clean_den,
-            "==",
-            0.0,
-        ),
-    ]
-    return SuiteOutcome(
-        suite_id="suite_d",
-        title="Suite D — 2-Hit Guardrail Escalation & 100% Violation Interception",
-        elapsed_ms=round((perf_counter() - t0) * 1000.0, 2),
-        metrics=metrics,
-        failures=failures,
-        details={
-            "persisted_guardrails": [g["id"] for g in persisted_guardrails],
-            "clean_checked_files_total": clean_checked_files_total,
-        },
-    )
+    reminders = query_living_knowledge(ws, recurring_only=True, max_pitfalls=50, now=now)
+    metrics = _classification("Suite D", "Recurring advice", set(ids.values()),
+                              {p["id"] for p in reminders["pitfalls"]}, failures)
+    scenarios = spec["edit_scenarios"] + spec["clean_scenarios"]
+    passed = 0
+    for scenario in scenarios:
+        edits = scenario["edits"]
+        for path, content in edits.items():
+            atomic_write_text(ws / path, content)
+        paths = list(edits) or ["src/mcp/handlers.py"]
+        ok = True
+        for path in paths:
+            result = query_living_knowledge(ws, paths=[path], recurring_only=True, now=now)
+            returned = {p["id"] for p in result["pitfalls"]}
+            if "expected_case" in scenario and ids[scenario["expected_case"]] not in returned:
+                failures.append(f"{scenario['scenario_id']}: missing scoped reminder for {path}")
+                ok = False
+            if any(p["status"] != "advisory_reminder" for p in result["pitfalls"]):
+                failures.append(f"{scenario['scenario_id']}: unexpected reminder status")
+                ok = False
+            if path in edits and (ws / path).read_text(encoding="utf-8") != edits[path]:
+                failures.append(f"{scenario['scenario_id']}: query modified {path}")
+                ok = False
+        passed += int(ok)
+    if (control_root(ws) / "guardrails.json").exists() or "guardrails" in reminders:
+        failures.append("A recurrence produced executable rules")
+    metrics.append(MetricRow("Suite D", "Advisory lookup after edits", _pct(passed, len(scenarios)),
+                             passed, len(scenarios), "==", 100.0))
+    return SuiteOutcome("suite_d", "Suite D — Advisory recurrence and source edits",
+                        round((perf_counter() - t0) * 1000, 2), metrics, failures)
 
 
 def _classification(suite: str, name: str, expected: set, actual: set,
@@ -1430,11 +1253,11 @@ def run_suite_e(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
 
     for draft in result["drafts"]:
         path = draft["scope"][0]
-        pattern = re.compile(draft["candidate_forbidden_regex"])
-        if (not draft["prevention_rule"].startswith("Never use ") or path not in spec["before"]
-                or not pattern.search(spec["before"][path])
-                or pattern.search((ws / path).read_text(encoding="utf-8"))):
-            failures.append(f"Draft does not distinguish the corrected code in {path}")
+        if (draft["enforcement"] != "advisory_only" or path not in spec["before"]
+                or any(k.startswith("candidate_") for k in draft)
+                or draft["bad_blob"] == draft["good_blob"]
+                or draft["commit"][:12] not in draft["prevention_rule"]):
+            failures.append(f"Missing advisory provenance in {path}")
 
     # Only reviewed reports enter the store. Identical wording in other modules
     # should not pollute a file-only lookup, even after repeated observations.
@@ -1469,7 +1292,7 @@ def run_suite_e(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
 
 
 def run_suite_f(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
-    """Cross age with drift, then compare persisted promotions to labeled recurrences."""
+    """Cross age with drift, then compare fresh reminders to labeled recurrences."""
     t0 = perf_counter()
     ws = scratch / "suite_f"
     now = _parse_utc(cases["reference_timestamps"]["eval_time"])
@@ -1513,7 +1336,7 @@ def run_suite_f(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
                              correct, len(files), "==", 100.0))
 
     # Repeat all reports without supplying new evidence. Stale reports must not
-    # graduate just because the same ID was seen again.
+    # reappear just because the same ID was seen again.
     expected = {f"current-{days}" for days in ages}
     for name in files:
         record_pitfall(ws, **report, pitfall_id=Path(name).stem, now=now)
@@ -1532,14 +1355,13 @@ def run_suite_f(cases: dict[str, Any], scratch: Path) -> SuiteOutcome:
     if len(set(ids[:3])) != 3 or ids[0] != ids[-1] or ids[0] in expected:
         failures.append(f"Distinct source locations or repeated symbol misclassified: {ids}")
     expected.add(ids[0])
-    promoted = {rule["pitfall_id"] for rule in load_guardrails(ws)}
-    metrics += _classification("Suite F", "Two-Hit Graduation", expected, promoted, failures)
-    for row in load_pitfalls(ws, now=now):
-        if (row["status"] == "graduated_to_guardrail") != (row["id"] in promoted):
-            failures.append(f"Guardrail store disagrees with status for {row['id']}")
-        if row["id"] in promoted and (row["recurrence_count"] != 2 or not row["is_fresh"]):
-            failures.append(f"Invalid graduation for {row['id']}")
-    return SuiteOutcome("suite_f", "Suite F — Anchor Drift, Age Decay and Two-Hit Graduation",
+    reminders = query_living_knowledge(ws, now=now, recurring_only=True, max_pitfalls=50)["pitfalls"]
+    selected = {row["id"] for row in reminders}
+    metrics += _classification("Suite F", "Fresh recurring advice", expected, selected, failures)
+    for row in reminders:
+        if row["status"] != "advisory_reminder" or row["recurrence_count"] != 2 or not row["is_fresh"]:
+            failures.append(f"Unexpected recurring reminder for {row['id']}")
+    return SuiteOutcome("suite_f", "Suite F — Anchor Drift, Age Decay and Recurring Advice",
                         round((perf_counter() - t0) * 1000, 2), metrics, failures)
 
 
@@ -1601,7 +1423,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     summary = report["summary"]
     verdict = "PASS" if report["overall_passed"] else "FAIL"
     lines = [
-        "# RepoBrain Living Knowledge & Anti-Recurrence Guardrails Benchmark",
+        "# RepoBrain Living Knowledge & Advisory Reminders Benchmark",
         "",
         (f"- **Verdict**: **{verdict}** "
          f"({summary['suites_passed']}/{summary['suites_total']} suites, "
