@@ -1,6 +1,7 @@
 """Offline checks at the HTTP boundary of the real Agents SDK and LiteLLM."""
 
 import json
+import sys
 from importlib.util import find_spec
 
 import httpx
@@ -184,3 +185,69 @@ async def test_tool_enabled_document_reader(
     else:
         item = next(item for item in final["messages"] if item["role"] == "tool")
         assert item["tool_call_id"] == "call_1" and "def login()" in item["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("base_url, effort", [("", ""), (OPENAI_URL, "high")])
+async def test_responses_replays_reasoning_item_with_tool_result(
+    tmp_path, monkeypatch, requests_sent, base_url, effort
+):
+    reasoning = {
+        "type": "reasoning",
+        "id": "rs_1",
+        "summary": [],
+        "encrypted_content": "synthetic-opaque-reasoning==",
+    }
+    original = _responses_reply
+
+    def reply_with_reasoning(turn, text, model):
+        reply = original(turn, text, model)
+        if turn == 2:
+            reply["output"].insert(0, dict(reasoning))
+        return reply
+
+    monkeypatch.setattr(sys.modules[__name__], "_responses_reply", reply_with_reasoning)
+    for key in (
+        "OPENAI_BASE_URL",
+        "OPENAI_API_BASE",
+        "OPENAI_MODEL",
+        "OPENAI_API_KEY",
+        "RB_REASONING_EFFORT",
+        "STREAM_ENABLED",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("RB_ASK_RETRY_COUNT", "0")
+    atomic_write_text(
+        tmp_path / ".env",
+        f"OPENAI_API_KEY=offline\nOPENAI_BASE_URL={base_url}\nRB_REASONING_EFFORT={effort}\n",
+    )
+    atomic_write_text(tmp_path / ".repobrain/agents/auth.md", "Inspect auth.py.")
+    atomic_write_text(tmp_path / ".repobrain/map.md", "auth")
+    atomic_write_text(tmp_path / "auth.py", "def login(): pass\n")
+
+    with use_workspace_settings(tmp_path):
+        result = await answer_from_documents(tmp_path, "Where is login?", _run_with_optional_stream)
+
+    assert result.answer == "verified"
+    assert len(requests_sent) == 3
+    for url, body in requests_sent:
+        assert url == f"{OPENAI_URL}/responses"
+        assert body["model"] == "gpt-6-luna"
+        assert body["store"] is False
+        assert not body.get("previous_response_id")
+
+    replay = [
+        item
+        for item in requests_sent[2][1]["input"]
+        if item.get("type") in ("reasoning", "function_call", "function_call_output")
+    ]
+    assert [item["type"] for item in replay] == [
+        "reasoning",
+        "function_call",
+        "function_call_output",
+    ]
+    assert {key: replay[0].get(key) for key in reasoning} == reasoning
+    assert replay[1]["call_id"] == replay[2]["call_id"] == "call_1"
+    assert replay[1]["name"] == _FUNCTION["name"]
+    assert json.loads(replay[1]["arguments"]) == json.loads(_FUNCTION["arguments"])
+    assert "def login()" in replay[2]["output"]

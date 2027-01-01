@@ -85,6 +85,24 @@ is not on PATH — add it (the installer prints the path) and re-check.
 验证：`rb-ask --help` 能打印用法。若提示找不到命令，是安装目录不在 PATH 上——把它加进 PATH
 （安装器会打印路径）再验证。
 
+### Existing installations: OpenAI model migration / 已有安装：OpenAI 模型迁移
+
+If RepoBrain is already installed, check `rb-mcp --version`. The `v0.4.0`
+release defaults to `gpt-4o-mini`, which OpenAI shuts down on
+[January 14, 2027](https://developers.openai.com/api/docs/deprecations).
+Current `main` defaults to `gpt-6-luna` for OpenAI. With the user's agreement,
+upgrade older or pinned installations as described in
+[Upgrading and migrating from gpt-4o-mini](INSTALL.md#upgrading-and-migrating-from-gpt-4o-mini).
+Upgrading preserves existing configuration. For direct OpenAI use, ask the user
+to replace an explicit `OPENAI_MODEL=gpt-4o-mini` in the process environment or
+project `.env` with `gpt-6-luna`, or remove it to use the default. Leave custom
+and third-party endpoints' model IDs unchanged unless the user asks otherwise.
+
+如果已安装 RepoBrain，请检查 `rb-mcp --version`。`v0.4.0` 默认使用 `gpt-4o-mini`，
+OpenAI 将于 2027 年 1 月 14 日停用该模型。当前 `main` 对 OpenAI 默认使用 `gpt-6-luna`。
+升级不会改写已有配置：直接使用 OpenAI 且显式设置了 `OPENAI_MODEL=gpt-4o-mini` 的用户，
+需要修改进程环境或项目 `.env`。自定义端点和第三方端点请保留原有模型 ID。
+
 ### Step 3 — Configure a zero-key backend / 配置零-key 后端
 
 #### Local Git excludes

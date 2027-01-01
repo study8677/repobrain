@@ -256,6 +256,51 @@ Example configs:
 For CI callers, see [handling partial project status](docs/examples/partial-project-status.md)
 for a read-only status check and a scoped retry.
 
+## Upgrading and migrating from gpt-4o-mini
+
+OpenAI shuts down `gpt-4o-mini` on [January 14, 2027](https://developers.openai.com/api/docs/deprecations).
+The published `v0.4.0` release defaults to `gpt-4o-mini`. Current `main`
+defaults to `gpt-6-luna` for OpenAI. RepoBrain is installed from this Git
+repository; the engine is not published on PyPI.
+
+- **Claude Code plugin:** update the plugin marketplace and the RepoBrain
+  plugin, then start a new session. When the installed engine or CLI version
+  differs from the bundled version, [the session hook](hooks/install_engine.py)
+  reinstalls both from the plugin.
+- **Manual installation:** check out current `main` in a local clone and run
+  the following commands from its root. Users who installed a pinned
+  `v0.4.0` need to switch away from that tag first.
+
+```bash
+git switch main
+git pull --ff-only origin main
+pipx install --force ./engine
+pipx inject --force --include-apps repobrain-engine ./cli
+```
+
+Reinstalling the engine replaces its pipx environment, so reinject the CLI
+with the last command above. If you installed with `pip --user`, use:
+
+```bash
+python3 -m pip install --user --force-reinstall --no-deps ./engine ./cli
+python3 -m pip install --user ./engine ./cli
+```
+
+For a new installation, both `pipx install` and `pip install --user` from the
+unpinned Git URLs in [AI_INSTALL.md](AI_INSTALL.md) use the default branch.
+
+Check the installed engine with `rb-mcp --version`. Upgrading does not rewrite
+the project `.env` or the process environment. If you use OpenAI directly and
+either location explicitly sets `OPENAI_MODEL=gpt-4o-mini`, replace it with
+`OPENAI_MODEL=gpt-6-luna`, or remove it to use the new default. If both
+locations set the variable, the process environment takes precedence.
+Also check any official OpenAI entries in `RB_LLM_FALLBACKS` that explicitly
+use `gpt-4o-mini`.
+
+For custom and third-party endpoints, keep the model ID expected by that
+provider. RepoBrain preserves explicit model settings. Restart long-running
+processes, such as `rb-mcp`, after upgrading or changing the configuration.
+
 ## Uninstall
 
 ```
