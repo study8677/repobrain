@@ -12,7 +12,7 @@ dependencies = [
     "mcp[cli]>=1.0.0,<2",
     # Keep the Agents SDK's reasoning forwarding and LiteLLM's per-request
     # Chat routing control available for OpenAI-compatible endpoints.
-    "openai-agents[litellm]>=0.27,<0.30",
+    "openai-agents[litellm]>=0.27,<0.31",
     "litellm>=1.110.2,<2",
     "tree-sitter-language-pack>=0.7,<2.0",
     "tomli>=2.0,<3; python_version < \"3.11\"",
