@@ -50,8 +50,11 @@ def test_history_is_previewed_then_saved_once_without_promoting_drafts(correctio
 
 def test_staged_and_working_drafts_anchor_the_selected_snapshot(correction):
     source = correction / "pay.py"
-    indexed = sha256(source.read_bytes()).hexdigest()
-    atomic_write_text(source, "total = ratio_cents(value)\n")
+    # Git may normalize CRLF on add, so the index and working tree can differ.
+    blob = run_git(["cat-file", "blob", ":pay.py"], cwd=correction, binary=True)
+    assert blob.returncode == 0, blob.stderr
+    indexed = sha256(blob.stdout).hexdigest()
+    atomic_write_text(source, "total = ratio_cents(value)\n", newline="\r\n")
     staged = log_mistake(correction, from_diff="staged", dry_run=True)
     working = log_mistake(correction, from_diff="working", dry_run=True)
     assert staged["anchors"] == [{"file": "pay.py", "sha256": indexed}]

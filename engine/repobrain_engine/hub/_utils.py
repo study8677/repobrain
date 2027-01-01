@@ -292,7 +292,13 @@ def batch_redactor() -> Callable[[str], str]:
 
     def redact(text: str) -> str:
         for secret in env_secrets:
-            text = text.replace(secret, "<redacted>")
+            if secret not in text:
+                continue
+            # Short environment defaults like "root" also occur in field names.
+            if len(secret) < 8 and secret not in credentials and re.fullmatch(r"\w+", secret):
+                text = re.sub(rf"\b{re.escape(secret)}\b", "<redacted>", text)
+            else:
+                text = text.replace(secret, "<redacted>")
         for pattern, replacement in _SECRET_PATTERNS:
             text = pattern.sub(replacement, text)
         return text

@@ -53,6 +53,15 @@ def test_refresh_lock_blocks_concurrent_holder_and_releases(tmp_path) -> None:
     assert lock_path.read_text(encoding="utf-8").strip() == str(os.getpid())
 
 
+def test_short_env_password_preserves_identifiers(monkeypatch) -> None:
+    monkeypatch.setenv("PGPASSWORD", "root")
+    monkeypatch.setenv("SERVICE_TOKEN", "demo12345678")
+    raw = "pitfalls.jsonl:1.root_cause app_root (root) PGPASSWORD=root prefix_demo12345678"
+    assert redact_secrets(raw) == (
+        "pitfalls.jsonl:1.root_cause app_root (<redacted>) PGPASSWORD=<redacted> prefix_<redacted>"
+    )
+
+
 def test_redact_secrets_covers_patterns_and_env(monkeypatch) -> None:
     monkeypatch.setenv("CUSTOM_SERVICE_TOKEN", "tok-super-secret-value")
     raw = (
