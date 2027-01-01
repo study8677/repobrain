@@ -158,7 +158,11 @@ async def generate_group(
     from agents import Runner
 
     from .agents import create_agent
-    from .group_facts import facts_enabled, validate_group_document, write_group_document
+    from .group_facts import (
+        facts_enabled,
+        validate_group_document,
+        write_group_document,
+    )
 
     async with semaphore:
         result = await _run_with_retry(
@@ -173,7 +177,12 @@ async def generate_group(
         )
     content = required_text(result, "module knowledge")
     if facts_enabled():
-        from .fact_extraction import REVIEW_INSTRUCTIONS, apply_review, extract_document, review_prompt
+        from .fact_extraction import (
+            REVIEW_INSTRUCTIONS,
+            apply_review,
+            extract_document,
+            review_prompt,
+        )
 
         content = extract_document(workspace, module, group_name, group, content)
         if content.rules():

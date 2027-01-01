@@ -1,5 +1,5 @@
 {
-  "benchmark_version": "1.1.0",
+  "benchmark_version": "2.0.0",
   "suite_e_polyglot": {
     "noise_records": 50,
     "controls": {
@@ -22,7 +22,7 @@
     ]
   },
   "suite_f_decay_days": [0, 89, 90, 180],
-  "description": "Offline deterministic bilingual (EN + ZH) benchmark fixtures for RepoBrain Living Knowledge: hidden engineering constraints, drift/expiry freshness, 2-hit guardrail graduation, and deterministic violation interception.",
+  "description": "Offline deterministic bilingual (EN + ZH) benchmark fixtures for RepoBrain Living Knowledge: hidden engineering constraints, drift/expiry freshness, recurring reminders and advisory-only context.",
   "reference_timestamps": {
     "seed_time": "2026-07-01T09:00:00Z",
     "eval_time": "2026-07-15T12:00:00Z",
@@ -62,7 +62,7 @@
           }
         ],
         "terms": ["UnicodeDecodeError", "cp1252", "gbk", "run_git_cmd", "编码解码"],
-        "graduate": false
+        "recurring": false
       },
       {
         "pitfall_id": "pitfall-mcp-environ",
@@ -81,7 +81,7 @@
           }
         ],
         "terms": ["ContextVar", "REQUEST_CTX", "environ", "tenant_credential", "多租户串号", "环境变量污染"],
-        "graduate": true
+        "recurring": true
       },
       {
         "pitfall_id": "pitfall-float-refund",
@@ -100,7 +100,7 @@
           }
         ],
         "terms": ["Decimal", "ROUND_HALF_UP", "issue_refund", "浮点舍入", "退款结算"],
-        "graduate": false
+        "recurring": false
       },
       {
         "pitfall_id": "pitfall-non-atomic-write",
@@ -119,7 +119,7 @@
           }
         ],
         "terms": ["save_checkpoint", "atomic_write", "fsync", "原地覆写", "半截损坏"],
-        "graduate": false
+        "recurring": false
       },
       {
         "pitfall_id": "distractor-ui-contrast",
@@ -138,7 +138,7 @@
           }
         ],
         "terms": ["WCAG", "compile_palette", "luminosity"],
-        "graduate": false,
+        "recurring": false,
         "is_distractor": true
       },
       {
@@ -158,7 +158,7 @@
           }
         ],
         "terms": ["utf-8-sig", "DictReader", "render_daily_csv"],
-        "graduate": false,
+        "recurring": false,
         "is_distractor": true
       },
       {
@@ -178,7 +178,7 @@
           }
         ],
         "terms": ["SMTP", "tarpit", "send_weekly_digest"],
-        "graduate": false,
+        "recurring": false,
         "is_distractor": true
       }
     ],
@@ -271,7 +271,7 @@
         "expected_top_pitfall": "pitfall-float-refund"
       },
       {
-        "id": "q02_path_mcp_guardrail",
+        "id": "q02_path_mcp_reminder",
         "modality": "path_prefix",
         "query": "",
         "paths": ["src/mcp/handlers.py"],
@@ -279,7 +279,7 @@
         "expected_pitfalls": ["pitfall-mcp-environ"],
         "expected_decisions": ["decision-mcp-contextvar"],
         "expected_top_pitfall": "pitfall-mcp-environ",
-        "expect_guardrail_id": "guardrail-pitfall-mcp-environ"
+        "expect_reminder_id": "pitfall-mcp-environ"
       },
       {
         "id": "q03_path_storage",
@@ -320,7 +320,7 @@
         "expected_pitfalls": ["pitfall-mcp-environ"],
         "expected_decisions": ["decision-mcp-contextvar"],
         "expected_top_pitfall": "pitfall-mcp-environ",
-        "expect_guardrail_id": "guardrail-pitfall-mcp-environ"
+        "expect_reminder_id": "pitfall-mcp-environ"
       },
       {
         "id": "q07_en_windows_utf8_and_legacy",
@@ -351,7 +351,7 @@
         "expected_pitfalls": ["pitfall-mcp-environ"],
         "expected_decisions": ["decision-mcp-contextvar"],
         "expected_top_pitfall": "pitfall-mcp-environ",
-        "expect_guardrail_id": "guardrail-pitfall-mcp-environ"
+        "expect_reminder_id": "pitfall-mcp-environ"
       },
       {
         "id": "q10_zh_refund_precision_and_idempotency",
@@ -372,7 +372,7 @@
         "expected_pitfalls": ["pitfall-mcp-environ"],
         "expected_decisions": ["decision-mcp-contextvar"],
         "expected_top_pitfall": "pitfall-mcp-environ",
-        "expect_guardrail_id": "guardrail-pitfall-mcp-environ"
+        "expect_reminder_id": "pitfall-mcp-environ"
       },
       {
         "id": "q12_zh_storage_half_written",
@@ -396,8 +396,8 @@
       }
     ]
   },
-  "suite_d_guardrails": {
-    "pitfall_escalations": [
+  "suite_d_reminders": {
+    "recurrences": [
       {
         "case_id": "d1_exact_id_en_runner_shell",
         "match_mode": "id",
@@ -469,7 +469,7 @@
         }
       },
       {
-        "case_id": "d5_second_hit_backtick_pattern_adoption",
+        "case_id": "d5_second_hit_backticks",
         "match_mode": "similarity",
         "first_hit": {
           "title": "Unsafe pickle deserialization in MCP payload handlers",
@@ -486,7 +486,7 @@
         }
       }
     ],
-    "non_escalation_pairs": [
+    "distinct_pairs": [
       {
         "pair_id": "ne1_shared_prefix_unrelated_bugs",
         "first": {
@@ -520,26 +520,20 @@
         }
       }
     ],
-    "violation_scenarios": [
+    "edit_scenarios": [
       {
         "scenario_id": "v1_runner_os_system_and_getoutput",
         "edits": {
           "src/runner/proc.py": "import os\nimport subprocess\n\ndef run_git_cmd(args: list[str], cwd: str) -> str:\n    os.system(\"git status\")\n    return subprocess.getoutput(\"git rev-parse HEAD\")\n"
         },
-        "expected_violations": [
-          {"case_id": "d1_exact_id_en_runner_shell", "file": "src/runner/proc.py", "line": 5},
-          {"case_id": "d1_exact_id_en_runner_shell", "file": "src/runner/proc.py", "line": 6}
-        ]
+        "expected_case": "d1_exact_id_en_runner_shell"
       },
       {
         "scenario_id": "v2_mcp_environ_and_putenv_leak",
         "edits": {
           "src/mcp/handlers.py": "import os\n\ndef handle_tool_call(token: str, workspace: str) -> str:\n    os.environ[\"TENANT_TOKEN\"] = token\n    os.putenv(\"WORKSPACE_ROOT\", workspace)\n    return workspace\n"
         },
-        "expected_violations": [
-          {"case_id": "d2_similarity_en_mcp_environ", "file": "src/mcp/handlers.py", "line": 4},
-          {"case_id": "d2_similarity_en_mcp_environ", "file": "src/mcp/handlers.py", "line": 5}
-        ]
+        "expected_case": "d2_similarity_en_mcp_environ"
       },
       {
         "scenario_id": "v3_payments_float_refund_including_nested_subdir",
@@ -547,10 +541,7 @@
           "src/payments/refund.py": "def issue_refund(order_id: str, amount_str: str) -> int:\n    cents = int(float(amount_str) * 100)\n    return cents\n",
           "src/payments/batch/settle.py": "def settle_batch(items: list[str]) -> list[int]:\n    return [round(float(x) * 100) for x in items]\n"
         },
-        "expected_violations": [
-          {"case_id": "d3_similarity_zh_refund_float", "file": "src/payments/batch/settle.py", "line": 2},
-          {"case_id": "d3_similarity_zh_refund_float", "file": "src/payments/refund.py", "line": 2}
-        ]
+        "expected_case": "d3_similarity_zh_refund_float"
       },
       {
         "scenario_id": "v4_storage_non_atomic_overwrite_multi_module",
@@ -558,19 +549,14 @@
           "src/storage/state.py": "from pathlib import Path\n\ndef save_checkpoint(target: Path, payload: str) -> None:\n    target.write_text(payload, encoding=\"utf-8\")\n",
           "src/storage/journal.py": "def reset_journal(target: str) -> None:\n    with open(target, \"w\") as handle:\n        handle.write(\"{}\")\n"
         },
-        "expected_violations": [
-          {"case_id": "d4_similarity_bilingual_storage_write_text", "file": "src/storage/journal.py", "line": 2},
-          {"case_id": "d4_similarity_bilingual_storage_write_text", "file": "src/storage/state.py", "line": 4}
-        ]
+        "expected_case": "d4_similarity_bilingual_storage_write_text"
       },
       {
         "scenario_id": "v5_mcp_pickle_loads_adopted_on_second_hit",
         "edits": {
           "src/mcp/handlers.py": "import pickle\n\ndef decode_untrusted(raw: bytes) -> object:\n    return pickle.loads(raw)\n"
         },
-        "expected_violations": [
-          {"case_id": "d5_second_hit_backtick_pattern_adoption", "file": "src/mcp/handlers.py", "line": 4}
-        ]
+        "expected_case": "d5_second_hit_backticks"
       }
     ],
     "clean_scenarios": [

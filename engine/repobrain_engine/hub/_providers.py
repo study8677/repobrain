@@ -19,12 +19,17 @@ import json
 import logging
 import os
 import sys
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Awaitable, Callable, Iterator, TypeVar
+from typing import TYPE_CHECKING, TypeVar
 
-from repobrain_engine.config import COMPATIBLE_DEFAULT_MODEL, OPENAI_DEFAULT_MODEL, is_openai_endpoint
+from repobrain_engine.config import (
+    COMPATIBLE_DEFAULT_MODEL,
+    OPENAI_DEFAULT_MODEL,
+    is_openai_endpoint,
+)
 
 if TYPE_CHECKING:
     from repobrain_engine.config import Settings
@@ -75,9 +80,7 @@ def is_retryable_provider_error(
     ``asyncio.wait_for`` deadline elapsed) is treated as non-retryable.
     """
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
-        if not retry_bare_timeout and not str(exc).strip():
-            return False
-        return True
+        return retry_bare_timeout or bool(str(exc).strip())
     msg = f"{type(exc).__module__}.{type(exc).__name__}: {exc}".lower()
     return any(keyword in msg for keyword in _RETRYABLE_KEYWORDS)
 
@@ -92,7 +95,7 @@ class ProviderConfig:
     label: str = "primary"
 
 
-def get_provider_chain(settings: "Settings") -> list[ProviderConfig]:
+def get_provider_chain(settings: Settings) -> list[ProviderConfig]:
     """Build the ordered provider list: primary first, then fallbacks.
 
     The primary comes from the ``OPENAI_*`` settings.  Fallbacks are parsed
@@ -206,7 +209,7 @@ async def run_with_provider_failover(
             activate_provider(provider)
             try:
                 return await operation()
-            except Exception as exc:  # noqa: BLE001 — re-raised below unless we fail over
+            except Exception as exc:
                 from ._utils import redact_secrets
 
                 last_exc = exc

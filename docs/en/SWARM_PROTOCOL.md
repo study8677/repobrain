@@ -222,7 +222,7 @@ rb-setup
 rb-refresh
 
 # 3. Verify knowledge base
-rb report  # Shows detected modules, languages, etc.
+rb refresh --status
 
 # 4. Start asking questions
 rb-ask "How does authentication work?"
@@ -249,7 +249,7 @@ rb-ask "What changed in the auth module?"
 rb-ask "Where is the database connection?"
 
 # Check refresh status
-rb report
+rb refresh --status
 
 # Force full refresh (non-incremental)
 rb-refresh --full
@@ -271,7 +271,7 @@ cat .env | grep OPENAI
 
 ```bash
 # Check refresh status
-rb report
+rb refresh --status
 
 # Force full refresh (non-incremental)
 rb-refresh --full
@@ -285,7 +285,7 @@ cat .repobrain/current.json
 
 Possible causes:
 1. Knowledge base not generated or stale → Run `rb-refresh`
-2. Module not detected by scanner → Check `rb report` output
+2. Module not detected by scanner → Check `rb context --file <path>` output
 3. Question routed to wrong module → Try more specific question
 
 ## 🔗 MCP Integration

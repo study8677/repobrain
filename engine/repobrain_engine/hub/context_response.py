@@ -14,7 +14,7 @@ from typing import Any
 from .context_evidence import EvidenceSet
 from .context_index import Checkout, read_source
 from .context_knowledge import living_knowledge_fingerprint_parts
-from .context_packing import MAX_BUDGET, _size, pack_policy, pack_reminders
+from .context_packing import MAX_BUDGET, _size, pack_reminders
 from .fact_extraction import is_test_source
 
 _OVERSIZED = "Evidence that no page can hold was left out. Read those files directly."
@@ -27,7 +27,7 @@ class Page:
     depth: int = 2
     start: int = 0
     is_continuation: bool = False
-    # A later unit may be the only one that fits alongside first-page policy.
+    # A later unit may be the only one that fits alongside first-page diagnostics.
     served: int | None = None
 
     def token(self, kind: str, start: int, *, depth: int | None = None) -> str:
@@ -230,10 +230,6 @@ def pack_task(
         and page.kind != "repos"
         and not (page.kind == "evidence" and page.is_continuation)
     )
-    if include_living:
-        freshness_gap = _freshness_limitation(living_knowledge)
-        if freshness_gap:
-            gaps.append(freshness_gap)
     out = {
         "schema": "context.v2",
         "partial": coverage["inspected"] != len(states),
@@ -281,8 +277,6 @@ def pack_task(
     length = len(units) + len(result.tail)
     # Cursors are provisional. A complete page can cost less than its shell
     # with both continuations and the incomplete-page notice.
-    if include_living:
-        out = pack_policy(out, living_knowledge, budget)
     if len(required) < len(states):
         cursors["repos"] = page.token("repos", 0)
     if length:
@@ -337,7 +331,7 @@ def pack_task(
         if field:
             out[field].append({**row, **{key: index_map[row[key]] for key in keys}})
         # Charge only cursors and omission counts the committed unit needs.
-        # The final deferred unit may precede one already served with policy.
+        # The final deferred unit may precede one already served with diagnostics.
         trial = dict(cursors)
         if len(visible) == len(states):
             trial.pop("repos", None)
@@ -399,7 +393,7 @@ def pack_task(
         # The first unit now includes every endpoint, remapped edge and
         # required member. Only the remaining space may be spent on prose.
         if first:
-            pack_reminders(out, living_knowledge, budget)
+            out = pack_reminders(out, living_knowledge, budget)
             if offset != page.start:
                 break
         # Reserve relevant checks before optional prose can exhaust the page.
@@ -409,12 +403,12 @@ def pack_task(
                 out["checks"] = checks
     else:
         if include_living and not index_map and length:
-            gaps[-1] = "No complete evidence fits with policy. Use the continuation."
+            gaps[-1] = "No complete evidence fits on this page. Use the continuation."
         elif cursors.pop("evidence", None) is not None:
             gaps.pop()
 
     if include_living and not out["evidence"]:
-        pack_reminders(out, living_knowledge, budget)
+        out = pack_reminders(out, living_knowledge, budget)
     checks = _checks(out)
     if _size({**out, "checks": checks}) <= budget:
         out["checks"] = checks
@@ -430,6 +424,10 @@ def pack_task(
         out["continuations"].pop("repos", None)
     out["repos"].sort(key=lambda r: r["id"])
     coverage["omitted_repos"] = len(states) - len(out["repos"])
+    # A summary of advisory warnings must never displace a complete source row.
+    summary = _freshness_limitation(living_knowledge) if include_living else None
+    if summary and _size({**out, "limitations": [*gaps, summary]}) <= budget:
+        gaps.append(summary)
     if _size(out) > budget:
         raise ValueError("Budget too small for response. Increase --budget.")
     return out

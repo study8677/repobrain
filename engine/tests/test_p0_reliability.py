@@ -8,7 +8,6 @@ import re
 from types import SimpleNamespace
 
 import pytest
-
 from repobrain_engine.hub import _providers, refresh_pipeline
 from repobrain_engine.hub._utils import redact_secrets, run_git
 from repobrain_engine.hub.storage import refresh_lock
@@ -20,7 +19,7 @@ def test_no_text_subprocess_run_missing_utf8_encoding() -> None:
     missing: list[str] = []
     for path in sorted(root.rglob("*.py")):
         source = path.read_text(encoding="utf-8")
-        for match in re.finditer(r"subprocess\.run\([^)]{0,450}\)", source, re.S):
+        for match in re.finditer(r"subprocess\.run\([^)]{0,450}\)", source, re.DOTALL):
             block = match.group(0)
             if "text=True" in block and "encoding=" not in block:
                 line = source[: match.start()].count("\n") + 1
@@ -41,15 +40,26 @@ def test_run_git_handles_utf8_commit_messages(tmp_path) -> None:
 
 
 def test_refresh_lock_blocks_concurrent_holder_and_releases(tmp_path) -> None:
-    with refresh_lock(tmp_path):
-        with pytest.raises(RuntimeError, match="Another RepoBrain refresh is active"):
-            with refresh_lock(tmp_path):
-                pass
+    with (
+        refresh_lock(tmp_path),
+        pytest.raises(RuntimeError, match="Another RepoBrain refresh is active"),
+        refresh_lock(tmp_path),
+    ):
+        pass
     # After exit, lock can be acquired again cleanly.
     with refresh_lock(tmp_path) as lock_path:
         assert lock_path.exists()
     # Read after releasing the lock because Windows msvcrt byte-range locks are mandatory.
     assert lock_path.read_text(encoding="utf-8").strip() == str(os.getpid())
+
+
+def test_short_env_password_preserves_identifiers(monkeypatch) -> None:
+    monkeypatch.setenv("PGPASSWORD", "root")
+    monkeypatch.setenv("SERVICE_TOKEN", "demo12345678")
+    raw = "pitfalls.jsonl:1.root_cause app_root (root) PGPASSWORD=root prefix_demo12345678"
+    assert redact_secrets(raw) == (
+        "pitfalls.jsonl:1.root_cause app_root (<redacted>) PGPASSWORD=<redacted> prefix_<redacted>"
+    )
 
 
 def test_redact_secrets_covers_patterns_and_env(monkeypatch) -> None:

@@ -61,7 +61,7 @@ def test_skill_with_tools_registers_functions(tmp_path: Path):
     try:
         loader_mod.__file__ = str(tmp_path / "loader.py")
         tools: dict = {}
-        result = load_skills(tools)
+        assert load_skills(tools) == ""
         assert "hello" in tools
         assert "_private" not in tools
     finally:
@@ -88,12 +88,13 @@ def test_skill_with_doc_returns_content(tmp_path: Path):
         loader_mod.__file__ = original_file
 
 
-def test_bad_module_does_not_crash(tmp_path: Path):
+def test_bad_module_does_not_crash(tmp_path: Path, caplog):
     """A skill with a broken tools.py logs error but doesn't crash."""
     skill_dir = tmp_path / "broken_skill"
     skill_dir.mkdir()
 
-    (skill_dir / "tools.py").write_text("raise RuntimeError('boom')", encoding="utf-8")
+    secret = "sk-test1234567890"
+    (skill_dir / "tools.py").write_text(f"raise RuntimeError('boom {secret}')", encoding="utf-8")
 
     import repobrain_engine.skills.loader as loader_mod
 
@@ -101,8 +102,9 @@ def test_bad_module_does_not_crash(tmp_path: Path):
     try:
         loader_mod.__file__ = str(tmp_path / "loader.py")
         tools: dict = {}
-        # Should not raise
-        result = load_skills(tools)
+        assert load_skills(tools) == ""
+        assert "broken_skill" in caplog.text and "boom" in caplog.text
+        assert secret not in caplog.text
         assert len(tools) == 0
     finally:
         loader_mod.__file__ = original_file

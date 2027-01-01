@@ -160,7 +160,7 @@ def extract_document(
     content: str,
 ) -> Analysis:
     """Validate model output without logging rejected text or trusting model paths."""
-    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", content.strip(), re.S | re.I)
+    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", content.strip(), re.DOTALL | re.IGNORECASE)
     try:
         payload = json.loads(fenced[1] if fenced else content)
     except ValueError:

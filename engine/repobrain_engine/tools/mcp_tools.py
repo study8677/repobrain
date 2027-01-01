@@ -1,19 +1,12 @@
-"""
-MCP Tools Integration Module.
-
-Provides utility functions and tools for interacting with MCP servers
-from within the RepoBrain agent ecosystem.
-
-These tools allow the agent to:
-- List connected MCP servers and their status
-- Dynamically discover available MCP tools
-- Get help and documentation for MCP tools
-"""
+"""Inspect connected MCP servers and expose their tools to RepoBrain agents."""
 
 import json
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from repobrain_engine.config import settings
+from repobrain_engine.hub._utils import redact_secrets
+
+_MCP_ERRORS = (LookupError, OSError, RuntimeError, TypeError, ValueError)
 
 
 def list_mcp_servers() -> str:
@@ -36,7 +29,7 @@ def list_mcp_servers() -> str:
 
         # Try to get the global manager instance
         # This will be set by the agent during initialization
-        manager = _get_mcp_manager()
+        manager: MCPClientManager | None = _get_mcp_manager()
 
         if manager is None:
             return "MCP integration is not initialized. Enable it in settings."
@@ -62,7 +55,7 @@ def list_mcp_servers() -> str:
             if info["connected"]:
                 line += f" - {info['tools_count']} tools"
             elif info.get("error"):
-                line += f"\n     Error: {info['error']}"
+                line += f"\n     Error: {redact_secrets(info['error'])}"
 
             lines.append(line)
 
@@ -70,11 +63,11 @@ def list_mcp_servers() -> str:
 
     except ImportError:
         return "MCP library not installed. Run: pip install 'mcp[cli]'"
-    except Exception as e:
-        return f"Error getting MCP status: {e}"
+    except _MCP_ERRORS as e:
+        return f"Error getting MCP status: {redact_secrets(e)}"
 
 
-def list_mcp_tools(server_name: Optional[str] = None) -> str:
+def list_mcp_tools(server_name: str | None = None) -> str:
     """List all available tools from MCP servers.
 
     Args:
@@ -107,7 +100,7 @@ def list_mcp_tools(server_name: Optional[str] = None) -> str:
             return "No MCP tools available. Check server connections."
 
         # Group tools by server
-        tools_by_server: Dict[str, List[Any]] = {}
+        tools_by_server: dict[str, list[Any]] = {}
         for tool in tools:
             if server_name and tool.server_name != server_name:
                 continue
@@ -136,8 +129,8 @@ def list_mcp_tools(server_name: Optional[str] = None) -> str:
 
         return "\n".join(lines)
 
-    except Exception as e:
-        return f"Error listing MCP tools: {e}"
+    except _MCP_ERRORS as e:
+        return f"Error listing MCP tools: {redact_secrets(e)}"
 
 
 def get_mcp_tool_help(tool_name: str) -> str:
@@ -203,8 +196,8 @@ def get_mcp_tool_help(tool_name: str) -> str:
 
         return "\n".join(lines)
 
-    except Exception as e:
-        return f"Error getting tool help: {e}"
+    except _MCP_ERRORS as e:
+        return f"Error getting tool help: {redact_secrets(e)}"
 
 
 def mcp_health_check() -> str:
@@ -236,7 +229,7 @@ def mcp_health_check() -> str:
         total = len(servers)
 
         lines = [
-            f"🏥 MCP Health Check",
+            "🏥 MCP Health Check",
             f"   Status: {connected}/{total} servers connected",
             "",
         ]
@@ -246,12 +239,12 @@ def mcp_health_check() -> str:
                 lines.append(f"   ✅ {name}: Healthy ({info['tools_count']} tools)")
             else:
                 error = info.get("error", "Unknown error")
-                lines.append(f"   ❌ {name}: Unhealthy - {error}")
+                lines.append(f"   ❌ {name}: Unhealthy - {redact_secrets(error)}")
 
         return "\n".join(lines)
 
-    except Exception as e:
-        return f"Error during health check: {e}"
+    except _MCP_ERRORS as e:
+        return f"Error during health check: {redact_secrets(e)}"
 
 
 # Global MCP manager instance (set by the agent during initialization)

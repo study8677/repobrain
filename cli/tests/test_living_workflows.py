@@ -1,8 +1,17 @@
+"""Verify managed template updates, previews and path safety."""
+
 import json
 
 import pytest
-from rb_cli.cli import _get_templates_dir, app
-from rb_cli.host_adapters import COMMANDS, END, HOSTS, START, check_host_adapters
+from rb_cli.cli import app
+from rb_cli.host_adapters import (
+    COMMANDS,
+    END,
+    HOSTS,
+    START,
+    check_host_adapters,
+    templates_dir,
+)
 from typer.testing import CliRunner
 
 runner = CliRunner()
@@ -20,7 +29,7 @@ def invoke(*args):
 
 
 def test_adapter_parity_and_init_zero_mutations(tmp_path):
-    assert not check_host_adapters(_get_templates_dir())
+    assert not check_host_adapters(templates_dir())
     root = tmp_path / "new"
     preview = json.loads(invoke("init", root, "--dry-run", "--json"))
     assert not root.exists()
@@ -44,9 +53,10 @@ def test_adapter_parity_and_init_zero_mutations(tmp_path):
         assert block.count(START) == block.count(END) == 1
         assert all(cmd.encode() in block for cmd in COMMANDS)
         managed = block.split(START)[1].split(END)[0]
-        assert b"Never generate KB docs for test files" in managed
-        assert b"Do not log test-only failures or fixture changes as pitfalls, rules, or decisions" in managed
-        assert b"Anchor it to the affected production code" in managed
+        assert b"Vibe Coding in three steps" in managed
+        assert b"never block edits or commits" in managed
+        assert b"test-only failures" in managed
+        assert b"check-guardrails" not in block and b"install-hooks" not in block
     after = snapshot(root)
     assert set(json.loads(invoke("init", root, "--dry-run", "--json"))["files"].values()) == {"unchanged"}
     invoke("init", root)
@@ -66,95 +76,12 @@ def test_ambiguous_host_block_never_overwrites_text(tmp_path):
 def test_doctor_reports_outdated_commands_and_init_repairs(tmp_path):
     invoke("init", tmp_path)
     path = tmp_path / ".cursorrules"
-    path.write_bytes(path.read_bytes().replace(b"rb log-pitfall", b"rb missing"))
-    assert "rb log-pitfall" in check_host_adapters(tmp_path)[path.name]
+    path.write_bytes(path.read_bytes().replace(b"rb pitfall add", b"rb missing"))
+    assert "rb pitfall add" in check_host_adapters(tmp_path)[path.name]
     result = runner.invoke(app, ["doctor", "-w", str(tmp_path)])
     assert ".cursorrules" in result.output and "missing commands" in result.output
     invoke("init", tmp_path)
     assert check_host_adapters(tmp_path) == {}
-
-
-@pytest.mark.parametrize("kind", ["pitfall", "decision"])
-def test_preview_validates_and_predicts_writes(tmp_path, kind):
-    pytest.importorskip("repobrain_engine")
-    (tmp_path / "app.py").write_bytes(b"call()\n")
-    args = (["log-pitfall", "-t", "Bad calls", "-s", "Freezes", "-r", "Avoid `call()`"]
-            if kind == "pitfall" else ["log-decision", "Use queue", "Ordering"])
-    args.extend(["-w", str(tmp_path)])
-    (tmp_path / "test_app.py").write_bytes(b"call()\n")
-    test_only = runner.invoke(app, args + ["--anchor", "test_app.py:1"])
-    assert test_only.exit_code == 2 and "Test-only anchors" in test_only.output
-    assert not (tmp_path / ".repobrain").exists()
-    bad = runner.invoke(app, args + ["--anchor", "app.py:2", "--dry-run"])
-    assert bad.exit_code == 2 and not (tmp_path / ".repobrain").exists()
-    args.extend(["--anchor", "test_app.py:1", "--anchor", "app.py:1"])
-    output = invoke(*args, "--dry-run")
-    assert "Dry run" in output and "sha256" in output and "is_fresh" in output
-    assert not (tmp_path / ".repobrain").exists()
-    invoke(*args, "--json")
-    before = snapshot(tmp_path)
-    preview = json.loads(invoke(*args, "--json", "--dry-run"))
-    assert before == snapshot(tmp_path)
-    assert [a["file"] for a in preview["anchors"]] == ["app.py"]
-    assert preview["dry_run"] and preview["confidence"] > 0 and preview["is_fresh"]
-    if kind == "pitfall":
-        assert preview["match_score"] == 1 and preview["match_reason"]
-        assert preview["recording"]["escalated"] and preview["promotion_eligible"]
-    actual = json.loads(invoke(*args, "--json"))
-    for key in ("id", "recording", "anchors", "status", "confidence"):
-        assert preview[key] == actual[key]
-
-
-def test_doctor_and_migrate(tmp_path):
-    pytest.importorskip("repobrain_engine")
-    root = tmp_path / ".repobrain"
-    root.mkdir()
-    store = root / "guardrails.json"
-    store.write_bytes(b'{"schema_version":1,"guardrails":[]}')
-    before = snapshot(tmp_path)
-    result = runner.invoke(app, ["doctor", "-w", str(tmp_path)])
-    assert "migration needed" in result.output and "rb migrate --dry-run" in result.output
-    args = ["migrate", "-w", str(tmp_path)]
-    preview = json.loads(invoke(*args, "--dry-run", "--json"))
-    assert snapshot(tmp_path) == before
-    done = json.loads(invoke(*args, "--json"))
-    assert done["changes"] == preview["changes"] and done["files_changed"] == 1
-    assert (tmp_path / done["backups"][0]).read_bytes() == before[store.relative_to(tmp_path)][1]
-    assert "Migration complete" in invoke(*args)
-    assert json.loads(invoke(*args, "--json"))["files_changed"] == 0
-    store.write_bytes(b"{bad")
-    result = runner.invoke(app, ["doctor", "-w", str(tmp_path)])
-    assert result.exit_code == 1 and "malformed JSON" in result.output
-    result = runner.invoke(app, args + ["--json"])
-    assert result.exit_code == 1 and "malformed JSON" in json.loads(result.output)["error"]
-
-
-def test_doctor_displays_near_duplicates_and_regex_findings(tmp_path):
-    pytest.importorskip("repobrain_engine")
-    invoke("init", tmp_path)
-    for identifier in ("one", "two"):
-        invoke("log-pitfall", "-w", tmp_path, "--id", identifier, "-t", "Test", "-s", "Fails",
-               "-r", "Avoid it", "--forbidden-regex", "(a+)+")
-    message = runner.invoke(app, ["doctor", "-w", str(tmp_path)]).output
-    assert "managed commands are consistent" in message
-    assert "Near duplicates" in message and "repeated group" in message
-
-
-@pytest.mark.parametrize("command", [
-    ["log-decision", "Local", "Reliable", "--dry-run"],
-    ["log-pitfall", "-t", "Test", "-s", "Fails", "-r", "Avoid it"],
-    ["check-guardrails"],
-    ["migrate", "--dry-run"],
-])
-def test_invalid_stores_are_cli_errors_with_no_replacement(tmp_path, command):
-    pytest.importorskip("repobrain_engine")
-    root = tmp_path / ".repobrain"
-    root.mkdir()
-    for filename in ("pitfalls.jsonl", "decisions.jsonl"):
-        (root / filename).write_bytes(b"{")
-    result = runner.invoke(app, command + ["--json", "-w", str(tmp_path)])
-    assert result.exit_code == 1 and "malformed JSON" in json.loads(result.output)["error"]
-    assert all(p.read_bytes() == b"{" for p in root.glob("*.jsonl"))
 
 
 @pytest.mark.parametrize("content", [END + START, START + START + END, START + END + END,
@@ -194,7 +121,7 @@ def test_relative_init_modes_and_missing_clinerules(tmp_path, monkeypatch):
     agents = target / "AGENTS.md"
     agents.write_bytes(b"custom")
     agents.chmod(0o640)
-    plan = plan_init(_get_templates_dir(), target, force=False)
+    plan = plan_init(templates_dir(), target, force=False)
     for change in plan:
         change.apply()
     assert not check_host_adapters(target)
@@ -229,7 +156,7 @@ def test_host_adapter_links_and_broken_links_are_refused(tmp_path, name):
     if not directory:
         assert "symlink" in check_host_adapters(target)[name]
     with pytest.raises(ValueError, match="symlink"):
-        plan_init(_get_templates_dir(), target, force=True)
+        plan_init(templates_dir(), target, force=True)
     assert list(target.iterdir()) == [target / name]
 
 

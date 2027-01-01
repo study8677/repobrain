@@ -1,3 +1,3 @@
-"""RepoBrain CLI – inject cognitive architecture into any project."""
+"""RepoBrain CLI for repository knowledge and advisory pitfalls."""
 
-__version__ = "2.3.0"
+__version__ = "3.0.0"

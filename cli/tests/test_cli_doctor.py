@@ -1,20 +1,19 @@
 """Tests for rb doctor diagnostics."""
 from __future__ import annotations
 
+import builtins
 import json
 import subprocess
-import builtins
-import pytest
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from importlib.util import find_spec
-from contextlib import nullcontext
 from pathlib import Path
 from threading import Thread
 from unittest.mock import patch
 
-from typer.testing import CliRunner
-
+import pytest
 from rb_cli.cli import app
+from typer.testing import CliRunner
 
 runner = CliRunner()
 _ORIGINAL_IMPORT = builtins.__import__
@@ -35,7 +34,7 @@ def isolated_provider(monkeypatch):
 
 
 def test_export_quotes_and_empty_process_values_match_engine(tmp_path, monkeypatch):
-    from rb_cli.cli import _load_workspace_env
+    from rb_cli.doctor_provider import load_workspace_env
 
     (tmp_path / ".env").write_text(
         "export RB_HOST_RUNNER='generic'  # tool\n"
@@ -46,7 +45,7 @@ def test_export_quotes_and_empty_process_values_match_engine(tmp_path, monkeypat
         encoding="utf-8",
     )
     monkeypatch.setenv("OPENAI_API_KEY", "")
-    found, values, _ = _load_workspace_env(tmp_path)
+    found, values, _ = load_workspace_env(tmp_path)
     assert found
     assert values["RB_HOST_RUNNER"] == "generic"
     assert values["RB_HOST_COMMAND"] == "demo --cfg=#main {prompt_file}"
@@ -76,8 +75,8 @@ def test_doctor_offline_by_default_and_explains_mixed_routes(tmp_path):
     _write_env(tmp_path)
     with (tmp_path / ".env").open("a", encoding="utf-8") as stream:
         stream.write("\nexport RB_HOST_RUNNER=codex\n")
-    with patch("rb_cli.cli.shutil.which", return_value="/opt/bin/rb-ask"), \
-            patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)), \
+    with patch("shutil.which", return_value="/opt/bin/rb-ask"), \
+            patch("subprocess.run", side_effect=_git_run_with_lag(0)), \
             _mock_provider_ok() as provider:
         result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
     assert result.exit_code == 0, result.exception
@@ -91,7 +90,7 @@ def test_doctor_bad_host_does_not_report_api_success(tmp_path):
     _write_env(tmp_path)
     with (tmp_path / ".env").open("a", encoding="utf-8") as stream:
         stream.write("\nRB_HOST_RUNNER=unsupported\n")
-    with patch("rb_cli.cli.shutil.which", return_value="/opt/bin/rb-ask"), _mock_provider_ok() as provider:
+    with patch("shutil.which", return_value="/opt/bin/rb-ask"), _mock_provider_ok() as provider:
         result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
     assert result.exit_code == 1
     assert "unsupported RB_HOST_RUNNER" in result.output
@@ -113,7 +112,7 @@ def test_doctor_bad_host_does_not_report_api_success(tmp_path):
 def test_doctor_uses_runtime_backend_precedence(tmp_path, monkeypatch, configuration, expected):
     for name, value in configuration.items():
         monkeypatch.setenv(name, value)
-    with patch("rb_cli.cli.shutil.which", return_value="/opt/bin/rb-ask"), _mock_provider_ok() as provider:
+    with patch("shutil.which", return_value="/opt/bin/rb-ask"), _mock_provider_ok() as provider:
         result = runner.invoke(app, ["doctor", "-w", str(tmp_path)])
     assert result.exit_code == 0 and expected in result.output
     assert "test-key" not in result.output
@@ -142,7 +141,7 @@ def test_check_provider_rejects_unsafe_probes_without_disabling_http_config(
     else:
         config += f"OPENAI_API_KEY={key}\n"
     (tmp_path / ".env").write_text(config, encoding="utf-8")
-    with patch("rb_cli.cli.shutil.which", return_value="/opt/bin/rb-ask"), _mock_provider_ok() as provider:
+    with patch("shutil.which", return_value="/opt/bin/rb-ask"), _mock_provider_ok() as provider:
         result = runner.invoke(app, ["doctor", "-w", str(tmp_path), "--check-provider"])
     assert result.exit_code == 0
     assert "provider not checked" in result.output and reason in result.output
@@ -171,7 +170,7 @@ def test_provider_rejects_real_redirect_and_keeps_credentials_local(tmp_path, mo
         worker = Thread(target=server.serve_forever, args=(0.01,))
         worker.start()
         try:
-            with patch("rb_cli.cli.shutil.which", return_value="/opt/bin/rb-ask"):
+            with patch("shutil.which", return_value="/opt/bin/rb-ask"):
                 result = runner.invoke(app, ["doctor", "-w", str(tmp_path), "--check-provider"])
         finally:
             server.shutdown()
@@ -191,8 +190,8 @@ def test_only_selected_host_is_probed_and_raw_errors_are_never_echoed(tmp_path, 
             return subprocess.CompletedProcess(cmd, 1, stderr="secret-marker")
         return _git_run_with_lag(0)(cmd, **kwargs)
 
-    with patch("rb_cli.cli.shutil.which", return_value="/opt/bin/codex"), \
-            patch("rb_cli.cli.subprocess.run", side_effect=child), _mock_provider_ok() as provider:
+    with patch("shutil.which", return_value="/opt/bin/codex"), \
+            patch("subprocess.run", side_effect=child), _mock_provider_ok() as provider:
         result = runner.invoke(app, ["doctor", "-w", str(tmp_path), "--check-provider"])
     provider.assert_not_called()
     assert result.exit_code == 0 and "codex login status exited 1" in result.output
@@ -201,7 +200,7 @@ def test_only_selected_host_is_probed_and_raw_errors_are_never_echoed(tmp_path, 
 
 def test_api_error_cannot_expose_request_details(tmp_path):
     _write_env(tmp_path)
-    with patch("rb_cli.cli.shutil.which", return_value="/opt/bin/rb-ask"), \
+    with patch("shutil.which", return_value="/opt/bin/rb-ask"), \
             patch("urllib.request.OpenerDirector.open", side_effect=OSError("secret-marker")):
         result = runner.invoke(app, ["doctor", "-w", str(tmp_path), "--check-provider"])
     assert result.exit_code == 0 and "GET /models failed (OSError)" in result.output
@@ -212,7 +211,7 @@ def test_unreadable_env_and_malformed_state_do_not_print_values(tmp_path):
     _write_knowledge(tmp_path)
     (tmp_path / ".env").write_bytes(b"SECRET=private-marker\xff")
     (tmp_path / ".repobrain/status.json").write_text('{"modules":{"key":["private-marker"]}}', encoding="utf-8")
-    with patch("rb_cli.cli.shutil.which", return_value="/opt/bin/rb-ask"):
+    with patch("shutil.which", return_value="/opt/bin/rb-ask"):
         result = runner.invoke(app, ["doctor", "-w", str(tmp_path)])
     assert result.exit_code == 1
     assert "private-marker" not in result.output
@@ -222,13 +221,9 @@ def test_unreadable_env_and_malformed_state_do_not_print_values(tmp_path):
 
 def _write_env(workspace: Path) -> None:
     (workspace / ".env").write_text(
-        "\n".join(
-            [
-                "OPENAI_BASE_URL=https://api.example.test/v1",
-                "OPENAI_API_KEY=sk-test-1234567890",
-                "OPENAI_MODEL=gpt-test",
-            ]
-        ),
+        "OPENAI_BASE_URL=https://api.example.test/v1\n"
+        "OPENAI_API_KEY=sk-test-1234567890\n"
+        "OPENAI_MODEL=gpt-test",
         encoding="utf-8",
     )
 
@@ -283,10 +278,12 @@ def test_doctor_happy_path(tmp_path: Path, monkeypatch) -> None:
     for key in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL", "RB_HOST_RUNNER"):
         monkeypatch.delenv(key, raising=False)
 
-    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
-        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
-            with _mock_provider_ok() as provider:
-                result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path), "--check-provider"])
+    with (
+        patch("shutil.which", return_value="/usr/local/bin/rb-ask"),
+        patch("subprocess.run", side_effect=_git_run_with_lag(0)),
+        _mock_provider_ok() as provider,
+    ):
+        result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path), "--check-provider"])
 
     assert result.exit_code == 0
     provider.assert_called_once()
@@ -311,26 +308,30 @@ def test_doctor_provider_uses_urllib_when_requests_missing(
     for key in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL", "RB_HOST_RUNNER"):
         monkeypatch.delenv(key, raising=False)
 
-    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
-        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
-            with patch("builtins.__import__", side_effect=_import_without_requests):
-                with _mock_provider_ok() as provider:
-                    result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path), "--check-provider"])
+    with (
+        patch("shutil.which", return_value="/usr/local/bin/rb-ask"),
+        patch("subprocess.run", side_effect=_git_run_with_lag(0)),
+        patch("builtins.__import__", side_effect=_import_without_requests),
+        _mock_provider_ok() as provider,
+    ):
+        result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path), "--check-provider"])
 
     assert result.exit_code == 0
     assert provider.call_args.args[0].full_url == "https://api.example.test/v1/models"
     assert "✓ Provider reachability: GET /models ok" in result.output
 
 
-def test_doctor_missing_env_is_blocking(tmp_path: Path, monkeypatch) -> None:
-    """Missing workspace .env is a blocking doctor failure."""
+def test_doctor_reports_missing_configuration(tmp_path: Path, monkeypatch) -> None:
+    """Missing workspace .env is a configuration error."""
     _write_knowledge(tmp_path)
     for key in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL", "RB_HOST_RUNNER"):
         monkeypatch.delenv(key, raising=False)
 
-    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
-        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
-            result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+    with (
+        patch("shutil.which", return_value="/usr/local/bin/rb-ask"),
+        patch("subprocess.run", side_effect=_git_run_with_lag(0)),
+    ):
+        result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
 
     assert result.exit_code == 1
     assert f"✗ .env config: .env missing; {_CONFIG_HINT}" in result.output
@@ -345,10 +346,12 @@ def test_doctor_accepts_process_env_without_dotenv(tmp_path: Path, monkeypatch) 
     monkeypatch.setenv("OPENAI_MODEL", "gpt-test")
     monkeypatch.delenv("RB_HOST_RUNNER", raising=False)
 
-    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
-        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
-            with _mock_provider_ok() as provider:
-                result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+    with (
+        patch("shutil.which", return_value="/usr/local/bin/rb-ask"),
+        patch("subprocess.run", side_effect=_git_run_with_lag(0)),
+        _mock_provider_ok() as provider,
+    ):
+        result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
 
     assert result.exit_code == 0
     assert "✓ process env config:" in result.output
@@ -376,12 +379,14 @@ def test_doctor_expands_home_relative_and_preserves_other_workspace_paths(
     for key in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL", "RB_HOST_RUNNER"):
         monkeypatch.delenv(key, raising=False)
 
-    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
-        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
-            with _mock_provider_ok() as provider:
-                home_result = runner.invoke(app, ["doctor", "--workspace", "~/demo"])
-                rel_result = runner.invoke(app, ["doctor", "--workspace", "rel-proj"])
-                abs_result = runner.invoke(app, ["doctor", "--workspace", str(abs_proj)])
+    with (
+        patch("shutil.which", return_value="/usr/local/bin/rb-ask"),
+        patch("subprocess.run", side_effect=_git_run_with_lag(0)),
+        _mock_provider_ok() as provider,
+    ):
+        home_result = runner.invoke(app, ["doctor", "--workspace", "~/demo"])
+        rel_result = runner.invoke(app, ["doctor", "--workspace", "rel-proj"])
+        abs_result = runner.invoke(app, ["doctor", "--workspace", str(abs_proj)])
 
     for result in (home_result, rel_result, abs_result):
         assert result.exit_code == 0, result.output
@@ -400,9 +405,11 @@ def test_doctor_accepts_generic_host_runner(tmp_path: Path, monkeypatch) -> None
     monkeypatch.setenv("RB_HOST_RUNNER", "generic")
     monkeypatch.setenv("RB_HOST_COMMAND", "claude -p --add-dir {workspace}")
 
-    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
-        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
-            result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+    with (
+        patch("shutil.which", return_value="/usr/local/bin/rb-ask"),
+        patch("subprocess.run", side_effect=_git_run_with_lag(0)),
+    ):
+        result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
 
     assert result.exit_code == 0
     assert "✓ process env config: RB_HOST_RUNNER=generic" in result.output
@@ -419,9 +426,11 @@ def test_doctor_generic_host_runner_requires_non_empty_command(
     monkeypatch.setenv("RB_HOST_RUNNER", "generic")
     monkeypatch.setenv("RB_HOST_COMMAND", "   ")
 
-    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
-        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
-            result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+    with (
+        patch("shutil.which", return_value="/usr/local/bin/rb-ask"),
+        patch("subprocess.run", side_effect=_git_run_with_lag(0)),
+    ):
+        result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
 
     assert result.exit_code == 1
     assert (
@@ -434,18 +443,20 @@ def test_doctor_generic_host_runner_requires_non_empty_command(
     )
 
 
-def test_doctor_engine_not_installed_is_blocking(tmp_path: Path, monkeypatch) -> None:
-    """Doctor reports a blocking failure when no engine path is available."""
+def test_doctor_reports_missing_engine(tmp_path: Path, monkeypatch) -> None:
+    """Doctor reports a configuration error when no engine path is available."""
     _write_env(tmp_path)
     _write_knowledge(tmp_path)
     for key in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL", "RB_HOST_RUNNER"):
         monkeypatch.delenv(key, raising=False)
 
-    with patch("rb_cli.cli.shutil.which", return_value=None):
-        with patch("rb_cli.cli.find_spec", return_value=None):
-            with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
-                with _mock_provider_ok():
-                    result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+    with (
+        patch("shutil.which", return_value=None),
+        patch("rb_cli.commands.doctor_cmd.find_spec", return_value=None),
+        patch("subprocess.run", side_effect=_git_run_with_lag(0)),
+        _mock_provider_ok(),
+    ):
+        result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
 
     assert result.exit_code == 1
     assert "✗ Engine install: not found; install:" in result.output
@@ -458,10 +469,12 @@ def test_doctor_reports_stale_knowledge(tmp_path: Path, monkeypatch) -> None:
     for key in ("OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL", "RB_HOST_RUNNER"):
         monkeypatch.delenv(key, raising=False)
 
-    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
-        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(3)):
-            with _mock_provider_ok():
-                result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+    with (
+        patch("shutil.which", return_value="/usr/local/bin/rb-ask"),
+        patch("subprocess.run", side_effect=_git_run_with_lag(3)),
+        _mock_provider_ok(),
+    ):
+        result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
 
     assert result.exit_code == 0
     assert "⚠ Knowledge base health:" in result.output
@@ -481,11 +494,11 @@ def test_legacy_refresh_sha_only_healthy_at_head(
     tmp_path: Path, relation: str, expected_detail: str, expected_prefix: str
 ) -> None:
     """Legacy freshness distinguishes exact, ancestor, newer, and divergent commits."""
-    from rb_cli.cli import _knowledge_health
+    from rb_cli.commands.doctor_knowledge import _knowledge_health
 
     def git(*args: str) -> str:
         return subprocess.check_output(
-            ["git", *args], cwd=tmp_path, text=True
+            ["git", *args], cwd=tmp_path, text=True, encoding="utf-8", errors="replace"
         ).strip()
 
     def commit(message: str) -> str:
@@ -524,7 +537,7 @@ def test_legacy_refresh_sha_only_healthy_at_head(
     assert prefix == expected_prefix
     assert expected_detail in detail
 
-    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
+    with patch("shutil.which", return_value="/usr/local/bin/rb-ask"):
         result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
     assert result.exit_code == 0
     assert f"{expected_prefix} Knowledge base health:" in result.output
@@ -534,14 +547,19 @@ def test_legacy_refresh_sha_only_healthy_at_head(
 def test_versioned_doctor_follows_checked_out_commit(tmp_path: Path, monkeypatch) -> None:
     """Doctor uses an older exact generation, not the last-refreshed branch."""
     pytest.importorskip("repobrain_engine")
+    from rb_cli.commands.doctor_knowledge import _active_knowledge_root, _git_commit_lag
     from repobrain_engine.config import reset_settings
     from repobrain_engine.hub.incremental import build_workspace_snapshot, save_snapshot
     from repobrain_engine.hub.refresh_lifecycle import generation_config
-    from repobrain_engine.hub.storage import atomic_write_json, atomic_write_text, create_generation, promote_generation
-    from rb_cli.cli import _active_knowledge_root, _git_commit_lag
+    from repobrain_engine.hub.storage import (
+        atomic_write_json,
+        atomic_write_text,
+        create_generation,
+        promote_generation,
+    )
 
     def git(*args):
-        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True, encoding="utf-8", errors="replace").strip()
 
     git("init", "-q")
     git("config", "user.email", "test@example.com")
@@ -597,7 +615,7 @@ def test_doctor_scan_only_generation(tmp_path: Path, monkeypatch, condition: str
 
     def git(*args: str) -> None:
         subprocess.run(
-            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True,
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
 
     git("init", "-q")
@@ -647,7 +665,7 @@ def test_doctor_scan_only_generation(tmp_path: Path, monkeypatch, condition: str
     assert result.exit_code == 0, result.exception
     if condition in {"current", "old-cache"}:
         assert "✓ Knowledge base health: scan-only index matches current commit" in result.output
-        assert "rb-context" in result.output
+        assert "rb context" in result.output
         assert "no model-generated documents" in result.output
     elif condition == "dirty":
         assert "⚠ Knowledge base health: scan-only index matches current commit" in result.output
@@ -658,7 +676,7 @@ def test_doctor_scan_only_generation(tmp_path: Path, monkeypatch, condition: str
 
 
 def test_knowledge_health_without_installed_engine(tmp_path: Path) -> None:
-    from rb_cli.cli import _knowledge_health
+    from rb_cli.commands.doctor_knowledge import _knowledge_health
 
     control = tmp_path / ".repobrain"
     control.mkdir()
@@ -711,10 +729,8 @@ def test_doctor_reports_user_default_runner(
         return _git_run_with_lag(0)(cmd, **kwargs)
 
     with (
-        patch("rb_cli.cli.shutil.which", side_effect=which),
-        patch("rb_cli.doctor_provider.shutil.which", side_effect=which),
-        patch("rb_cli.cli.subprocess.run", side_effect=run),
-        patch("rb_cli.doctor_provider.subprocess.run", side_effect=run),
+        patch("shutil.which", side_effect=which),
+        patch("subprocess.run", side_effect=run),
     ):
         result = runner.invoke(
             app, ["doctor", "--workspace", str(tmp_path), "--check-provider"]
@@ -736,9 +752,11 @@ def test_doctor_project_env_beats_user_default(
     )
     _clear_config_env(monkeypatch)
 
-    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
-        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
-            result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+    with (
+        patch("shutil.which", return_value="/usr/local/bin/rb-ask"),
+        patch("subprocess.run", side_effect=_git_run_with_lag(0)),
+    ):
+        result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
 
     assert result.exit_code == 0
     assert "✓ .env config: RB_HOST_RUNNER=generic" in result.output
@@ -756,9 +774,11 @@ def test_doctor_process_env_beats_user_default(
     monkeypatch.setenv("RB_HOST_RUNNER", "generic")
     monkeypatch.setenv("RB_HOST_COMMAND", "cli {prompt_file}")
 
-    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
-        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
-            result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+    with (
+        patch("shutil.which", return_value="/usr/local/bin/rb-ask"),
+        patch("subprocess.run", side_effect=_git_run_with_lag(0)),
+    ):
+        result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
 
     assert result.exit_code == 0
     assert "✓ process env config: RB_HOST_RUNNER=generic" in result.output
@@ -773,10 +793,12 @@ def test_doctor_user_default_respects_explicit_api_backend(
     _write_knowledge(tmp_path)
     _clear_config_env(monkeypatch)
 
-    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
-        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
-            with _mock_provider_ok():
-                result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+    with (
+        patch("shutil.which", return_value="/usr/local/bin/rb-ask"),
+        patch("subprocess.run", side_effect=_git_run_with_lag(0)),
+        _mock_provider_ok(),
+    ):
+        result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
 
     assert result.exit_code == 0
     assert "✓ .env config:" in result.output
@@ -791,9 +813,11 @@ def test_doctor_user_default_generic_still_requires_command(
     _write_knowledge(tmp_path)
     _clear_config_env(monkeypatch)
 
-    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
-        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
-            result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+    with (
+        patch("shutil.which", return_value="/usr/local/bin/rb-ask"),
+        patch("subprocess.run", side_effect=_git_run_with_lag(0)),
+    ):
+        result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
 
     assert result.exit_code == 1
     assert (
@@ -813,9 +837,11 @@ def test_doctor_user_file_scope_is_runner_keys_only(
     _write_knowledge(tmp_path)
     _clear_config_env(monkeypatch)
 
-    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
-        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
-            result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+    with (
+        patch("shutil.which", return_value="/usr/local/bin/rb-ask"),
+        patch("subprocess.run", side_effect=_git_run_with_lag(0)),
+    ):
+        result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
 
     assert result.exit_code == 1
     assert f"✗ .env config: .env missing; {_CONFIG_HINT}" in result.output
@@ -837,9 +863,9 @@ def _engine_resolution(workspace: Path) -> tuple[str, str]:
 
 def _doctor_resolution(workspace: Path) -> tuple[str, str]:
     """Resolve the runner exactly the way `rb doctor` does."""
-    from rb_cli.cli import _load_workspace_env
+    from rb_cli.doctor_provider import load_workspace_env
 
-    _, values, _applied = _load_workspace_env(workspace)
+    _, values, _applied = load_workspace_env(workspace)
     return values.get("RB_HOST_RUNNER", ""), values.get("RB_HOST_COMMAND", "")
 
 
@@ -944,9 +970,11 @@ def test_an_explicitly_empty_runner_does_not_report_the_user_default(
     _clear_config_env(monkeypatch)
     monkeypatch.setenv("RB_HOST_RUNNER", "")
 
-    with patch("rb_cli.cli.shutil.which", return_value="/usr/local/bin/rb-ask"):
-        with patch("rb_cli.cli.subprocess.run", side_effect=_git_run_with_lag(0)):
-            result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
+    with (
+        patch("shutil.which", return_value="/usr/local/bin/rb-ask"),
+        patch("subprocess.run", side_effect=_git_run_with_lag(0)),
+    ):
+        result = runner.invoke(app, ["doctor", "--workspace", str(tmp_path)])
 
     assert result.exit_code == 1
     assert "✓ user config: RB_HOST_RUNNER=codex" not in result.output

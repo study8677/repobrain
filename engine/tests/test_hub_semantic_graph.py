@@ -6,10 +6,13 @@ import json
 from pathlib import Path
 
 import pytest
-
 from repobrain_engine.hub.knowledge_graph import build_knowledge_graph
 from repobrain_engine.hub.language_adapters.go_adapter import GoLanguageAdapter
-from repobrain_engine.hub.module_grouping import build_file_dependency_graph, group_files, load_module_files
+from repobrain_engine.hub.module_grouping import (
+    build_file_dependency_graph,
+    group_files,
+    load_module_files,
+)
 from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
 from repobrain_engine.hub.scanner import full_scan
 from repobrain_engine.hub.semantic_index import analyze_source_file, build_semantic_index
@@ -1231,7 +1234,9 @@ def test_python_adapter_keeps_a_lambda_in_the_return_annotation(tmp_path: Path) 
 
 def test_typescript_adapter_preserves_nested_test_target_paths(tmp_path: Path) -> None:
     """Removing __tests__ must keep nested subdirectories in inferred target paths."""
-    from repobrain_engine.hub.language_adapters.typescript_adapter import TypeScriptLanguageAdapter
+    from repobrain_engine.hub.language_adapters.typescript_adapter import (
+        TypeScriptLanguageAdapter,
+    )
 
     adapter = TypeScriptLanguageAdapter()
     cases = [

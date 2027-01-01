@@ -48,7 +48,7 @@ def _citations(rows: list[dict]) -> dict[str, str]:
     references = {}
     for index, row in enumerate(rows):
         if not isinstance(row, dict):
-            raise ValueError("Invalid evidence row.")
+            raise ValueError("Invalid evidence row.")  # noqa: TRY004 - malformed JSON content is a value error
         repo, path, lines = row.get("repo"), row.get("path"), row.get("lines")
         if (
             not isinstance(repo, str)
@@ -168,7 +168,7 @@ async def answer_from_context(workspace: Path, question: str, payload: str) -> A
     api_concurrency()
     packet = json.loads(payload)
     if not isinstance(packet, dict) or not isinstance(packet.get("evidence"), list):
-        raise ValueError("Expected local context evidence for this question.")
+        raise ValueError("Expected local context evidence for this question.")  # noqa: TRY004 - malformed JSON content is a value error
     gaps = packet.get("limitations", [])
     if not isinstance(gaps, list) or any(not isinstance(gap, str) for gap in gaps):
         raise ValueError("Invalid evidence limitations.")

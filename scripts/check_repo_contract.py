@@ -1,3 +1,5 @@
+"""Check release metadata, documentation, integrations and repository workflows."""
+
 from __future__ import annotations
 
 import json
@@ -6,8 +8,13 @@ import re
 import subprocess
 import sys
 
-
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+CLI_COMMANDS = ("init", "refresh", "context", "ask", "pitfall", "doctor")
+QUICK_START_PATHS = (
+    "docs/en/QUICK_START.md",
+    "docs/zh/QUICK_START.md",
+    "docs/es/QUICK_START.md",
+)
 ENGINE_RELEASE_PATHS = (
     "engine/repobrain_engine",
     "engine/pyproject.toml",
@@ -19,10 +26,7 @@ ENGINE_RELEASE_PATHS = (
     ".claude-plugin",
     ".codex-plugin",
 )
-CLI_RELEASE_PATHS = (
-    "cli/src",
-    "cli/pyproject.toml",
-)
+CLI_RELEASE_PATHS = ("cli/src", "cli/pyproject.toml")
 
 
 def fail(message: str) -> None:
@@ -65,6 +69,7 @@ def git_output(*args: str) -> str | None:
             cwd=ROOT,
             capture_output=True,
             encoding="utf-8",
+            errors="replace",
             check=False,
         )
     except OSError:
@@ -168,22 +173,13 @@ def check_python_contract() -> None:
     for path in ("engine/pyproject.toml", "cli/pyproject.toml"):
         require_contains(path, 'requires-python = ">=3.10"')
 
-    for path in (
-        "docs/en/QUICK_START.md",
-        "docs/zh/QUICK_START.md",
-        "docs/es/QUICK_START.md",
-    ):
+    for path in QUICK_START_PATHS:
         require_absent(path, r"Python 3\.9\+")
         require_contains(path, "Python 3.10+")
 
 
 def check_llm_configuration_docs() -> None:
-    quick_start_paths = (
-        "docs/en/QUICK_START.md",
-        "docs/zh/QUICK_START.md",
-        "docs/es/QUICK_START.md",
-    )
-    for path in quick_start_paths:
+    for path in QUICK_START_PATHS:
         require_contains(path, "OPENAI_BASE_URL=")
         require_contains(path, "OPENAI_API_KEY=")
         require_absent(path, r"GOOGLE_API_KEY=.*your")
@@ -224,7 +220,15 @@ def check_positioning_contract() -> None:
         "docs/en/PHILOSOPHY.md",
         "RepoBrain is that repository knowledge layer.",
     )
-    require_contains("mission.md", "portable, evidence-grounded knowledge layer")
+    require_contains("ARCHITECTURE.md", "portable, evidence-grounded knowledge layer")
+    if len(read_text("ARCHITECTURE.md").splitlines()) >= 180:
+        fail("ARCHITECTURE.md must stay under 180 lines")
+    for path in ("README.md", "README_CN.md", "AGENTS.md", "CLAUDE.md", "ARCHITECTURE.md"):
+        if path != "ARCHITECTURE.md":
+            require_contains(path, "ARCHITECTURE.md")
+        require_absent(path, r"\brb (log-pitfall|check-guardrails|install-hooks|version)\b")
+        for command in CLI_COMMANDS:
+            require_contains(path, f"`rb {command}`")
     require_contains("VERSIONING.md", "Plugin metadata must stay aligned")
 
 
@@ -247,9 +251,7 @@ def check_productization_contract() -> None:
         "README.md",
         "README_CN.md",
         "README_ES.md",
-        "docs/en/QUICK_START.md",
-        "docs/zh/QUICK_START.md",
-        "docs/es/QUICK_START.md",
+        *QUICK_START_PATHS,
         "docs/en/SANDBOX.md",
         "docs/zh/SANDBOX.md",
         "docs/es/SANDBOX.md",
@@ -259,11 +261,7 @@ def check_productization_contract() -> None:
         require_absent(path, r"SANDBOX_TYPE=docker")
         require_absent(path, r"Docker Sandbox")
 
-    for path in (
-        "docs/en/QUICK_START.md",
-        "docs/zh/QUICK_START.md",
-        "docs/es/QUICK_START.md",
-    ):
+    for path in QUICK_START_PATHS:
         require_contains(path, "RB_RETRIEVAL_MODE")
         require_contains(path, "RB_ALLOW_MCP=true")
         require_contains(path, "rb-refresh --workspace .")
@@ -306,7 +304,10 @@ def check_workflows() -> None:
     require_contains(
         ".github/workflows/test.yml", "python scripts/check_clean_install.py"
     )
-    require_contains(".github/workflows/test.yml", "rb doctor --help")
+    for command in CLI_COMMANDS:
+        require_contains(".github/workflows/test.yml", f"rb {command} --help")
+    require_contains(".github/workflows/test.yml", "rb --version")
+    require_absent(".github/workflows/test.yml", r"\brb version\b")
     require_contains(
         ".github/workflows/test.yml",
         'python-version: ["3.10", "3.11", "3.12"]',

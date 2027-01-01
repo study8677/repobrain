@@ -10,8 +10,13 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
 import pytest
-
-from repobrain_engine.hub import refresh_artifacts, refresh_pipeline, retrieval_graph, scanner, storage
+from repobrain_engine.hub import (
+    refresh_artifacts,
+    refresh_pipeline,
+    retrieval_graph,
+    scanner,
+    storage,
+)
 from repobrain_engine.hub.contracts import RefreshStatus
 
 

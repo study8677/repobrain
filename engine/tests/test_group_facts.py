@@ -6,9 +6,9 @@ import json
 from types import SimpleNamespace
 
 import pytest
-
 from repobrain_engine.config import use_workspace_settings
-from repobrain_engine.hub import agents, group_facts as facts
+from repobrain_engine.hub import agents
+from repobrain_engine.hub import group_facts as facts
 from repobrain_engine.hub.contracts import RefreshStatus
 from repobrain_engine.hub.storage import atomic_write_json, atomic_write_text
 
@@ -51,21 +51,21 @@ def save(source, payload):
 
 
 def test_group_analysis_is_checked_before_publication(source):
-    ws, path, group = source
+    ws, path, _group = source
     rendered = save(source, {"claims": [fact(), fact(file="elsewhere.py")]})
     assert "fees.py:1-3" in rendered and "A total of 10" in rendered
     assert path.read_text(encoding="utf-8") == rendered
     assert facts.validate_group_document(path)
     root = path.parents[1]
-    snapshot = dict(
-        head_sha="a" * 40,
-        file_hashes={"fees.py": "blob"},
-        groups={
-            "identity": dict(
-                module="core", group_name="fees", files=["fees.py"], artifact_path="agents/core.md"
-            )
+    snapshot = {
+        "head_sha": "a" * 40,
+        "file_hashes": {"fees.py": "blob"},
+        "groups": {
+            "identity": {
+                "module": "core", "group_name": "fees", "files": ["fees.py"], "artifact_path": "agents/core.md"
+            }
         },
-    )
+    }
     status = RefreshStatus(refresh_run_id="run", overall_status="success")
     facts.finalize_facts(ws, root, snapshot, status)
     result = json.loads((root / "facts.json").read_text(encoding="utf-8"))
@@ -87,19 +87,19 @@ def test_group_analysis_is_checked_before_publication(source):
         *(
             {"claims": [fact(**values)]}
             for values in [
-                dict(quote="not in the source"),
-                dict(start_line=0),
-                dict(end_line=90),
-                dict(file="../fees.py"),
-                dict(file="unknown.py"),
-                dict(symbol="unrelated"),
-                dict(start_line=2, end_line=3),
-                dict(quote=""),
-                dict(statement=" "),
-                dict(terms=["OPENAI_API_KEY=never-store"]),
-                dict(quote="f"),
-                dict(kind="test"),
-                dict(quote="if"),
+                {"quote": "not in the source"},
+                {"start_line": 0},
+                {"end_line": 90},
+                {"file": "../fees.py"},
+                {"file": "unknown.py"},
+                {"symbol": "unrelated"},
+                {"start_line": 2, "end_line": 3},
+                {"quote": ""},
+                {"statement": " "},
+                {"terms": ["OPENAI_API_KEY=never-store"]},
+                {"quote": "f"},
+                {"kind": "test"},
+                {"quote": "if"},
             ]
         ),
     ],

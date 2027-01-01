@@ -11,15 +11,25 @@ from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
-
 from repobrain_engine.config import reset_settings
 from repobrain_engine.hub import (
-    ask_pipeline, context_index, incremental, incremental_artifacts, refresh_lifecycle, storage, versions,
+    ask_pipeline,
+    context_index,
+    incremental,
+    incremental_artifacts,
+    refresh_lifecycle,
+    storage,
+    versions,
 )
 from repobrain_engine.hub._utils import run_git
 from repobrain_engine.hub.ask_documents import DocumentInventory
 from repobrain_engine.hub.contracts import (
-    ChangeRecord, ImpactCandidate, ImpactDecision, ImpactPlan, ImpactVerification, RefreshStatus,
+    ChangeRecord,
+    ImpactCandidate,
+    ImpactDecision,
+    ImpactPlan,
+    ImpactVerification,
+    RefreshStatus,
 )
 from repobrain_engine.hub.storage import atomic_write_json, atomic_write_text
 
@@ -87,7 +97,7 @@ async def test_inconsistent_plan_cannot_publish_inherited_analysis(repo):
     ).model_dump(mode="json")
     plan_file = root / "impact_plan.json"
     atomic_write_json(plan_file, payload)
-    options = dict(target_head=target, baseline_generation="old", config=refresh_lifecycle.generation_config())
+    options = {"target_head": target, "baseline_generation": "old", "config": refresh_lifecycle.generation_config()}
     refresh_lifecycle.save_recovery(root, mode="incremental", **options)
     journal = root / "execution.json"
     atomic_write_json(journal, {"group_states": {key: {"state": "failed"}}})

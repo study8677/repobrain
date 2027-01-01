@@ -6,11 +6,15 @@ import types
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
-from repobrain_engine.hub import ask_tools, refresh_pipeline as refresh_mod
+from repobrain_engine.hub import ask_tools
+from repobrain_engine.hub import refresh_pipeline as refresh_mod
 from repobrain_engine.hub._utils import run_git
 from repobrain_engine.hub.contracts import RefreshStatus, TokenUsage
-from repobrain_engine.hub.module_grouping import MAX_FILES_PER_GROUP, group_files, load_module_files
+from repobrain_engine.hub.module_grouping import (
+    MAX_FILES_PER_GROUP,
+    group_files,
+    load_module_files,
+)
 from repobrain_engine.hub.refresh_result import format_refresh_result
 from repobrain_engine.hub.scanner import ScanReport
 

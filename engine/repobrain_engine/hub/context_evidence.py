@@ -13,14 +13,14 @@ def source_item(repo: Checkout, path: str, start: int, end: int, kind: str) -> d
     end = min(end, len(lines))
     if not 1 <= start <= end:
         raise ValueError("Invalid evidence line range. Query the current checkout again.")
-    return dict(
-        repo=repo.name,
-        path=path,
-        lines=[start, end],
-        kind=kind,
-        ref=repo.reference(path, start, end),
-        text=redact_secrets("\n".join(lines[start - 1 : end])),
-    )
+    return {
+        "repo": repo.name,
+        "path": path,
+        "lines": [start, end],
+        "kind": kind,
+        "ref": repo.reference(path, start, end),
+        "text": redact_secrets("\n".join(lines[start - 1 : end])),
+    }
 
 
 @dataclass

@@ -1,7 +1,6 @@
 """Contract extraction and cross-checkout impact without a model or external service."""
 
 import json
-import re
 
 import pytest
 from repobrain_engine.hub.context_relations import (
@@ -1909,39 +1908,6 @@ export function refund(body) {
     return api.post("/refund", body);
 }
 """
-_AXIOS_CREATE = re.compile(
-    r"""\bconst\s+(\w+)\s*=\s*axios\.create\(\s*\{\s*baseURL\s*:\s*(["'])(/[^"'`$\\]*)\2\s*\}\s*\)"""
-)
-_AXIOS_CALL = re.compile(r"(?<![\w.$])(\w+)\.(?:get|post|put|patch|delete|head|options)\(")
-
-
-def _axios_prefixes(text):
-    """Map instance name to literal baseURL for `const NAME = axios.create({baseURL: "/..."})`.
-
-    Only a path literal counts, and only when NAME is bound once in the file and
-    never reassigned. A computed URL, a template string or a reassigned or
-    shadowed client leaves the instance unresolved.
-    """
-    prefixes = {}
-    for name, _, base in _AXIOS_CREATE.findall(text):
-        if len(re.findall(rf"(?<![\w.$]){name}\s*=(?![=>])", text)) == 1:
-            prefixes[name] = base
-    return prefixes
-
-
-def _with_axios_prefix(records, text):
-    """Prefix client keys called on a resolved instance. Other rows are unchanged."""
-    prefixes = _axios_prefixes(text)
-    lines = text.splitlines()
-    rows = []
-    for row in records:
-        call = _AXIOS_CALL.search(lines[row["line"] - 1])
-        base = prefixes.get(call[1]) if call and row["role"] == "client" else None
-        if base is not None and not row.get("scope"):
-            method, path = row["key"].split(" ", 1)
-            row = dict(row, key=f"{method} {base.rstrip('/')}/{path.lstrip('/')}")
-        rows.append(row)
-    return rows
 
 
 def _axios_records(client_text):
@@ -1953,19 +1919,15 @@ def _axios_records(client_text):
     ]
 
 
-def test_raw_axios_call_keeps_only_its_literal_path():
+def test_axios_instance_prefix_changes_only_the_client_route():
     records = _axios_records(_AXIOS_CLIENT % "/v2")
     assert [(r["repo"], r["role"], r["key"]) for r in records] == [
-        ("web", "client", "POST /refund"),
+        ("web", "client", "POST /v2/refund"),
         ("legacy", "server", "POST /refund"),
         ("payments", "server", "POST /v2/refund"),
     ]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#195: the extractor ignores the Axios baseURL and links the /refund decoy",
-)
 def test_raw_axios_call_should_reach_the_prefixed_route():
     records = _axios_records(_AXIOS_CLIENT % "/v2")
     assert [records[link["target"]]["repo"] for link in link_relations(records)] == [
@@ -1976,7 +1938,7 @@ def test_raw_axios_call_should_reach_the_prefixed_route():
 @pytest.mark.parametrize("base", ["/v2", "/v2/"])
 def test_literal_base_url_maps_to_the_prefixed_route_and_keeps_call_site(base):
     text = _AXIOS_CLIENT % base
-    records = _with_axios_prefix(_axios_records(text), text)
+    records = _axios_records(text)
     [link] = link_relations(records)
     client, server = records[link["source"]], records[link["target"]]
     assert link["key"] == "POST /v2/refund"
@@ -2020,10 +1982,23 @@ def test_literal_base_url_maps_to_the_prefixed_route_and_keeps_call_site(base):
     ],
 )
 def test_unresolved_or_unrelated_instance_keeps_the_unprefixed_key(client_text):
-    records = _with_axios_prefix(_axios_records(client_text), client_text)
+    records = _axios_records(client_text)
     assert records[0]["role"] == "client"
     assert records[0]["key"] == "POST /refund"
     assert all(link["key"] != "POST /v2/refund" for link in link_relations(records))
+
+
+def test_axios_prefix_is_scoped_to_the_instance_and_relative_urls():
+    text = """
+        const orders = axios.create({baseURL: '/v1'});
+        const refunds = axios.create({baseURL: '/v2/'});
+        orders.get('/details'); refunds.get('/details');
+        orders.get('https://outside.test/details');
+        refunds.post('/details', body, {baseURL: other});
+    """
+    rows = extract_relations("api.ts", text)
+    assert [row["key"] for row in rows] == ["GET /v1/details", "GET /v2/details", "GET /details"]
+    assert rows[-1]["scope"] == "outside.test"
 
 
 def test_vue_script_is_excluded_before_lexing_unlike_equivalent_typescript(monkeypatch):

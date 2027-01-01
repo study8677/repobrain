@@ -1,4 +1,4 @@
-"""Tests for living-knowledge MCP tools: record_pitfall, record_decision, check_guardrails."""
+"""Tests for living-knowledge MCP tools: record_pitfall, record_decision, list_pitfalls."""
 
 from __future__ import annotations
 
@@ -47,7 +47,11 @@ async def test_mcp_registers_living_knowledge_tools_and_rejects_extra_args(
     server = _build_server(tmp_path, monkeypatch)
     tools = {tool.name: tool for tool in await server.list_tools()}
 
-    for name in ("record_pitfall", "record_decision", "check_guardrails"):
+    assert "check_guardrails" not in tools
+    assert not {"forbidden_regex", "scope_glob", "exclude_glob", "guardrail_message"}.intersection(
+        tools["record_pitfall"].inputSchema["properties"]
+    )
+    for name in ("record_pitfall", "record_decision", "list_pitfalls"):
         assert name in tools
         schema = tools[name].inputSchema
         assert schema["additionalProperties"] is False
@@ -68,83 +72,42 @@ async def test_project_manifest_mode_keeps_only_get_context(tmp_path: Path, monk
 
 
 @pytest.mark.asyncio
-async def test_mcp_record_pitfall_two_hit_escalation_and_check_guardrails(tmp_path: Path) -> None:
-    """End-to-end stdio MCP test: 2-hit pitfall escalation, guardrail FAIL/PASS, and drift."""
+async def test_record_list_and_context_share_advisory_pitfalls(tmp_path, commit_workspace):
     ws = tmp_path / "repo"
-    atomic_write_text(ws / "src" / "bad.py", "def run():\n    return os.system('ls')\n")
-    atomic_write_text(ws / "src" / "good.py", "def ok():\n    return 1\n")
-
+    atomic_write_text(ws / "src/pay.py", "def refund(): return 1")
+    commit_workspace(ws)
+    args = {
+        "title": "Refund rounding", "symptom": "Lost cents", "prevention_rule": "Round once",
+        "anchors": [{"file": "src/pay.py", "symbol": "refund"}],
+    }
     async with _stdio_session(tmp_path, "--workspace", str(ws)) as client:
-        tool_names = {t.name for t in (await client.list_tools()).tools}
-        assert {"record_pitfall", "record_decision", "check_guardrails"} <= tool_names
+        empty = await client.call_tool("list_pitfalls", {})
+        assert empty.structuredContent == {"pitfalls": [], "matched": 0, "warnings": []}
+        assert not (ws / ".repobrain").exists()
+        first = await client.call_tool("record_pitfall", args)
+        assert first.structuredContent["recording"]["action"] == "created"
+        listed = await client.call_tool("list_pitfalls", {"symbols": ["refund"]})
+        lesson, = listed.structuredContent["pitfalls"]
+        assert lesson["recurrence_count"] == 1 and lesson["is_fresh"]
+        assert lesson["id"] == first.structuredContent["id"]
+        other = await client.call_tool("list_pitfalls", {"paths": ["src/other.py"]})
+        assert other.structuredContent["matched"] == 0
+        assert (await client.call_tool("list_pitfalls", {"limit": 0})).isError
 
-        # 1st hit: created, active
-        first = await client.call_tool(
-            "record_pitfall",
-            {
-                "title": "Avoid os.system",
-                "symptom": "Shell escaping bugs with `os.system(`",
-                "prevention_rule": "Never call `os.system(`; use subprocess.run instead.",
-                "scope": ["src"],
-                "anchors": ["src/bad.py:2"],
-                "terms": ["subprocess"],
-            },
-        )
-        assert not first.isError, first.content
-        first_data = first.structuredContent
-        assert first_data["status"] == "active"
-        assert first_data["recurrence_count"] == 1
-        assert first_data["recording"]["action"] == "created"
-        assert first_data["recording"]["escalated"] is False
-        assert first_data["guardrail"] is None
+        repeat = await client.call_tool("record_pitfall", args)
+        assert repeat.structuredContent["recording"]["action"] == "merged"
+        assert repeat.structuredContent["status"] == "advisory_reminder"
+        context = await client.call_tool("get_context", {"anchors": ["refund"]})
+        knowledge = context.structuredContent["living_knowledge"]
+        pitfall, = knowledge["pitfalls"]
+        assert pitfall["recurrence_count"] == 2 and pitfall["prevention_rule"] == "Round once"
+        assert "guardrail" not in json.dumps(knowledge)
+        assert not (ws / ".repobrain/guardrails.json").exists()
 
-        # 2nd hit: merged, escalated to guardrail
-        second = await client.call_tool(
-            "record_pitfall",
-            {
-                "title": "Avoid os.system",
-                "symptom": "Shell escaping bugs with `os.system(`",
-                "prevention_rule": "Never call `os.system(`; use subprocess.run instead.",
-                "scope": ["src"],
-            },
-        )
-        assert not second.isError, second.content
-        second_data = second.structuredContent
-        assert second_data["status"] == "graduated_to_guardrail"
-        assert second_data["recurrence_count"] == 2
-        assert second_data["recording"]["action"] == "merged"
-        assert second_data["recording"]["escalated"] is True
-        assert second_data["guardrail"]["forbidden_regex"] == r"os\.system\("
-
-        # check_guardrails -> FAIL on whole workspace
-        fail = await client.call_tool("check_guardrails", {})
-        assert not fail.isError, fail.content
-        fail_data = fail.structuredContent
-        assert fail_data["status"] == "FAIL"
-        assert fail_data["passed"] is False
-        assert fail_data["exit_code"] == 1
-        assert len(fail_data["violations"]) == 1
-        v = fail_data["violations"][0]
-        assert v["file"] == "src/bad.py"
-        assert v["line"] == 2
-        assert "os.system" in v["snippet"]
-        assert "subprocess.run" in v["prevention_rule"]
-
-        # check_guardrails -> PASS on clean target_paths
-        clean = await client.call_tool("check_guardrails", {"target_paths": ["src/good.py"]})
-        assert not clean.isError, clean.content
-        clean_data = clean.structuredContent
-        assert clean_data["status"] == "PASS"
-        assert clean_data["passed"] is True
-        assert clean_data["exit_code"] == 0
-        assert clean_data["violations"] == []
-
-        # Drift anchor -> include_drifted=False skips with warning
-        atomic_write_text(ws / "src" / "bad.py", "# changed\ndef run():\n    return os.system('ls')\n")
-        skipped = await client.call_tool("check_guardrails", {"include_drifted": False})
-        assert not skipped.isError, skipped.content
-        assert skipped.structuredContent["status"] == "no_executable_guardrails"
-        assert any("include_drifted=False" in w for w in skipped.structuredContent["warnings"])
+        atomic_write_text(ws / "src/pay.py", "def refund(): return 2")
+        stale = await client.call_tool("list_pitfalls", {"query": "rounding"})
+        assert stale.structuredContent["pitfalls"][0]["status"] == "needs_review"
+        assert "[NEEDS_REVIEW]" in stale.structuredContent["warnings"][0]
 
 
 @pytest.mark.asyncio
@@ -212,15 +175,12 @@ async def test_mcp_error_handling_secret_redaction_and_env_isolation(
 
     record_pitfall_fn = server._tool_manager.get_tool("record_pitfall").fn
     record_decision_fn = server._tool_manager.get_tool("record_decision").fn
-    check_guardrails_fn = server._tool_manager.get_tool("check_guardrails").fn
 
-    # Secret in input gets redacted in stored record (with explicit guardrail so check_guardrails scans)
     secret = "sk-test-secret-999999"
     stored = await record_pitfall_fn(
         title="Secret leak guard",
         symptom=f"Logged OPENAI_API_KEY={secret}",
         prevention_rule="Always call redact_secrets before logging.",
-        forbidden_regex=r"raw_secret_print\(",
     )
     assert secret not in json.dumps(stored)
     assert secret not in (ws / ".repobrain" / "pitfalls.jsonl").read_text(encoding="utf-8")
@@ -239,15 +199,8 @@ async def test_mcp_error_handling_secret_redaction_and_env_isolation(
     assert secret not in err_text
     log_text = (ws / "_mcp_logs" / "rb-mcp.log").read_text(encoding="utf-8")
     assert secret not in log_text
-
-    # check_guardrails on missing target_paths raises formatted ValueError (redacted)
-    with pytest.raises(ValueError) as check_exc:
-        await check_guardrails_fn(target_paths=[f"does-not-exist-{secret}.py"])
-    check_err = str(check_exc.value)
-    assert "check_guardrails failed" in check_err
-    assert secret not in check_err
-
     assert os.environ["WORKSPACE_PATH"] == sentinel
+
 
 @pytest.mark.asyncio
 async def test_diagnose_living_knowledge_is_read_only_and_workspace_scoped(tmp_path, monkeypatch):
@@ -272,7 +225,7 @@ async def test_stdio_diagnosis_annotations_and_write_previews(tmp_path, monkeypa
     ws.mkdir()
     async with _stdio_session(tmp_path, "--workspace", str(ws)) as client:
         tools = {item.name: item for item in (await client.list_tools()).tools}
-        for name in ("get_context", "diagnose_living_knowledge", "check_guardrails"):
+        for name in ("get_context", "diagnose_living_knowledge", "list_pitfalls"):
             assert tools[name].annotations.readOnlyHint
         for name, args in (
             ("record_pitfall", {"title": "Bug", "symptom": "Crash", "prevention_rule": "Validate"}),
@@ -282,8 +235,7 @@ async def test_stdio_diagnosis_annotations_and_write_previews(tmp_path, monkeypa
             preview = await client.call_tool(name, dict(args, dry_run=True))
             assert not preview.isError and preview.structuredContent["dry_run"]
             if name == "record_pitfall":
-                for field in ("confidence", "decay_factor", "promotion_eligible",
-                              "promotion_reason", "match_score", "match_reason"):
+                for field in ("confidence", "decay_factor", "match_score", "match_reason"):
                     assert field in preview.structuredContent and field in tools[name].description
         response = await client.call_tool("diagnose_living_knowledge", {})
         assert not response.isError and not response.structuredContent["store_present"]
@@ -348,12 +300,10 @@ async def test_log_mistake_mcp_is_workspace_scoped(tmp_path, monkeypatch, commit
     preview = await tool(from_diff="working", dry_run=True)
     assert preview["draft"]["kind"] == "timezone" and not (tmp_path / ".repobrain").exists()
     recorded = await tool(from_diff="working", test_failure="naive timestamp")
-    assert recorded["guardrail"] is None and not recorded["recording"]["escalated"]
     assert recorded["status"] == "candidate_draft" and recorded["enforcement"] == "advisory_only"
-    assert recorded["draft"]["candidate_forbidden_regex"] == preview["draft"]["candidate_forbidden_regex"]
+    assert recorded["draft"]["id"] == preview["draft"]["id"]
+    assert "candidate_matcher" not in recorded["draft"]
     assert recorded["symptom"] == "naive timestamp"
     control = tmp_path / ".repobrain"
     assert json.loads((control / "pitfall_drafts.jsonl").read_text(encoding="utf-8")) == recorded["draft"]
     assert not (control / "pitfalls.jsonl").exists() and not (control / "guardrails.json").exists()
-    check = server._tool_manager.get_tool("check_guardrails").fn
-    assert (await check())["status"] == "no_executable_guardrails"

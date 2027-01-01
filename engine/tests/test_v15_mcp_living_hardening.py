@@ -1,4 +1,4 @@
-"""Regression coverage for the MCP, CLI entrypoint and living-store contracts."""
+"""Regression coverage for the MCP, living stores and incremental conventions."""
 from __future__ import annotations
 
 import asyncio
@@ -13,15 +13,19 @@ from unittest.mock import Mock
 import pytest
 from mcp import McpError, types
 from mcp.shared.memory import create_connected_server_and_client_session
-
-from repobrain_engine import _cli_entry as entry
-from repobrain_engine.hub import context_pipeline, failure_signals, mcp_server, pitfall_extraction
+from repobrain_engine.hub import (
+    context_pipeline,
+    failure_signals,
+    mcp_server,
+    pitfall_extraction,
+)
 from repobrain_engine.hub import living_knowledge as lk
 from repobrain_engine.hub.contracts import GroupFactsDocument
+from repobrain_engine.hub.pitfalls import drafts, files, records, store
 from repobrain_engine.hub.storage import atomic_write_text
 
-_PITFALL = dict(title="Amounts", symptom="Wrong amount", prevention_rule="Use cents")
-_DECISION = dict(decision="Use cents", rationale="Avoid rounding")
+_PITFALL = {"title": "Amounts", "symptom": "Wrong amount", "prevention_rule": "Use cents"}
+_DECISION = {"decision": "Use cents", "rationale": "Avoid rounding"}
 _FAILURE = "FAILED tests/test_total.py::test_total - ValueError: incorrect amount"
 
 
@@ -64,8 +68,9 @@ async def test_mcp_cancellation_while_waiting_for_writer(tmp_path, monkeypatch, 
         monkeypatch.setattr(pitfall_extraction, "diff_candidate", lambda *a, **kw: draft)
     server = _server(tmp_path, monkeypatch)
     writes = Mock()
-    monkeypatch.setattr(lk, "atomic_write_text", writes)
-    monkeypatch.setattr(failure_signals, "atomic_write_text", writes)
+    monkeypatch.setattr(store, "atomic_write_text", writes)
+    monkeypatch.setattr(records, "atomic_write_text", writes)
+    monkeypatch.setattr(drafts, "atomic_write_text", writes)
     entered, release, done = threading.Event(), threading.Event(), threading.Event()
 
     @contextmanager
@@ -77,7 +82,7 @@ async def test_mcp_cancellation_while_waiting_for_writer(tmp_path, monkeypatch, 
         finally:
             done.set()
 
-    monkeypatch.setattr(lk, "_store_lock", held_lock)
+    monkeypatch.setattr(files, "_store_lock", held_lock)
     async with create_connected_server_and_client_session(server) as client:
         request_id = client._request_id
         call = asyncio.create_task(client.call_tool(name, arguments))
@@ -97,8 +102,8 @@ async def test_mcp_cancellation_while_waiting_for_writer(tmp_path, monkeypatch, 
 @pytest.mark.parametrize("before_commit", [True, False])
 def test_decision_commit_boundary(tmp_path, monkeypatch, before_commit):
     signal = threading.Event()
-    original = lk._legacy_log_content
-    write = lk.atomic_write_text
+    original = records._legacy_log_content
+    write = store.atomic_write_text
 
     def build_log(*args):
         if before_commit:
@@ -109,9 +114,9 @@ def test_decision_commit_boundary(tmp_path, monkeypatch, before_commit):
         write(*args, **kwargs)
         signal.set()
 
-    monkeypatch.setattr(lk, "_legacy_log_content", build_log)
-    monkeypatch.setattr(lk, "atomic_write_text", write_and_cancel)
-    with lk.cancellable_mutation(signal):
+    monkeypatch.setattr(records, "_legacy_log_content", build_log)
+    monkeypatch.setattr(store, "atomic_write_text", write_and_cancel)
+    with files.cancellable_mutation(signal):
         if before_commit:
             with pytest.raises(lk.LivingKnowledgeError, match="cancelled"):
                 lk.record_decision(tmp_path, **_DECISION)
@@ -213,50 +218,49 @@ def test_canonical_help_precedes_original_and_shorthand_must_be_unique(monkeypat
 @pytest.mark.parametrize("strict", [True, False])
 @pytest.mark.parametrize("paths", ["app.py", None, ("app.py",), [None], [17], [{}], [b"app.py"]])
 def test_claim_paths_are_validated_before_normalization(paths, strict):
-    claim = dict(claim_id="a", claim_type="api", statement="Totals", source_files=paths)
-    doc = dict(module="billing", group_name="api", claims=[claim])
+    claim = {"claim_id": "a", "claim_type": "api", "statement": "Totals", "source_files": paths}
+    doc = {"module": "billing", "group_name": "api", "claims": [claim]}
     with pytest.raises(ValueError, match=r"claims\.0\.source_files"):
         GroupFactsDocument.model_validate(doc, strict=strict)
     claim["source_files"] = [" app.py ", "test.py", "app.py", ""]
     assert GroupFactsDocument.model_validate(doc, strict=strict).claims[0].source_files == ["app.py", "test.py"]
 
 
-@pytest.mark.parametrize("field", ["message", "title", "ci_check_snippet", "pattern", "scope_glob"])
-@pytest.mark.parametrize("value", ["bad\ud800", "bad\udfff", "bad\0"])
-def test_guardrail_text_rejected_by_diagnostics_and_update(tmp_path, field, value):
-    rule = dict(id="check", matcher="regex", pattern="round")
-    rule[field] = [value] if field == "scope_glob" else value
-    path = tmp_path / ".repobrain" / lk.GUARDRAILS_FILENAME
-    atomic_write_text(path, json.dumps({"schema_version": 2, "guardrails": [rule]}))
+@pytest.mark.parametrize("field", ["title", "symptom", "prevention_rule", "root_cause", "terms"])
+@pytest.mark.parametrize("value", ["high\ud800", "low\udfff", "bad\0"])
+def test_pitfall_text_rejected_by_diagnostics_and_update(tmp_path, field, value):
+    lk.record_pitfall(tmp_path, **_PITFALL)
+    path = tmp_path / ".repobrain" / lk.PITFALLS_FILENAME
+    row = json.loads(path.read_bytes())
+    row[field] = [value] if field == "terms" else value
+    atomic_write_text(path, json.dumps(row))
     before = path.read_bytes()
     report = lk.diagnose_living_knowledge(tmp_path)
     details = report["files"][path.name]
     assert report["status"] == "error" and details["valid_records"] == 0
     message = details["errors"][0]["message"]
-    assert "guardrails[0]" in message and field in message
+    assert field in message
     for preview in (True, False):
         with pytest.raises(lk.LivingKnowledgeError, match=field):
             lk.record_pitfall(tmp_path, **_PITFALL, dry_run=preview)
     assert path.read_bytes() == before
-    assert not (path.parent / lk.PITFALLS_FILENAME).exists()
 
 
-def test_supplementary_guardrail_unicode_round_trip(tmp_path):
-    path = tmp_path / ".repobrain" / lk.GUARDRAILS_FILENAME
-    rule = dict(id="check", matcher="regex", pattern="hello", message="你好 🌍")
-    atomic_write_text(path, json.dumps({"schema_version": 2, "guardrails": [rule]}, ensure_ascii=True))
-    lk.record_pitfall(tmp_path, **_PITFALL)
-    assert lk.load_guardrails(tmp_path)[0]["message"] == rule["message"]
-    assert lk.diagnose_living_knowledge(tmp_path)["files"][path.name]["valid_records"] == 1
-    with pytest.raises(lk.LivingKnowledgeError, match="guardrail_message"):
-        lk.record_pitfall(tmp_path, **_PITFALL, forbidden_regex="round", guardrail_message="\ud800")
+def test_supplementary_pitfall_unicode_round_trip(tmp_path):
+    lesson = {**_PITFALL, "symptom": "你好 🌍"}
+    lk.record_pitfall(tmp_path, **lesson)
+    assert lk.load_pitfalls(tmp_path)[0]["symptom"] == lesson["symptom"]
+    assert lk.diagnose_living_knowledge(tmp_path)["files"][lk.PITFALLS_FILENAME]["valid_records"] == 1
+    with pytest.raises(lk.LivingKnowledgeError, match="title"):
+        lk.record_pitfall(tmp_path, **{**lesson, "title": "\ud800"})
 
 
+@pytest.mark.parametrize("preview", [True, False])
 @pytest.mark.parametrize("signal", [
     {"test_output": _FAILURE},
     {"review_comments": [{"id": 1, "path": "pay.py", "body": "Please fix rounding."}]},
 ])
-def test_every_required_draft_field_is_checked_on_reimport(tmp_path, signal):
+def test_every_required_draft_field_is_checked_on_reimport(tmp_path, signal, preview):
     row, = failure_signals.ingest_failure_signals(tmp_path, **signal, dry_run=False)
     path = tmp_path / ".repobrain" / failure_signals.DRAFTS_FILENAME
     for field in row.keys() - {"summary_status"}:
@@ -264,87 +268,8 @@ def test_every_required_draft_field_is_checked_on_reimport(tmp_path, signal):
         atomic_write_text(path, "\n" + json.dumps(damaged) + "\n")
         before = path.read_bytes()
         with pytest.raises(lk.LivingKnowledgeError, match=r"pitfall_drafts.jsonl:2"):
-            failure_signals.ingest_failure_signals(tmp_path, **signal, dry_run=False)
+            failure_signals.ingest_failure_signals(tmp_path, **signal, dry_run=preview)
         assert path.read_bytes() == before
-
-
-@pytest.mark.parametrize("blank", ["", " \t"])
-@pytest.mark.parametrize("flag", ["question", "--workspace", "--profile", "--project", "--repo"])
-def test_blank_ask_arguments_do_not_dispatch(tmp_path, monkeypatch, capsys, blank, flag):
-    monkeypatch.chdir(tmp_path)
-    backend = Mock()
-    monkeypatch.setattr(entry, "_run_ask_pipeline", backend)
-    args = [blank] if flag == "question" else ["find", flag, blank]
-    with pytest.raises(SystemExit) as failure:
-        entry.ask_main([*args, "--json"])
-    assert failure.value.code and "empty" in json.loads(capsys.readouterr().err)["error"]
-    backend.assert_not_called()
-
-
-def test_ask_json_real_failure_and_noisy_success(tmp_path, monkeypatch, capsys):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("RB_HOST_RUNNER", "nonesuch")
-    monkeypatch.setenv("RB_ASK_AUTO_REFRESH", "stale")
-    with pytest.raises(SystemExit) as failure:
-        entry.ask_main(["Where?", "--json"])
-    captured = capsys.readouterr()
-    assert failure.value.code == 1 and not captured.out
-    error = json.loads(captured.err)
-    assert "Unsupported RB_HOST_RUNNER" in error["error"]
-    assert "refresh-needed" in error["diagnostics"]
-
-    def answer(workspace, question):
-        print("progress")
-        print("warning", file=sys.stderr)
-        return "answer"
-
-    monkeypatch.setattr(entry, "_run_ask_pipeline", answer)
-    entry.ask_main(["Where?", "--json"])
-    captured = capsys.readouterr()
-    assert json.loads(captured.out)["answer"] == "answer"
-    assert "warning" in captured.err and "progress" in captured.err
-
-
-@pytest.mark.parametrize("main", [entry.engine_main, entry.hub_main])
-def test_module_dispatch_preserves_child_help_and_literals(main, monkeypatch, capsys):
-    with pytest.raises(SystemExit) as help_exit:
-        main(["context", "--help"])
-    assert help_exit.value.code == 0 and "--anchor" in capsys.readouterr().out
-    monkeypatch.setattr(entry, "_run_ask_pipeline", lambda root, question: question)
-    for literal in ("--help", "-h", "--json", "--"):
-        main(["ask", "--", literal])
-        assert capsys.readouterr().out.strip() == literal
-
-
-@pytest.mark.parametrize("existing", [True, False])
-def test_single_workspace_must_be_a_directory(tmp_path, monkeypatch, capsys, existing):
-    path = tmp_path / "invalid"
-    if existing:
-        path.touch()
-    backend = Mock()
-    monkeypatch.setattr(entry, "_run_ask_pipeline", backend)
-    monkeypatch.setattr(entry, "_run_refresh_pipeline", backend)
-    with pytest.raises(SystemExit):
-        entry.ask_main(["find", "--workspace", str(path), "--json"])
-    assert "directory" in json.loads(capsys.readouterr().err)["error"]
-    with pytest.raises(SystemExit):
-        entry.refresh_main(["--workspace", str(path)])
-    assert "directory" in capsys.readouterr().err
-    backend.assert_not_called()
-    assert path.exists() is existing
-
-
-@pytest.mark.parametrize("command,args", [
-    (entry.ask_main, ["hello", "--json"]), (entry.refresh_main, ["--status"]),
-    (entry.context_main, ["--task", "hello"]),
-])
-@pytest.mark.parametrize("invalid", ["~rb-v15-unknown-user/home", "", "   "])
-def test_engine_path_errors_are_json(command, args, invalid, capsys):
-    with pytest.raises(SystemExit) as failure:
-        command([*args, "--workspace", invalid])
-    captured = capsys.readouterr()
-    assert failure.value.code and not captured.out and "Traceback" not in captured.err
-    assert json.loads(captured.err)["error"]
 
 
 @pytest.mark.parametrize("history", [
@@ -354,7 +279,10 @@ def test_engine_path_errors_are_json(command, args, invalid, capsys):
 ])
 def test_broken_convention_history_preserves_both_files_and_does_not_checkpoint(tmp_path, history):
     from repobrain_engine.hub.contracts import ChangeRecord
-    from repobrain_engine.hub.incremental_artifacts import IncrementalExecutionError, update_related_artifacts
+    from repobrain_engine.hub.incremental_artifacts import (
+        IncrementalExecutionError,
+        update_related_artifacts,
+    )
 
     root = tmp_path / ".repobrain"
     markdown = root / "conventions.md"

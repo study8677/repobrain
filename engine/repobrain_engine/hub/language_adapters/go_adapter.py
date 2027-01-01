@@ -10,7 +10,6 @@ import regex
 from repobrain_engine.hub._source_paths import is_test_path
 from repobrain_engine.hub.language_adapters.base import FileSemantics, SymbolDef
 
-
 _PACKAGE_RE = re.compile(
     r"^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?://[^\n]*)?$",
     re.MULTILINE,
@@ -411,7 +410,7 @@ class GoLanguageAdapter:
                         match = _GO_MOD_MODULE_RE.match(line)
                         if match:
                             if match["quoted"]:
-                                return self._decode_ascii_escapes(match["quoted"]), current
+                                return GoLanguageAdapter._decode_ascii_escapes(match["quoted"]), current
                             return match["raw"] or match["bare"], current
                 except OSError:
                     return None, None
@@ -419,7 +418,8 @@ class GoLanguageAdapter:
                 return None, None
             current = current.parent
 
-    def _decode_ascii_escapes(self, text: str) -> str:
+    @staticmethod
+    def _decode_ascii_escapes(text: str) -> str:
         """Decode the numeric ASCII escapes of an interpreted Go string."""
         return _GO_ASCII_ESCAPE_RE.sub(
             lambda match: chr(int(match["hex"], 16) if match["hex"] else int(match["octal"], 8)),

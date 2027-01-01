@@ -3,7 +3,6 @@ import json
 from types import SimpleNamespace
 
 import pytest
-
 from repobrain_engine.hub.ask_pipeline import _build_host_runner_agent_context
 
 
@@ -86,8 +85,8 @@ async def test_large_map_routes_by_late_group_summary(tmp_path, settings, monkey
         (docs / f"{key}.md").write_text(
             summary + " details" * 45 + "\n" + f"Body {i}!", encoding="utf-8"
         )
-        groups[key] = dict(module="shop", group_name=key, artifact_path=f"agents/{label}",
-                           files=[f"shop/{key}.py"])
+        groups[key] = {'module': "shop", 'group_name': key, 'artifact_path': f"agents/{label}",
+                           'files': [f"shop/{key}.py"]}
     render_incremental_map(root, {"groups": groups})
     original = (root / "map.md").read_bytes()
     assert "退货入账" not in original.decode("utf-8")[:20_000]

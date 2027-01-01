@@ -9,7 +9,10 @@ from pathlib import Path
 from repobrain_engine.hub._utils import run_git
 from repobrain_engine.hub.refresh_lifecycle import load_baseline, read_json_object
 from repobrain_engine.hub.storage import (
-    GENERATION_SCHEMA_VERSION, control_root, historical_generation, read_current_pointer,
+    GENERATION_SCHEMA_VERSION,
+    control_root,
+    historical_generation,
+    read_current_pointer,
 )
 
 

@@ -1,8 +1,4 @@
-"""Python declaration identities for explicit living-knowledge symbol anchors.
-
-A snapshot belongs to one read operation. Never reopen the working tree to
-resolve an index anchor, or use a different read for the file and AST digests.
-"""
+"""Identify Python declarations and relocate unchanged symbols within a source snapshot."""
 from __future__ import annotations
 
 import ast

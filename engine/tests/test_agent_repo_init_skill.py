@@ -10,7 +10,6 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
-
 from repobrain_engine.skills import agent_repo_init_core
 from repobrain_engine.skills.agent_repo_init_core import (
     RepoInitOptions,
@@ -240,7 +239,9 @@ def test_portable_script_rejected_destination_creates_no_directories(
             str(template_root),
         ],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
     )
 
     assert completed.returncode != 0

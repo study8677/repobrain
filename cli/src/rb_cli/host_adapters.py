@@ -9,21 +9,50 @@ import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from importlib import resources
 from pathlib import Path
 
 MAX_TEMPLATE_BYTES = 10_000_000
-HOSTS = ("AGENTS.md", "CLAUDE.md", ".cursorrules", ".windsurfrules", ".clinerules")
-COMMANDS = ("rb-context", "rb-ask", "rb log-pitfall", "rb log-decision", "rb check-guardrails")
+HOSTS = (
+    "AGENTS.md", "CLAUDE.md", ".cursorrules", ".windsurfrules", ".clinerules",
+    ".github/copilot-instructions.md", ".trae/rules/project_rules.md",
+)
+COMMANDS = ("rb context", "rb ask", "rb pitfall add", "rb pitfall list", "rb pitfall extract")
 START = b"<!-- repobrain:living-knowledge:start -->"
 END = b"<!-- repobrain:living-knowledge:end -->"
+OLD_START = b"<!-- repobrain:guardrails:start -->"
+OLD_END = b"<!-- repobrain:guardrails:end -->"
 
 
-def _block(data: bytes, path: Path) -> bytes | None:
-    if START not in data and END not in data:
+def templates_dir() -> Path:
+    """Locate bundled templates in either an editable installation or a wheel."""
+    return Path(str(resources.files("rb_cli") / "templates"))
+
+
+def _block(data: bytes, path: Path, start: bytes = START, end: bytes = END) -> bytes | None:
+    if start not in data and end not in data:
         return None
-    if data.count(START) != 1 or data.count(END) != 1 or data.index(START) > data.index(END):
+    if data.count(start) != 1 or data.count(end) != 1 or data.index(start) > data.index(end):
         raise ValueError(f"{path} has ambiguous RepoBrain markers. Keep exactly one start/end pair.")
-    return data[data.index(START):data.index(END) + len(END)]
+    return data[data.index(start):data.index(end) + len(end)]
+
+
+def _update_instructions(original: bytes, path: Path, managed: bytes) -> bytes:
+    """Replace only RepoBrain text, including the retired Codex instructions."""
+    if path.name == "AGENTS.md":
+        old = _block(original, path, OLD_START, OLD_END)
+        if old:
+            before, _, after = original.partition(old)
+            if (before and not before.endswith(b"\n")) or (after and not after.startswith((b"\n", b"\r\n"))):
+                raise ValueError(f"{path} has ambiguous RepoBrain markers. Put them on separate lines.")
+            original = before + after.removeprefix(b"\r").removeprefix(b"\n")
+    previous = _block(original, path)
+    newline = b"\r\n" if b"\r\n" in original else b"\n"
+    managed = managed.replace(b"\r\n", b"\n").replace(b"\n", newline)
+    if previous:
+        return original.replace(previous, managed)
+    separator = newline if original.endswith(b"\n") else newline * 2
+    return original + (separator if original else b"") + managed + newline
 
 
 def _validate_path(root: Path, path: Path) -> None:
@@ -99,7 +128,7 @@ def _thread_lock(key: str) -> threading.Lock:
 
 @contextmanager
 def install_lock(root: Path) -> Iterator[None]:
-    """Serialize rb init and install-hooks without requiring the engine."""
+    """Serialize rb init planning and publication without requiring the engine."""
     root.mkdir(parents=True, exist_ok=True)
     if os.name == "nt":
         import msvcrt
@@ -191,7 +220,11 @@ def check_host_adapters(directory: Path, *, canonical_dir: Path | None = None) -
     for name in HOSTS:
         path = directory / name
         try:
-            block = _block(_read_template(directory, path), path)
+            data = _read_template(directory, path)
+            if name == "AGENTS.md" and _block(data, path, OLD_START, OLD_END):
+                problems[name] = "retired RepoBrain instructions"
+                continue
+            block = _block(data, path)
         except FileNotFoundError:
             problems[name] = "missing file"
             continue
@@ -259,14 +292,7 @@ def plan_init(templates: Path, target: Path, *, force: bool) -> list[TemplateCha
         content = template
         if original is not None:
             if managed:
-                previous = _block(original, path)
-                newline = b"\r\n" if b"\r\n" in original else b"\n"
-                managed = managed.replace(b"\r\n", b"\n").replace(b"\n", newline)
-                if previous:
-                    content = original.replace(previous, managed)
-                else:
-                    separator = newline if original.endswith(b"\n") else newline * 2
-                    content = original + (separator if original else b"") + managed + newline
+                content = _update_instructions(original, path, managed)
             elif not force or relative.parts[0] == "artifacts":
                 content = original
         action = "created" if original is None else "unchanged" if content == original else "updated"

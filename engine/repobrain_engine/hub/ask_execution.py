@@ -36,7 +36,7 @@ def _answer_text(output: object) -> str:
 
 
 async def _run_with_optional_stream(
-    agent: "Agent",
+    agent: Agent,
     prompt: str,
     max_turns: int = 50,
     timeout: float | None = None,
@@ -85,7 +85,7 @@ async def _run_with_optional_stream(
 
 
 async def _consume_stream_events(
-    stream_result: "RunResultStreaming",
+    stream_result: RunResultStreaming,
     progress_label: str | None = None,
 ) -> str:
     """Consume streaming events and return final output."""

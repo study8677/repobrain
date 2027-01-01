@@ -17,7 +17,6 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-
 ClaimImportance = Literal["high", "medium", "low"]
 RefreshState = Literal["success", "partial", "failed", "skipped", "unresolved"]
 VerificationState = Literal["verified", "partially_verified", "unverified"]
@@ -107,10 +106,10 @@ class ModuleClaim(BaseModel):
     def normalize_source_files(cls, value: object) -> list[str]:
         """Reject invalid metadata before trimming and deduplicating paths."""
         if not isinstance(value, list):
-            raise ValueError("source_files must be a list of strings.")
+            raise ValueError("source_files must be a list of strings.")  # noqa: TRY004 - Pydantic validation
         for index, item in enumerate(value):
             if not isinstance(item, str):
-                raise ValueError(f"source_files[{index}] must be a string.")
+                raise ValueError(f"source_files[{index}] must be a string.")  # noqa: TRY004 - Pydantic validation
         return list(dict.fromkeys(path for item in value if (path := item.strip())))
 
 

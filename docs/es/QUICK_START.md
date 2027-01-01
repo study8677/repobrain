@@ -14,15 +14,24 @@ Comienza a usar el motor de conocimiento de repositorios de RepoBrain en minutos
 ```bash
 python3 -m venv venv
 source venv/bin/activate
-pip install -e ./cli -e './engine[dev]'
+python -m pip install -e ./cli -e './engine[dev]' ruff
+```
+
+Localiza la función que comprueba si hay cambios sin confirmar en RepoBrain. No necesitas un modelo ni un índice previo.
+
+```bash
+rb context --anchor ensure_clean_worktree
 ```
 
 ### 2. Construir la Base de Conocimiento
+
+Para obtener respuestas con un modelo, [configura el proveedor](../../INSTALL.md). Ejecuta la actualización en un repositorio Git limpio con al menos un commit.
+
 ```bash
-rb-refresh
+rb-refresh --workspace .
 ```
 
-`rb-refresh` crea, actualiza, reanuda una tarea interrumpida coincidente o termina si la base ya está actualizada. `--workspace` es la carpeta del proyecto y por defecto usa el directorio actual. Se requiere un árbol Git limpio.
+`rb-refresh` crea, actualiza, reanuda una tarea interrumpida coincidente o termina si la base ya está actualizada. `--workspace` es la carpeta del proyecto y por defecto usa el directorio actual.
 
 Si necesitas forzar deliberadamente una reconstrucción completa desde cero, ejecuta `rb-refresh --full` por separado.
 
@@ -41,7 +50,7 @@ correcto y devuelve respuestas fundamentadas con evidencia de archivos.
 
 ### Compilar y Ejecutar
 ```bash
-docker-compose up --build
+docker compose up --build
 ```
 
 Esto construye la imagen desde el checkout actual e inicia el servidor MCP del
@@ -67,9 +76,8 @@ OPENAI_API_KEY=tu-clave
 OPENAI_MODEL=tu-modelo
 
 # Configuración de MCP
-MCP_ENABLED=true
-# Requerido antes de que rb-ask conecte servidores MCP externos
-RB_ALLOW_MCP=true
+MCP_ENABLED=false
+RB_ALLOW_MCP=false
 
 # Retrieval graph: off, compact o full
 RB_RETRIEVAL_MODE=compact
@@ -93,35 +101,15 @@ código no confiable. `SANDBOX_TYPE=microsandbox` es opt-in. Un valor de
 puede iniciar el sandbox, la ejecución falla con exit code 1 y el código no se
 ejecuta localmente en su lugar.
 
-### Gestión de Memoria
-El agente gestiona la memoria con archivos markdown:
-- `memory/agent_memory.md` (entradas crudas)
-- `memory/agent_summary.md` (resumen comprimido)
+El índice y las notas se guardan en `.repobrain/`. Usa `rb refresh --status` para consultar el estado del índice.
 
-Para reiniciar:
-
-```bash
-rm -f memory/agent_memory.md memory/agent_summary.md
-rb-refresh --workspace .
-```
-
-## 📁 Referencia de Estructura del Proyecto
-
-```
-├── cli/                         # CLI rb ligero y plantillas
-├── engine/repobrain_engine/    # Motor de conocimiento, hub, MCP server, sandbox
-├── artifacts/                   # Planes, reportes y salidas de benchmark
-├── memory/                      # Memoria de interacción en Markdown
-└── .repobrain/                # Base de conocimiento generada en repos destino
-```
-
-Consulta el [índice de documentación](README.md) para la estructura del proyecto.
+Consulta [Arquitectura](../../ARCHITECTURE.md) para ver los directorios, las responsabilidades de cada módulo y las pruebas.
 
 ## 🧪 Ejecutar Pruebas
 
 ```bash
 # Ejecutar todas las pruebas
-pytest engine/tests cli/tests
+pytest engine/tests/ cli/tests/
 
 # Ejecutar una prueba específica del engine
 pytest engine/tests/test_hub_pipeline.py -v
@@ -134,28 +122,6 @@ pytest engine/tests/test_hub_pipeline.py -v
 # Verifica que el CLI del engine esté instalado
 rb-ask --help
 rb doctor --workspace .
-
-# Verifica la configuración OpenAI-compatible
-echo $OPENAI_BASE_URL
-echo $OPENAI_API_KEY
-```
-
-### Las herramientas no cargan
-```bash
-# Verifica que las herramientas del engine sean archivos Python válidos
-ls -la engine/repobrain_engine/tools/
-
-# Verifica errores de sintaxis
-python -m py_compile engine/repobrain_engine/tools/*.py
-```
-
-### Problemas de memoria
-```bash
-# Verifica el archivo de memoria
-cat memory/agent_memory.md
-
-# Limpia la memoria
-rm -f memory/agent_memory.md memory/agent_summary.md
 ```
 
 ## 🔌 Integración de MCP

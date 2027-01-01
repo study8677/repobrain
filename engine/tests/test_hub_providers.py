@@ -4,7 +4,6 @@ import json
 from types import SimpleNamespace
 
 import pytest
-
 from repobrain_engine.hub import _providers
 from repobrain_engine.hub._providers import (
     ProviderConfig,
@@ -129,7 +128,7 @@ def test_failover_switches_provider_on_transient_error(monkeypatch) -> None:
     async def op() -> str:
         calls["n"] += 1
         if calls["n"] == 1:
-            raise Exception("OpenAIException - Service temporarily unavailable")
+            raise RuntimeError("OpenAIException - Service temporarily unavailable")
         return "answered-on-backup"
 
     providers = [

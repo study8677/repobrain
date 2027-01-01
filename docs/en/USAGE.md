@@ -129,16 +129,27 @@ rb init /path/to/project --force
 
 The slash command `rb-init` has a different purpose: it invokes the `agent-repo-init` skill to scaffold a new repository from the RepoBrain template. It is not a prerequisite for refreshing an existing project. See [Zero-Config Features](ZERO_CONFIG.md) for the template workflow.
 
-You can also record findings and decisions without a model call:
+Use `rb doctor --clean` to remove temporary files in `artifacts/logs/`.
+It asks for confirmation unless you add `--force`. Project notes are preserved.
+
+## Pitfall example
+
+A useful reminder connects an observable symptom to a specific action and
+the production code that explains it. In a RepoBrain checkout, try this
+preview.
 
 ```bash
-rb report "The authentication module needs refactoring"
-rb log-decision "Use PostgreSQL" "The team has operational experience"
+rb pitfall add --title "Refresh during edits" \
+  --symptom "Refresh fails with a dirty worktree" \
+  --rule "Use rb context to inspect edits before committing." \
+  --anchor engine/repobrain_engine/hub/generation_snapshot.py --dry-run
 ```
 
-Reports go to `.repobrain/memory/reports.md`; decisions go to `.repobrain/decisions/log.md`. Both commands accept `--workspace /path/to/project`.
-
-> **Cleanup note:** `rb clean` deletes only temporary files in `artifacts/logs/`; it preserves `.repobrain/memory/` (including `reports.md`) and `.repobrain/decisions/`. Without `--force` it asks for confirmation before deleting anything; `--force` skips the prompt. Review or back up any local files you want to keep before running it.
+Check the source anchor and wording. Remove `--dry-run` to save the note in
+`.repobrain/pitfalls.jsonl`. Use `rb pitfall list` to review it immediately.
+If the issue recurs, record it again. Run `rb context --file engine/repobrain_engine/hub/generation_snapshot.py`
+to see the reminder in `living_knowledge.pitfalls`. Check the source before
+applying the advice. Use `rb pitfall extract` to preview suggestions from recent fixes.
 
 ## Diagnostics
 
@@ -165,6 +176,21 @@ rb-refresh --workspace /path/to/project
 claude mcp add repobrain rb-mcp -- --workspace /path/to/project
 ```
 
-For other clients, use the [example MCP configuration](../examples/repobrain.mcp.json), replacing the project path and ensuring `rb-mcp` is on the client's PATH. This single-checkout server exposes `get_context(...)`, `ask_project(question)` and `refresh_project(full=False)`. Asking is read-only; refreshing updates the knowledge base, with `full=True` forcing a new complete build. The explicit project-manifest server (`rb-mcp --project /path/to/project.json`) exposes only the read-only `get_context` tool.
+For other clients, use the [example MCP configuration](../examples/repobrain.mcp.json), replacing the project path and ensuring `rb-mcp` is on the client's PATH. This single-checkout server exposes 10 tools:
+
+| Tool | Kind | Purpose |
+| --- | --- | --- |
+| `get_context(...)` | read-only | Local, model-free evidence and impact candidates |
+| `ask_project(question)` | model | Routed Q&A with file paths and line numbers |
+| `refresh_project(full=False)` | write | Build, resume or update the knowledge base; `full=True` forces a new complete rebuild |
+| `list_pitfalls(query, paths, symbols, limit)` | read-only | Advisory lessons, including one-off reports |
+| `record_pitfall(title, symptom, prevention_rule, …)` | write | Save or preview a lesson |
+| `record_decision(decision, rationale, …)` | write | Save or update a decision |
+| `extract_pitfalls(since, limit)` | read-only | Preview lessons from recent Git fixes |
+| `log_mistake(from_diff, from_commit, test_failure, dry_run)` | write | Capture a draft from a diff or commit |
+| `rebaseline_anchors(record_id, all_stale, kind, dry_run)` | write | Preview or apply source anchor updates |
+| `diagnose_living_knowledge()` | read-only | Inspect store integrity, duplicates, expiry and anchor drift |
+
+Asking answers without changing knowledge, and the read-only tools only inspect local state; refreshing and recording write to it. The explicit project-manifest server (`rb-mcp --project /path/to/project.json`) exposes only the read-only `get_context` tool. `check_guardrails` is no longer registered, and a tool call that sends an undeclared argument is rejected. See [MCP client compatibility](../../cli/README.md#mcp-compatibility) for the strict argument contract and [the CLI 2.x command mapping](../../cli/README.md#upgrading-from-cli-2x) when upgrading.
 
 This server integration is separate from RepoBrain consuming external MCP servers such as databases or GitHub. See [MCP Integration](MCP_INTEGRATION.md) for external tools, [Sandbox Execution](SANDBOX.md) for execution boundaries, and [Swarm Protocol](SWARM_PROTOCOL.md) for internal routing and generation details.

@@ -9,7 +9,6 @@ from pathlib import Path
 from repobrain_engine.hub._source_paths import is_test_path
 from repobrain_engine.hub.language_adapters.base import FileSemantics, SymbolDef
 
-
 _IMPORT_FROM_RE = re.compile(
     r"\bimport\s+(?:type\s+)?(?:[^;'\"`]|\"[^\"]*\"|'[^']*'|`[^`]*`)*?"
     r"\s+from\s*['\"]([^'\"]+)['\"]",
@@ -29,6 +28,14 @@ _EXPORT_FROM_RE = re.compile(
 _IDENTIFIER_RE = r"[A-Za-z_$][A-Za-z0-9_$]*"
 # "\b" would end a name before a trailing "$".
 _IDENTIFIER_END_RE = r"(?![A-Za-z0-9_$])"
+# "\b" would also end a name before a leading "$" or start inside a longer member.
+_IDENTIFIER_EDGE = r"(?<![\w$.])"
+# Guards keep identifier boundaries so "myrequire.main" or "moduleName" do not count,
+# while ordinary horizontal whitespace between the tokens is accepted.
+_MAIN_GUARD_RE = re.compile(
+    rf"{_IDENTIFIER_EDGE}require[ \t]*\.[ \t]*main[ \t]*(?:===|==)[ \t]*module{_IDENTIFIER_END_RE}"
+    rf"|{_IDENTIFIER_EDGE}import[ \t]*\.[ \t]*meta[ \t]*\.[ \t]*main{_IDENTIFIER_END_RE}"
+)
 _QUOTE_OR_COMMENT = re.compile(r"""['"`/]""")
 _MODULE_SUFFIXES = (".tsx", ".ts", ".jsx", ".js", ".mjs", ".cjs")
 _LANGUAGE_BY_SUFFIX = {
@@ -535,11 +542,11 @@ class TypeScriptLanguageAdapter:
 
     def _has_main_guard(self, masked_content: str) -> bool:
         """Detect common JS/TS script entrypoint guards outside comments and strings."""
-        return (
-            "require.main === module" in masked_content
-            or "require.main == module" in masked_content
-            or "import.meta.main" in masked_content
-        )
+        for match in _MAIN_GUARD_RE.finditer(masked_content):
+            before = masked_content[:match.start()].rstrip(" \t")
+            if not before.endswith("."):
+                return True
+        return False
 
     def _strip_module_suffix(self, value: str) -> str:
         """Remove JS/TS module file suffixes from a path-like value."""

@@ -1,7 +1,7 @@
 """Regression checks for accidental broad matches in local Q&A."""
 
 import pytest
-from repobrain_engine.hub import ask_retrieval, scanner
+from repobrain_engine.hub import ask_call_sites, ask_retrieval, scanner
 from repobrain_engine.hub.storage import atomic_write_text
 
 
@@ -189,7 +189,7 @@ def test_shell_answer_uses_original_extensionless_source_and_defers_on_ambiguity
 
 
 def test_shell_discovery_skips_oversized_and_binary_sources(tmp_path, monkeypatch):
-    monkeypatch.setattr(ask_retrieval, "_MAX_SHELL_FILE_BYTES", 64)
+    monkeypatch.setattr(ask_call_sites, "_MAX_SHELL_FILE_BYTES", 64)
     source = "#!/bin/sh\nsync_order() { true; }\nsync_order\n"
     atomic_write_text(tmp_path / "large.sh", source + "#" * 64)
     atomic_write_text(tmp_path / "large", source + "#" * 64)

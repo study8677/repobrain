@@ -11,7 +11,11 @@ from repobrain_engine.hub._constants import (
     WORKSPACE_ROOT_MODULE_ID,
 )
 from repobrain_engine.hub.contracts import ModuleRegistryEntry, RefreshStatus
-from repobrain_engine.hub.storage import atomic_write_text, graph_store_lock, knowledge_root
+from repobrain_engine.hub.storage import (
+    atomic_write_text,
+    graph_store_lock,
+    knowledge_root,
+)
 
 from ._source_paths import is_test_path
 from ._utils import redact_secrets

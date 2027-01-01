@@ -3,18 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
+from pathlib import Path
 
 from repobrain_engine.hub._utils import redact_secrets, worktree_is_dirty
 from repobrain_engine.hub.project_scope import resolve_scope, validate_checkout
-from .generation_snapshot import GROUPING_VERSION
-from .refresh_lifecycle import _current_config, load_baseline
 from repobrain_engine.hub.storage import (
     control_root,
     read_current_pointer,
@@ -22,6 +20,8 @@ from repobrain_engine.hub.storage import (
 )
 from repobrain_engine.hub.versions import is_ancestor, workspace_head
 
+from .generation_snapshot import GROUPING_VERSION
+from .refresh_lifecycle import _current_config, load_baseline
 
 _MEMBER_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
 _STATUS_MAX_WORKERS = 4
@@ -203,7 +203,7 @@ if __name__ == "__main__":
             payload = _refresh_one(
                 Path(os.environ["WORKSPACE_PATH"]), full="--full" in sys.argv
             )
-    except Exception as error:  # Process boundary, always fail closed.
+    except Exception as error:  # noqa: BLE001 - redact worker errors before reporting them
         print(f"{type(error).__name__}: {redact_secrets(error)}", file=sys.stderr)
         sys.exit(1)
     print(json.dumps(payload))

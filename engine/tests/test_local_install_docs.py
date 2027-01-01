@@ -5,7 +5,6 @@ import subprocess
 from pathlib import Path
 
 import pytest
-
 from repobrain_engine.hub.incremental import ensure_clean_worktree
 
 

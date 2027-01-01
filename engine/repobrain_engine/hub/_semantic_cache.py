@@ -18,7 +18,11 @@ if TYPE_CHECKING:
     from .language_adapters import FileSemantics
 
 # Bump for changes to adapter output, classification or extraction inputs.
-SEMANTIC_VERSION = f"2:{__version__}:{sys.version}"
+# 2: JS/TS entry-point guards are matched on identifier boundaries, which changes
+#    the recorded `is_entrypoint` flags and `entrypoints` of unchanged files.
+# 3: JS/TS declarations inside comments and template text are excluded.
+_SEMANTIC_SCHEMA_VERSION = 3
+SEMANTIC_VERSION = f"{_SEMANTIC_SCHEMA_VERSION}:{__version__}:{sys.version}"
 _FILENAME = "semantic_cache.json"
 
 

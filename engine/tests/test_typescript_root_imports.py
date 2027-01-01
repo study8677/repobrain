@@ -4,7 +4,9 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from repobrain_engine.hub.language_adapters.typescript_adapter import TypeScriptLanguageAdapter
+from repobrain_engine.hub.language_adapters.typescript_adapter import (
+    TypeScriptLanguageAdapter,
+)
 
 
 class TypeScriptRootImportsTest(unittest.TestCase):

@@ -7,7 +7,6 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
 from repobrain_engine.hub.scanner import ScanReport
 
 
@@ -51,8 +50,8 @@ def _patch_common_refresh(
 
     from repobrain_engine.config import reset_settings
     from repobrain_engine.hub import agents as agents_mod
-    from repobrain_engine.hub import scanner
     from repobrain_engine.hub import refresh_pipeline as refresh_mod
+    from repobrain_engine.hub import scanner
 
     reset_settings()
     monkeypatch.setattr(agents_mod, "create_model", lambda settings: "test-model")
@@ -117,7 +116,9 @@ async def test_refresh_resume_skips_groups_completed_at_same_head(
     )
 
     with patch.dict("sys.modules", {"agents": _mock_agents_module(runner)}):
-        from repobrain_engine.hub.refresh_pipeline import _refresh_pipeline_into_generation
+        from repobrain_engine.hub.refresh_pipeline import (
+            _refresh_pipeline_into_generation,
+        )
 
         status = await _refresh_pipeline_into_generation(tmp_path, resume=True)
 
@@ -233,7 +234,9 @@ async def test_resume_stage_with_missing_artifact_is_rebuilt(tmp_path, monkeypat
 @pytest.mark.asyncio
 async def test_cancelled_full_run_can_resume_without_repeating_scan(tmp_path, monkeypatch):
     import asyncio
-    from repobrain_engine.hub import refresh_pipeline as refresh_mod, scanner
+
+    from repobrain_engine.hub import refresh_pipeline as refresh_mod
+    from repobrain_engine.hub import scanner
     entries = [("src", [
         ("group_a", _Group("group_a", ["src/a.py"]), _Agent("RefreshModule_src_group_a")),
         ("group_b", _Group("group_b", ["src/b.py"]), _Agent("RefreshModule_src_group_b")),

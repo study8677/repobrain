@@ -2,7 +2,6 @@
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 
 import pytest
-
 from repobrain_engine.hub import module_grouping
 from repobrain_engine.hub._constants import WORKSPACE_ROOT_MODULE_ID
 from repobrain_engine.hub.fact_extraction import fact_prompt
@@ -364,7 +363,11 @@ def test_classify_file_matches_test_directory_components(
 def test_dedupe_group_names_monotonic_suffix_and_collisions() -> None:
     """PR #486: duplicate group renaming should resume numeric suffixes and honor reserved names."""
     from repobrain_engine.hub.generation_snapshot import check_group_paths
-    from repobrain_engine.hub.module_grouping import FileGroup, SourceFile, _dedupe_group_names
+    from repobrain_engine.hub.module_grouping import (
+        FileGroup,
+        SourceFile,
+        _dedupe_group_names,
+    )
 
     def _grp(name: str, rel_path: str | None = None) -> FileGroup:
         g = FileGroup(name=name, files=[])
@@ -427,3 +430,52 @@ def test_dedupe_group_names_monotonic_suffix_and_collisions() -> None:
     assert names[0] == "chunk"
     assert names[-1] == "chunk_250"
     check_group_paths({"pkg": names})
+
+
+def test_newline_normalized_token_estimate_consistent_across_line_endings(tmp_path: Path):
+    from repobrain_engine.hub.module_grouping import (
+        _MAX_FILE_TOKENS,
+        load_module_files,
+        read_module_source,
+    )
+
+    def _write_newlines(path: Path, text: str, eol: bytes) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.replace("\n", "__EOL__").encode("utf-8").replace(b"__EOL__", eol))
+
+    # Normal small file: identical eligibility, raw_tokens, and preserved content.
+    small_text = "def f():\n    return 1\n"
+    small_tokens = []
+    for tag, eol in (("lf", b"\n"), ("crlf", b"\r\n"), ("cr", b"\r")):
+        pkg = tmp_path / f"small_{tag}" / "pkg"
+        fpath = pkg / "mod.py"
+        _write_newlines(fpath, small_text, eol)
+        assert read_module_source(tmp_path / f"small_{tag}", fpath) is not None
+        loaded = load_module_files(pkg, tmp_path / f"small_{tag}", grouping_only=True)
+        assert len(loaded) == 1
+        small_tokens.append(loaded[0].raw_tokens)
+        assert loaded[0].content == fpath.read_bytes().decode("utf-8")
+    assert len(set(small_tokens)) == 1
+
+    # At the 50,000-token threshold: 50,000 * 4 = 200,000 logical chars (10,000 lines of 19 'a' + '\n').
+    # CRLF adds 10,000 extra '\r' bytes (which would exceed 50,000 tokens without normalization).
+    at_limit_text = ("a" * 19 + "\n") * 10_000
+    assert len(at_limit_text) // 4 == _MAX_FILE_TOKENS
+    limit_tokens = []
+    for tag, eol in (("lf", b"\n"), ("crlf", b"\r\n"), ("cr", b"\r")):
+        root = tmp_path / f"limit_{tag}"
+        fpath = root / "pkg" / "big.py"
+        _write_newlines(fpath, at_limit_text, eol)
+        assert read_module_source(root, fpath) is not None
+        loaded = load_module_files(root / "pkg", root, grouping_only=True)
+        assert len(loaded) == 1
+        limit_tokens.append(loaded[0].raw_tokens)
+    assert limit_tokens == [_MAX_FILE_TOKENS, _MAX_FILE_TOKENS, _MAX_FILE_TOKENS]
+
+    # Beyond the 50,000-token threshold: excluded identically for LF, CRLF, and CR.
+    over_limit_text = at_limit_text + "bbbb"
+    for tag, eol in (("lf", b"\n"), ("crlf", b"\r\n"), ("cr", b"\r")):
+        root = tmp_path / f"over_{tag}"
+        fpath = root / "pkg" / "huge.py"
+        _write_newlines(fpath, over_limit_text, eol)
+        assert read_module_source(root, fpath) is None

@@ -32,7 +32,10 @@ env.bak/
 venv.bak/
 
 # RepoBrain / IDE
-
+/.repobrain/
+/agent_memory.json
+/memory/
+/artifacts/
 .idea/
 .vscode/
 *.swp
