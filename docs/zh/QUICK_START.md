@@ -14,15 +14,24 @@
 ```bash
 python3 -m venv venv
 source venv/bin/activate
-pip install -e ./cli -e './engine[dev]'
+python -m pip install -e ./cli -e './engine[dev]' ruff
+```
+
+查找 RepoBrain 中负责检查未提交改动的函数。无需模型或预先建索引。
+
+```bash
+rb context --anchor ensure_clean_worktree
 ```
 
 ### 2. 构建知识库
+
+如需模型问答，请先[配置后端](../../INSTALL.md)。刷新要求 Git 仓库至少有一次提交，且工作区干净。
+
 ```bash
-rb-refresh
+rb-refresh --workspace .
 ```
 
-每次运行 `rb-refresh`，系统自动构建、增量更新、续跑匹配的中断任务或跳过已是最新的知识库。`--workspace` 指项目目录，默认当前目录；刷新要求 Git 工作区干净。
+每次运行 `rb-refresh`，系统自动构建、增量更新、续跑匹配的中断任务或跳过已是最新的知识库。`--workspace` 指项目目录，默认当前目录。
 
 仅在需要刻意从头完整重建时，再单独运行 `rb-refresh --full`。
 
@@ -39,7 +48,7 @@ rb-ask "这个项目的认证逻辑是怎么实现的？" --workspace .
 
 ### 构建与运行
 ```bash
-docker-compose up --build
+docker compose up --build
 ```
 
 这会基于当前 checkout 构建镜像，并在容器内针对 `/app` 启动知识库 MCP 服务。
@@ -60,9 +69,8 @@ OPENAI_API_KEY=your-key
 OPENAI_MODEL=your-model
 
 # MCP 配置
-MCP_ENABLED=true
-# rb-ask 自动连接外部 MCP server 前还需要显式开启
-RB_ALLOW_MCP=true
+MCP_ENABLED=false
+RB_ALLOW_MCP=false
 
 # Retrieval graph：off、compact 或 full
 RB_RETRIEVAL_MODE=compact
@@ -85,35 +93,15 @@ graph 前会被脱敏，但片段仍可能包含仓库内容，因此不要在�
 `e2b`）会直接报错；如果 Microsandbox 无法启动 sandbox，本次执行以 exit code 1
 失败，代码不会改在本地执行。
 
-### 记忆管理
-记忆由以下 Markdown 文件自动管理：
-- `memory/agent_memory.md`（原始记忆条目）
-- `memory/agent_summary.md`（压缩摘要）
+索引和记录保存在项目的 `.repobrain/` 目录中。用 `rb refresh --status` 检查当前索引。
 
-重置方法：
-
-```bash
-rm -f memory/agent_memory.md memory/agent_summary.md
-rb-refresh --workspace .
-```
-
-## 📁 项目结构参考
-
-```
-├── cli/                         # 轻量 rb CLI 与模板
-├── engine/repobrain_engine/    # 知识引擎、hub、MCP server、sandbox
-├── artifacts/                   # 计划、报告与 benchmark 输出
-├── memory/                      # Markdown 交互记忆
-└── .repobrain/                # 目标仓库中生成的知识库
-```
-
-详见 [项目结构](README.md)。
+参见[架构速览](../../ARCHITECTURE.md)，了解目录布局、各模块职责和测试命令。
 
 ## 🧪 运行测试
 
 ```bash
 # 全量
-pytest engine/tests cli/tests
+pytest engine/tests/ cli/tests/
 
 # 指定 engine 测试文件
 pytest engine/tests/test_hub_pipeline.py -v
@@ -126,28 +114,6 @@ pytest engine/tests/test_hub_pipeline.py -v
 # 检查 engine CLI
 rb-ask --help
 rb doctor --workspace .
-
-# 检查 OpenAI-compatible 配置
-echo $OPENAI_BASE_URL
-echo $OPENAI_API_KEY
-```
-
-### 工具未加载
-```bash
-# 检查 engine 工具文件
-ls -la engine/repobrain_engine/tools/
-
-# 检查语法
-python -m py_compile engine/repobrain_engine/tools/*.py
-```
-
-### 记忆异常
-```bash
-# 查看记忆
-cat memory/agent_memory.md
-
-# 清理记忆
-rm -f memory/agent_memory.md memory/agent_summary.md
 ```
 
 ## 🔌 MCP 集成
