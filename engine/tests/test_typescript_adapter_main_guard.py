@@ -42,12 +42,38 @@ def test_guard_text_in_comments_and_strings_is_ignored(text: str) -> None:
     [
         "if (require.main === module) main();\n",
         "if (require.main == module) { main(); }\n",
+        "if (require.main==module) main();\n",
+        "if (require.main===module) main();\n",
+        "if (require.main\t===\tmodule) main();\n",
+        "if (require.main\t==\tmodule) main();\n",
         "if (import.meta.main) main();\n",
         "// Run directly:\nif (import.meta.main) main('now'); // not on import\n",
     ],
 )
 def test_real_guards_mark_main_as_entry_point(guard: str) -> None:
-    assert _analyze(MAIN + guard).entrypoints == ["main"]
+    semantics = _analyze(MAIN + guard)
+
+    assert semantics.entrypoints == ["main"]
+    assert [(s.name, s.is_entrypoint) for s in semantics.symbols if s.name == "main"] == [
+        ("main", True)
+    ]
+
+
+@pytest.mark.parametrize(
+    "non_guard",
+    [
+        "if (import.meta.mainly) main();\n",
+        "if (require.main === moduleName) main();\n",
+        "if (myrequire.main === module) main();\n",
+    ],
+)
+def test_similar_identifiers_are_not_treated_as_guards(non_guard: str) -> None:
+    semantics = _analyze(MAIN + non_guard)
+
+    assert semantics.entrypoints == []
+    assert [(s.name, s.is_entrypoint) for s in semantics.symbols if s.name == "main"] == [
+        ("main", False)
+    ]
 
 
 @pytest.mark.parametrize(
