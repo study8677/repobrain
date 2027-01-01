@@ -4,7 +4,6 @@ import subprocess
 from pathlib import Path
 
 import pytest
-
 from repobrain_engine.hub._constants import WORKSPACE_ROOT_MODULE_ID
 from repobrain_engine.hub.scanner import (
     ScanReport,

@@ -6,7 +6,6 @@ import types
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
 from repobrain_engine.hub import ask_pipeline as ask_mod
 from repobrain_engine.hub import refresh_pipeline as refresh_mod
 from repobrain_engine.hub.scanner import ScanReport

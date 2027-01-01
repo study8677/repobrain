@@ -14,10 +14,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
 from repobrain_engine.hub._utils import redact_secrets
 from repobrain_engine.hub.project_scope import resolve_scope
-
 
 MANIFEST = "package.json"
 RUNTIME = "dependencies"
@@ -50,7 +48,7 @@ def _read_manifest(member: Path) -> dict[str, Any]:
         raise ValueError(f"{MANIFEST} is larger than 1 MiB.")
     payload = json.loads(resolved.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
-        raise ValueError(f"{MANIFEST} must be a JSON object.")
+        raise ValueError(f"{MANIFEST} must be a JSON object.")  # noqa: TRY004 - malformed JSON content is a value error
     return payload
 
 

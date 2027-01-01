@@ -1,8 +1,9 @@
 import os
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Iterator, List, Literal, Optional
+from typing import Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, EnvSettingsSource, SettingsConfigDict
@@ -83,13 +84,13 @@ class MCPServerConfig(BaseSettings):
     transport: str = Field(
         default="stdio", description="Transport type: stdio, http, sse"
     )
-    command: Optional[str] = Field(
+    command: str | None = Field(
         default=None, description="Command to run for stdio transport"
     )
-    args: List[str] = Field(
+    args: list[str] = Field(
         default_factory=list, description="Arguments for the command"
     )
-    url: Optional[str] = Field(default=None, description="URL for http/sse transport")
+    url: str | None = Field(default=None, description="URL for http/sse transport")
     env: dict = Field(
         default_factory=dict, description="Environment variables for the server"
     )
@@ -289,7 +290,7 @@ class Settings(BaseSettings):
     def strip_provider_values(cls, value: str) -> str:
         return value.strip()
 
-    def model_post_init(self, __context) -> None:
+    def model_post_init(self, context: object, /) -> None:
         """Resolve endpoint-specific defaults after all settings sources have merged."""
         if "OPENAI_MODEL" not in self.model_fields_set or not self.OPENAI_MODEL:
             self.OPENAI_MODEL = (

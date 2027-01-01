@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
-from pathlib import Path
 import re
+from pathlib import Path
 
 import pytest
-
 from repobrain_engine.hub._utils import run_git
 from repobrain_engine.hub.context_relations import extract_relations
 from repobrain_engine.hub.project_scope import resolve_scope

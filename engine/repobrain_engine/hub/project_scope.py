@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import re
+from pathlib import Path
 
 from repobrain_engine.hub._utils import redact_secrets, run_git
-
 
 _ID = re.compile(r"[\w][\w.-]{0,127}")
 
@@ -50,7 +49,7 @@ def _members(manifest: Path, *, boundary: Path | None) -> dict[str, Path]:
         raise ValueError(f"Project manifest not found: {manifest}")
     payload = json.loads(manifest.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
-        raise ValueError("Project manifest must be a JSON object.")
+        raise ValueError("Project manifest must be a JSON object.")  # noqa: TRY004 - malformed JSON content is a value error
     if not isinstance(payload.get("project"), str) or not payload["project"].strip():
         raise ValueError("Project manifest requires a non-empty 'project' name.")
     entries = payload.get("members")
@@ -64,7 +63,7 @@ def _members(manifest: Path, *, boundary: Path | None) -> dict[str, Path]:
     for index, entry in enumerate(entries):
         member = f"members[{index}]"
         if not isinstance(entry, dict):
-            raise ValueError(
+            raise ValueError(  # noqa: TRY004 - malformed JSON content is a value error
                 f"{member}: Each project member must be an object with 'id' and 'root'."
             )
         key, location = entry.get("id"), entry.get("root")

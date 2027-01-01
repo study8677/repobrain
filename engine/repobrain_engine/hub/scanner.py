@@ -29,7 +29,13 @@ from repobrain_engine.hub._constants import (
     WORKSPACE_ROOT_MODULE_ID,
 )
 from repobrain_engine.hub._source_paths import is_test_directory, is_test_path
-from repobrain_engine.hub._utils import env_float, env_int, is_safe_path, run_git, scan_file_allowed
+from repobrain_engine.hub._utils import (
+    env_float,
+    env_int,
+    is_safe_path,
+    run_git,
+    scan_file_allowed,
+)
 
 # ---------------------------------------------------------------------------
 # Re-exports for backward compatibility
@@ -410,7 +416,7 @@ def _read_entry_points(root: Path, config_contents: dict[str, str]) -> dict[str,
             try:
                 data = tomllib.loads(pyproject_text)
                 scripts = data.get("project", {}).get("scripts", {})
-                for _cmd, ref in scripts.items():
+                for ref in scripts.values():
                     module_path = ref.split(":")[0].replace(".", "/")
                     mod = module_path + ".py"
                     candidates.append(mod)

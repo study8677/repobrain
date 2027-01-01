@@ -11,7 +11,6 @@ from types import ModuleType
 
 import pytest
 
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -401,6 +400,7 @@ def _run_manual_wrapper(
     result = subprocess.run(
         [bash, str(wrapper)],
         env={"PATH": str(bin_dir)},
+        check=False,
         capture_output=True,
         text=True,
         encoding="utf-8",

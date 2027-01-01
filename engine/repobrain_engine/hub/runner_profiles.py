@@ -27,9 +27,10 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Mapping
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from repobrain_engine.config import Settings
@@ -106,7 +107,7 @@ def _validate_value(profile_name: str, field: str, value: Any, source: Path) -> 
     return float(value)
 
 
-def load_runner_profiles(path: str | os.PathLike[str] | None = None) -> Dict[str, RunnerProfile]:
+def load_runner_profiles(path: str | os.PathLike[str] | None = None) -> dict[str, RunnerProfile]:
     """Load every named profile from the profile file.
 
     Args:
@@ -146,7 +147,7 @@ def load_runner_profiles(path: str | os.PathLike[str] | None = None) -> Dict[str
             f'{{"codex": {{"runner": "codex"}}}}.'
         )
 
-    profiles: Dict[str, RunnerProfile] = {}
+    profiles: dict[str, RunnerProfile] = {}
     allowed = ", ".join(sorted(PROFILE_FIELDS))
     for name, settings_map in raw.items():
         if not isinstance(settings_map, dict):
@@ -203,7 +204,7 @@ def get_profile(
     raise RunnerProfileError(f"No runner profiles defined in {source}.")
 
 
-def validate_profile_settings(profile: RunnerProfile, resolved: "Settings") -> None:
+def validate_profile_settings(profile: RunnerProfile, resolved: Settings) -> None:
     """Reject a selected profile that cannot answer through a host runner.
 
     A profile is an explicit request to answer with a named local runner. If the
@@ -260,8 +261,8 @@ def validate_profile_settings(profile: RunnerProfile, resolved: "Settings") -> N
 
 def settings_with_profile(
     profile: RunnerProfile,
-    base: "Settings | None" = None,
-) -> "Settings":
+    base: Settings | None = None,
+) -> Settings:
     """Return a copy of the current settings with the profile applied.
 
     The copy is request-local: the cached CLI settings are never mutated, so a

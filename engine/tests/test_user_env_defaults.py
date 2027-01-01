@@ -41,16 +41,11 @@ def test_read_user_env_defaults_honors_only_runner_keys(tmp_path: Path) -> None:
     home.mkdir()
     _write_user_defaults(
         home,
-        "\n".join(
-            [
-                "# personal defaults",
-                "OPENAI_API_KEY=sk-hush",
-                "RB_HOST_MODEL=some-model",
-                "RB_HOST_RUNNER=codex",
-                "RB_HOST_COMMAND='cli --prompt {prompt_file}'",
-            ]
-        )
-        + "\n",
+        "# personal defaults\n"
+        "OPENAI_API_KEY=sk-hush\n"
+        "RB_HOST_MODEL=some-model\n"
+        "RB_HOST_RUNNER=codex\n"
+        "RB_HOST_COMMAND='cli --prompt {prompt_file}'\n",
     )
     assert read_user_env_defaults(home) == {
         "RB_HOST_RUNNER": "codex",

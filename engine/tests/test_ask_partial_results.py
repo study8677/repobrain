@@ -7,9 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
 from repobrain_engine.hub import ask_pipeline as ask_mod
-
 
 AUTH_ANSWER = "Authentication checks the token in `auth.py:1-4`."
 API_ANSWER = "The API calls authenticate() in `api.py:8-12`."

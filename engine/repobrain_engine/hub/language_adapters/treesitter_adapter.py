@@ -500,11 +500,8 @@ class TreeSitterLanguageAdapter:
                     normalized.append("::".join(parts[:-1]))
                     if parts[0] in {"crate", "super", "self"} and len(parts) >= 3:
                         normalized.append("::".join(parts[1:-1]))
-            elif ts_lang in {"c", "cpp"} and "/" not in imp and parent != Path("."):
+            elif ts_lang in {"c", "cpp"} and "/" not in imp and parent != Path(".") or ts_lang == "ruby" and not imp.startswith("/") and parent != Path("."):
                 normalized.append((parent / imp).as_posix())
-            elif ts_lang == "ruby" and not imp.startswith("/"):
-                if parent != Path("."):
-                    normalized.append((parent / imp).as_posix())
         return normalized
 
     @staticmethod

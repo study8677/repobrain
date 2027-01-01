@@ -4,13 +4,11 @@ import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
-
 from repobrain_engine.hub import living_knowledge as lk
 from repobrain_engine.hub.pitfalls import diagnostics, files, similarity, store
 from repobrain_engine.hub.storage import atomic_write_text
 
-
-REPORT = dict(title="Avoid shell", symptom="Breaks quoting", prevention_rule="Use subprocess")
+REPORT = {"title": "Avoid shell", "symptom": "Breaks quoting", "prevention_rule": "Use subprocess"}
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 
@@ -115,7 +113,7 @@ def test_health_categories_and_legacy_alignment(tmp_path):
     (tmp_path / "pay.py").unlink()
     report = lk.diagnose_living_knowledge(tmp_path, now=NOW + timedelta(days=90))
     assert report["status"] == "warning"
-    assert report["freshness"] == dict(active=1, advisory_reminder=1, expired=1, needs_review=1)
+    assert report["freshness"] == {"active": 1, "advisory_reminder": 1, "expired": 1, "needs_review": 1}
     assert len(report["low_confidence"]) == len(report["decayed"]) == 4
     assert report["near_duplicates"][0]["ids"] == ["one", "two"]
     assert report["legacy"]["matched"] == 1 and report["legacy"]["rules_present"]
@@ -209,6 +207,7 @@ def test_diagnostics_limit_errors_pairs_and_duplicates(tmp_path, monkeypatch):
 @pytest.mark.parametrize("secret", ["sk-live1234567890", "AIza1234567890", "current-token-value"])
 def test_secret_ids_and_manually_authored_metadata(tmp_path, monkeypatch, secret):
     from types import SimpleNamespace
+
     from repobrain_engine.hub.context_evidence import EvidenceSet
     from repobrain_engine.hub.context_knowledge import collect_living_knowledge
 

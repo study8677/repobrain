@@ -41,7 +41,7 @@ def _env_file_limit(name: str, default: int | None) -> int | None:
     return value
 
 
-def build_knowledge_graph(root: Path, report: "ScanReport") -> dict[str, object]:
+def build_knowledge_graph(root: Path, report: ScanReport) -> dict[str, object]:
     """Build a project knowledge graph from scan metadata and shared semantics.
 
     Args:
@@ -145,7 +145,7 @@ def build_knowledge_graph(root: Path, report: "ScanReport") -> dict[str, object]
 
 def _extract_semantic_edges(
     root: Path,
-    report: "ScanReport",
+    report: ScanReport,
     existing_file_ids: set[str],
 ) -> dict[str, object]:
     """Extract adapter-driven semantic nodes and edges for source files.
@@ -310,7 +310,7 @@ def _ensure_symbol_node(
     nodes: list[dict[str, object]],
     seen_symbols: set[str],
     rel_path: str,
-    symbol: "SymbolDef",
+    symbol: SymbolDef,
 ) -> str:
     """Create a symbol node once and return its identifier."""
     symbol_label = symbol.qualified_name or symbol.name

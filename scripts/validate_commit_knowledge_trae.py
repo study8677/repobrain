@@ -8,11 +8,9 @@ expected answers and never fabricates model responses or knowledge documents.
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import shlex
 import shutil
@@ -21,6 +19,8 @@ import sys
 import tempfile
 import time
 import uuid
+from datetime import datetime, timezone
+from pathlib import Path
 
 
 def write_json(path, value):
@@ -63,7 +63,7 @@ def wrapper(args):
     start = time.monotonic()
     try:
         with (root / "events.jsonl").open("w") as events, (root / "stderr.txt").open("w") as errors:
-            result = subprocess.run(command, input=prompt, text=True, stdout=events, stderr=errors, timeout=240)
+            result = subprocess.run(command, check=False, input=prompt, encoding="utf-8", errors="replace", stdout=events, stderr=errors, timeout=240)
         if args.output_file.is_file():
             answer = args.output_file.read_bytes()
             (root / "answer.txt").write_bytes(answer)
@@ -71,7 +71,7 @@ def wrapper(args):
         record["returncode"] = result.returncode
         sys.stdout.write((root / "events.jsonl").read_text())
         sys.stderr.write((root / "stderr.txt").read_text())
-    except subprocess.TimeoutExpired as exc:
+    except subprocess.TimeoutExpired:
         record.update(returncode=124, error="Trae exceeded 240 seconds")
         # The stream files already contain the partial Trae output.
     finally:
@@ -126,7 +126,7 @@ class Acceptance:
         write_json(self.evidence / "report.json", self.report)
 
     def git(self, *args):
-        return subprocess.check_output(["git", *args], cwd=self.workspace, text=True).strip()
+        return subprocess.check_output(["git", *args], cwd=self.workspace, encoding="utf-8", errors="replace").strip()
 
     def commit(self, message):
         self.git("add", "checkout", ".gitignore")
@@ -162,9 +162,9 @@ class Acceptance:
             command += [question, "--json"]
         command += ["--workspace", str(self.workspace)]
         started = time.monotonic()
-        result = subprocess.run(command, cwd=self.workspace,
+        result = subprocess.run(command, check=False, cwd=self.workspace,
                                 env=dict(self.env, RB_TRAE_ACCEPTANCE_PHASE=phase),
-                                text=True, capture_output=True, timeout=900)
+                                encoding="utf-8", errors="replace", capture_output=True, timeout=900)
         (self.evidence / f"{phase}.stdout.txt").write_text(result.stdout)
         (self.evidence / f"{phase}.stderr.txt").write_text(result.stderr)
         calls = self.calls(phase)
@@ -190,7 +190,7 @@ class Acceptance:
     def check_answer(self, phase, payload, expected, required_sources):
         answer = payload["answer"]
         parsed = {}
-        for field, wanted in expected.items():
+        for field in expected:
             match = re.search(rf"\b{field}\s*[:=：]\s*[`\"']?([A-Za-z0-9_-]+)", answer)
             parsed[field] = match.group(1) if match else None
         self.check(f"{phase}: actual answer values", parsed == {k: str(v) for k, v in expected.items()},
@@ -337,7 +337,7 @@ def audit_evidence(evidence):
             valid = bool(citations)
             for name, start, end in citations:
                 source = subprocess.run(["git", "show", f"{code_commit}:{name}"], cwd=workspace,
-                                        capture_output=True, text=True, check=False)
+                                        capture_output=True, encoding="utf-8", errors="replace", check=False)
                 valid = valid and source.returncode == 0 and 1 <= int(start) <= int(end or start) <= len(source.stdout.splitlines())
             checks.append({"name": f"{phase}: full citation ranges match tested source commit", "passed": valid})
             if phase == "08-ask-dirty":

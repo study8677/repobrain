@@ -17,7 +17,6 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-
 ClaimImportance = Literal["high", "medium", "low"]
 RefreshState = Literal["success", "partial", "failed", "skipped", "unresolved"]
 VerificationState = Literal["verified", "partially_verified", "unverified"]

@@ -2,7 +2,6 @@
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 
 import pytest
-
 from repobrain_engine.hub import module_grouping
 from repobrain_engine.hub._constants import WORKSPACE_ROOT_MODULE_ID
 from repobrain_engine.hub.fact_extraction import fact_prompt
@@ -364,7 +363,11 @@ def test_classify_file_matches_test_directory_components(
 def test_dedupe_group_names_monotonic_suffix_and_collisions() -> None:
     """PR #486: duplicate group renaming should resume numeric suffixes and honor reserved names."""
     from repobrain_engine.hub.generation_snapshot import check_group_paths
-    from repobrain_engine.hub.module_grouping import FileGroup, SourceFile, _dedupe_group_names
+    from repobrain_engine.hub.module_grouping import (
+        FileGroup,
+        SourceFile,
+        _dedupe_group_names,
+    )
 
     def _grp(name: str, rel_path: str | None = None) -> FileGroup:
         g = FileGroup(name=name, files=[])

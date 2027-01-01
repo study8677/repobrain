@@ -7,12 +7,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
 from repobrain_engine.config import use_workspace_settings
 from repobrain_engine.hub.context_evidence import EvidenceSet
 from repobrain_engine.hub.context_knowledge import _python_test_calls
 from repobrain_engine.hub.context_packing import MAX_BUDGET
-from repobrain_engine.hub.context_pipeline import query_context, _size
+from repobrain_engine.hub.context_pipeline import _size, query_context
 from repobrain_engine.hub.context_response import Page, pack_task
 from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
 from repobrain_engine.hub.storage import (
@@ -22,21 +21,20 @@ from repobrain_engine.hub.storage import (
     read_current_pointer,
 )
 
-
 QUESTION = "退款通过后谁负责入账？"
 
 
 def _claim(file, symbol, start, end, quote, statement, terms, kind="contract"):
-    return dict(
-        file=file,
-        symbol=symbol,
-        start_line=start,
-        end_line=end,
-        quote=quote,
-        statement=statement,
-        kind=kind,
-        terms=terms,
-    )
+    return {
+        "file": file,
+        "symbol": symbol,
+        "start_line": start,
+        "end_line": end,
+        "quote": quote,
+        "statement": statement,
+        "kind": kind,
+        "terms": terms,
+    }
 
 
 async def _build(root, claims, monkeypatch):

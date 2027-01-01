@@ -24,7 +24,6 @@ from ._utils import redact_secrets as _redact_secrets
 from .ask_result import AnswerResult as HostRunnerAnswer
 from .storage import atomic_write_json, atomic_write_text
 
-
 DEFAULT_HOST_TIMEOUT_SECONDS = 600.0
 DEFAULT_HOST_MAX_CONTEXT_CHARS = 60000
 
@@ -860,11 +859,11 @@ class HostRunnerModel:
 
     def get_retry_advice(self, request):
         """No provider-specific retry guidance for a local CLI."""
-        return None
+        return
 
     async def _cleanup_on_run_end(self, owner) -> None:
         """No run-scoped resources to release for a subprocess-backed model."""
-        return None
+        return
 
 
 def _compose_model_prompt(system_instructions, input) -> str:

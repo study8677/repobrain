@@ -2,7 +2,6 @@
 
 import pytest
 from pydantic import ValidationError
-
 from repobrain_engine.config import OPENAI_URL, Settings, use_request_settings
 from repobrain_engine.hub.agents import build_refresh_swarm, create_model
 from repobrain_engine.hub.storage import atomic_write_text

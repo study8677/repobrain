@@ -18,7 +18,6 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
 HOOK = ROOT / "hooks" / "install_engine.py"
 REQUIRED_COMMANDS = ("rb", "rb-ask", "rb-context", "rb-refresh", "rb-mcp")

@@ -10,15 +10,18 @@ from repobrain_engine.hub.language_adapters.base import (
     SignatureSummary,
     SymbolDef,
 )
-from repobrain_engine.hub.language_adapters.generic_adapter import GenericLanguageAdapter
+from repobrain_engine.hub.language_adapters.generic_adapter import (
+    GenericLanguageAdapter,
+)
 from repobrain_engine.hub.language_adapters.go_adapter import GoLanguageAdapter
 from repobrain_engine.hub.language_adapters.python_adapter import PythonLanguageAdapter
 from repobrain_engine.hub.language_adapters.treesitter_adapter import (
     TreeSitterLanguageAdapter,
     is_treesitter_available,
 )
-from repobrain_engine.hub.language_adapters.typescript_adapter import TypeScriptLanguageAdapter
-
+from repobrain_engine.hub.language_adapters.typescript_adapter import (
+    TypeScriptLanguageAdapter,
+)
 
 _GENERIC_ADAPTER = GenericLanguageAdapter()
 _ADAPTERS: tuple[LanguageAdapter, ...] = (

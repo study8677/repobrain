@@ -19,14 +19,13 @@ import inspect
 import json
 import os
 import re
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
 from uuid import uuid4
 
 from repobrain_engine.hub._utils import env_int, redact_secrets
 from repobrain_engine.hub.storage import knowledge_root
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -398,7 +397,7 @@ def wrap_retrieval_tools(workspace: Path, tools: dict[str, Callable]) -> dict[st
             raw_input_dict = {k: jsonable(v) for k, v in bound.arguments.items()}
             try:
                 result = __fn(*args, **kwargs)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 record_retrieval_graph(workspace, __tool_name, raw_input_dict, f"ERROR: {exc}")
                 raise
 

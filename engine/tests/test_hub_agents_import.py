@@ -2,35 +2,42 @@
 import sys
 import types
 from pathlib import Path
+from typing import ClassVar
+from unittest.mock import patch
 
 import pytest
-from unittest.mock import patch
 
 
 def test_build_refresh_swarm_import_error():
     """build_refresh_swarm raises ImportError with helpful message when agents SDK missing."""
     from repobrain_engine.hub.agents import build_refresh_swarm
 
-    with patch.dict(sys.modules, {"agents": None}):
-        with pytest.raises(ImportError, match="OpenAI Agent SDK not found"):
-            build_refresh_swarm("test-model")
+    with (
+        patch.dict(sys.modules, {"agents": None}),
+        pytest.raises(ImportError, match="OpenAI Agent SDK not found"),
+    ):
+        build_refresh_swarm("test-model")
 
 
 def test_build_ask_swarm_import_error():
     """build_ask_swarm raises ImportError with helpful message when agents SDK missing."""
     from repobrain_engine.hub.agents import build_ask_swarm
 
-    with patch.dict(sys.modules, {"agents": None}):
-        with pytest.raises(ImportError, match="OpenAI Agent SDK not found"):
-            build_ask_swarm("test-model")
+    with (
+        patch.dict(sys.modules, {"agents": None}),
+        pytest.raises(ImportError, match="OpenAI Agent SDK not found"),
+    ):
+        build_ask_swarm("test-model")
 
 
 def test_required_tools_cannot_silently_disappear():
     from repobrain_engine.hub.agents import _wrap_tools
 
-    with patch.dict(sys.modules, {"agents": None}):
-        with pytest.raises(ImportError, match="Agent SDK"):
-            _wrap_tools({"inspect": lambda: None})
+    with (
+        patch.dict(sys.modules, {"agents": None}),
+        pytest.raises(ImportError, match="Agent SDK"),
+    ):
+        _wrap_tools({"inspect": lambda: None})
 
 
 def test_direct_reviewer_sanitizes_inventoried_knowledge_and_rejects_damaged_notes(tmp_path):
@@ -62,7 +69,7 @@ def test_reasoning_effort_is_passed_through_model_settings_extra_body(
             self.extra_body = extra_body
 
     class Agent:
-        instances: list["Agent"] = []
+        instances: ClassVar[list["Agent"]] = []
 
         def __init__(
             self,

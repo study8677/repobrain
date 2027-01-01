@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 
 import pytest
-
 from repobrain_engine.hub.context_packing import _pack, _size
 from repobrain_engine.hub.context_pipeline import query_context
 from repobrain_engine.hub.living_knowledge import (
@@ -59,8 +58,8 @@ def test_workspace_without_living_knowledge_has_zero_payload_or_budget_shift(bil
         assert not (billing_repo / ".repobrain").exists()
 
     # Direct packer exact-budget contract remains unchanged when living_knowledge is absent.
-    row = dict(text="x" * 402)
-    packed = _pack(dict(matches=1), [row], [], [], 512)
+    row = {"text": "x" * 402}
+    packed = _pack({"matches": 1}, [row], [], [], 512)
     assert "living_knowledge" not in packed
     assert (packed["evidence"], packed["omitted"], _size(packed)) == ([row], 0, 512)
 

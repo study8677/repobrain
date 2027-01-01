@@ -6,7 +6,6 @@ import subprocess
 from pathlib import Path
 
 import pytest
-
 from repobrain_engine.config import reset_settings
 from repobrain_engine.hub import ask_pipeline as ask_mod
 from repobrain_engine.hub import refresh_pipeline as refresh_mod
@@ -14,7 +13,10 @@ from repobrain_engine.hub.contracts import ImpactPlan, RefreshStatus
 from repobrain_engine.hub.incremental import build_workspace_snapshot
 from repobrain_engine.hub.refresh_lifecycle import generation_config, save_recovery
 from repobrain_engine.hub.storage import (
-    atomic_write_json, atomic_write_text, create_generation, knowledge_root,
+    atomic_write_json,
+    atomic_write_text,
+    create_generation,
+    knowledge_root,
     read_current_pointer,
 )
 from repobrain_engine.hub.versions import find_exact_generation, select_refresh_baseline
@@ -516,6 +518,7 @@ async def test_ancestor_ask_ignores_sibling_and_supplies_committed_diff(
 @pytest.mark.asyncio
 async def test_api_answer_agents_receive_live_context(project, full_worker, monkeypatch):
     from types import SimpleNamespace
+
     import agents
 
     await refresh_mod.refresh_pipeline(project)

@@ -43,8 +43,8 @@ def test_project_and_checkout_knowledge_preserve_confidence_and_provenance(tmp_p
     result = collect_living_knowledge(
         {"api": repo}, task="Review ./src/pay/refund.py", anchors=["../outside", "src"],
         terms=[], selected={("api", "src/pay/__init__.py")}, project_root=tmp_path,
-        result=EvidenceSet(items=[dict(repo="api", path="src/pay/refund.py", symbol="charge")],
-                           claims=[dict(index=0, symbol="do_charge")], tail=[(repo, "a.py", 1)]),
+        result=EvidenceSet(items=[{"repo": "api", "path": "src/pay/refund.py", "symbol": "charge"}],
+                           claims=[{"index": 0, "symbol": "do_charge"}], tail=[(repo, "a.py", 1)]),
         discovered_symbols={"api": ["", "do_charge"]},
     )
     decision, = result["decisions"]
@@ -59,7 +59,10 @@ def test_context_retains_review_evidence_and_pitfall_scope(tmp_path):
     from types import SimpleNamespace
 
     from repobrain_engine.hub.context_evidence import EvidenceSet
-    from repobrain_engine.hub.context_knowledge import collect_living_knowledge, living_knowledge_fingerprint_parts
+    from repobrain_engine.hub.context_knowledge import (
+        collect_living_knowledge,
+        living_knowledge_fingerprint_parts,
+    )
     from repobrain_engine.hub.living_knowledge import record_decision, record_pitfall
     from repobrain_engine.hub.storage import atomic_write_text
 

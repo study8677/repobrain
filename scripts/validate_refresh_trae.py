@@ -11,13 +11,10 @@ Fixtures and fault controls are separate, so injection cannot dirty Git state.
 from __future__ import annotations
 
 import argparse
-from collections import Counter
-from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import shlex
 import shutil
@@ -26,6 +23,9 @@ import sys
 import tempfile
 import time
 import uuid
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
 
 
 def read_json(path: Path):
@@ -113,7 +113,7 @@ def wrapper_main(argv: list[str]) -> int:
     record.update(trae_invoked=True, command=command)
     start = time.monotonic()
     try:
-        completed = subprocess.run(command, input=instruction + prompt, text=True,
+        completed = subprocess.run(command, check=False, input=instruction + prompt, encoding="utf-8", errors="replace",
                                    capture_output=True, timeout=args.timeout)
         record["returncode"] = completed.returncode
         prefix.with_suffix(".stdout.txt").write_text(completed.stdout, encoding="utf-8")
@@ -177,7 +177,7 @@ class AcceptanceRun:
         self.env["RB_HOST_COMMAND"] = shlex.join(wrapper)
 
     def git(self, workspace: Path, *argv: str) -> str:
-        result = subprocess.run(["git", "-C", str(workspace), *argv], text=True, capture_output=True, check=True)
+        result = subprocess.run(["git", "-C", str(workspace), *argv], encoding="utf-8", errors="replace", capture_output=True, check=True)
         return result.stdout.strip()
 
     def commit(self, workspace: Path, message: str) -> str:
@@ -214,7 +214,7 @@ class AcceptanceRun:
             command.append("--full")
         started = time.monotonic()
         environment = dict(self.env, WORKSPACE_PATH=str(workspace), RB_VALIDATION_PHASE=phase)
-        completed = subprocess.run(command, cwd=workspace, env=environment, text=True,
+        completed = subprocess.run(command, check=False, cwd=workspace, env=environment, encoding="utf-8", errors="replace",
                                    capture_output=True, timeout=self.args.timeout)
         stdout, stderr = self.evidence / f"{phase}.stdout.txt", self.evidence / f"{phase}.stderr.txt"
         stdout.write_text(completed.stdout, encoding="utf-8")
@@ -340,7 +340,7 @@ def main() -> int:
     run = AcceptanceRun(args)
     try:
         run.execute()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - save the final report for any failed validation
         run.report.update(error=f"{type(exc).__name__}: {exc}", finished_at=datetime.now(timezone.utc).isoformat())
         run.save()
         print(json.dumps(run.report, ensure_ascii=False, indent=2))

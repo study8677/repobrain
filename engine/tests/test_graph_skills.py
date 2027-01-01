@@ -1,7 +1,7 @@
 """Tests for graph-retrieval and knowledge-layer skills."""
 
-from importlib.util import module_from_spec, spec_from_file_location
 import json
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import ModuleType
 
@@ -36,24 +36,14 @@ def test_query_graph_returns_relevant_subgraph(
     graph_dir.mkdir(parents=True)
 
     (graph_dir / "nodes.jsonl").write_text(
-        "\n".join(
-            [
-                '{"schema":"repobrain-graph-node-v1","retrieval_id":"r1","tool_name":"search_code","node":{"id":"function:login","type":"function","label":"login"}}',
-                '{"schema":"repobrain-graph-node-v1","retrieval_id":"r1","tool_name":"search_code","node":{"id":"module:auth","type":"module","label":"auth module"}}',
-                '{"schema":"repobrain-graph-node-v1","retrieval_id":"r1","tool_name":"search_code","node":{"id":"service:session","type":"service","label":"session manager"}}',
-            ]
-        )
-        + "\n",
+        '{"schema":"repobrain-graph-node-v1","retrieval_id":"r1","tool_name":"search_code","node":{"id":"function:login","type":"function","label":"login"}}\n'
+        '{"schema":"repobrain-graph-node-v1","retrieval_id":"r1","tool_name":"search_code","node":{"id":"module:auth","type":"module","label":"auth module"}}\n'
+        '{"schema":"repobrain-graph-node-v1","retrieval_id":"r1","tool_name":"search_code","node":{"id":"service:session","type":"service","label":"session manager"}}\n',
         encoding="utf-8",
     )
     (graph_dir / "edges.jsonl").write_text(
-        "\n".join(
-            [
-                '{"schema":"repobrain-graph-edge-v1","retrieval_id":"r1","tool_name":"search_code","edge":{"from":"function:login","to":"module:auth","type":"defined_in"}}',
-                '{"schema":"repobrain-graph-edge-v1","retrieval_id":"r1","tool_name":"search_code","edge":{"from":"function:login","to":"service:session","type":"calls"}}',
-            ]
-        )
-        + "\n",
+        '{"schema":"repobrain-graph-edge-v1","retrieval_id":"r1","tool_name":"search_code","edge":{"from":"function:login","to":"module:auth","type":"defined_in"}}\n'
+        '{"schema":"repobrain-graph-edge-v1","retrieval_id":"r1","tool_name":"search_code","edge":{"from":"function:login","to":"service:session","type":"calls"}}\n',
         encoding="utf-8",
     )
 
@@ -230,7 +220,7 @@ def test_refresh_filesystem_does_not_claim_failed_work_completed(tmp_path, monke
     module = _load_skill_tools_module('knowledge-layer')
     monkeypatch.setenv('WORKSPACE_PATH', str(tmp_path))
     for state in ('partial', 'unresolved', 'failed'):
-        async def fake_refresh(workspace, *, full=False):
+        async def fake_refresh(workspace, *, full=False, state=state):
             return RefreshStatus(refresh_run_id='test-run', overall_status=state, mode='incremental', resumed=False)
         monkeypatch.setattr(pipeline, 'refresh_pipeline', fake_refresh)
         result = module.refresh_filesystem(workspace=str(tmp_path))

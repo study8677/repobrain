@@ -1,4 +1,5 @@
 """Tests for hub._merkle content-hash change detection."""
+import json
 from pathlib import Path
 
 from repobrain_engine.hub._merkle import (
@@ -10,7 +11,6 @@ from repobrain_engine.hub._merkle import (
     load_snapshot,
     save_snapshot,
 )
-
 
 # --- hashing primitives ---------------------------------------------------
 
@@ -98,7 +98,7 @@ def test_load_snapshot_bad_json_returns_none(tmp_path: Path) -> None:
 def test_load_snapshot_version_mismatch_returns_none(tmp_path: Path) -> None:
     stale = tmp_path / "merkle.json"
     stale.write_text(
-        '{"version": %d, "root": "r", "modules": {}}' % (SNAPSHOT_VERSION + 1),
+        json.dumps({"version": SNAPSHOT_VERSION + 1, "root": "r", "modules": {}}),
         encoding="utf-8",
     )
     assert load_snapshot(stale) is None

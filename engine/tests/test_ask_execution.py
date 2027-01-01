@@ -9,7 +9,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-
 from repobrain_engine.hub import ask_pipeline as ask
 from repobrain_engine.hub.host_runner import _build_text_output_item
 
@@ -119,7 +118,10 @@ async def test_empty_final_output_is_a_failure(monkeypatch, output):
 
 
 def test_malformed_host_response_redacted_before_clipping(monkeypatch):
-    from repobrain_engine.hub.host_runner import HostRunnerError, parse_host_runner_answer
+    from repobrain_engine.hub.host_runner import (
+        HostRunnerError,
+        parse_host_runner_answer,
+    )
 
     marker = "synthetic-host-preview"
     monkeypatch.setenv("RB_HOST_SECRET", marker)
@@ -129,7 +131,10 @@ def test_malformed_host_response_redacted_before_clipping(monkeypatch):
 
 
 def test_non_text_host_answer_is_a_failure():
-    from repobrain_engine.hub.host_runner import HostRunnerError, parse_host_runner_answer
+    from repobrain_engine.hub.host_runner import (
+        HostRunnerError,
+        parse_host_runner_answer,
+    )
 
     with pytest.raises(HostRunnerError, match="non-empty answer"):
         parse_host_runner_answer('{"answer":{"unexpected":"value"}}')

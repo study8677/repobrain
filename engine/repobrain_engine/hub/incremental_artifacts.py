@@ -4,8 +4,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Iterable, Mapping
 
 from repobrain_engine.hub.storage import (
     atomic_write_json,
@@ -86,12 +86,15 @@ async def execute_affected_groups(
             out_path = root / entry["artifact_path"]
             if not out_path.resolve().is_relative_to(root.resolve() / "agents"):
                 raise IncrementalExecutionError(f"Invalid group artifact path for {group_id}.")
-            if isinstance(previous, dict) and previous.get("state") == "success":
-                if validate_group_document(out_path):
-                    saved = out_path.read_text(encoding="utf-8")
-                    if hashlib.sha256(saved.encode()).hexdigest() == previous.get("digest"):
-                        status.groups[group_id] = "success"
-                        return
+            if (
+                isinstance(previous, dict)
+                and previous.get("state") == "success"
+                and validate_group_document(out_path)
+            ):
+                saved = out_path.read_text(encoding="utf-8")
+                if hashlib.sha256(saved.encode()).hexdigest() == previous.get("digest"):
+                    status.groups[group_id] = "success"
+                    return
             if group_id not in entries:
                 raise IncrementalExecutionError(f"Affected group is not executable at target HEAD: {group_id}")
             module, group, agent = entries[group_id]

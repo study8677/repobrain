@@ -1,1 +1,1 @@
-"""graph-retrieval skill package."""
+"""graph-retrieval skill package."""  # noqa: N999 - the package directory matches the skill slug

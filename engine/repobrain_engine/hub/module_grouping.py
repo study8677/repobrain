@@ -224,10 +224,7 @@ def _is_artifact(fpath: Path) -> bool:
             return True
 
     # Heuristic: vendor bundles
-    if "vendor" in fname and fpath.suffix in {".js", ".css"}:
-        return True
-
-    return False
+    return "vendor" in fname and fpath.suffix in {".js", ".css"}
 
 
 def _classify_file(

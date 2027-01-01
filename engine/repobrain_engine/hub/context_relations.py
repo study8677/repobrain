@@ -3,8 +3,14 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
 
-from .context_extraction import EVENT_SCOPE_FIELDS
-from .context_extraction import extract_relations as extract_relations
+from .context_extraction import EVENT_SCOPE_FIELDS, extract_relations
+
+__all__ = [
+    "extract_relations",
+    "impact_relations",
+    "link_relations",
+    "scoped_links",
+]
 
 
 def _group_key(row: dict) -> tuple[str, str]:
@@ -53,14 +59,14 @@ def _link(records: list[dict], i: int, j: int, count: int) -> dict:
         }[kind]
     if target.get("declaration"):
         reason += " (declaration only)"
-    return dict(
-        source=i,
-        target=j,
-        kind=kind,
-        key=target["key"],
-        confidence=confidence,
-        reason=reason,
-    )
+    return {
+        "source": i,
+        "target": j,
+        "kind": kind,
+        "key": target["key"],
+        "confidence": confidence,
+        "reason": reason,
+    }
 
 
 def scoped_links(
@@ -189,13 +195,13 @@ def impact_relations(
                 if peer != i and peer not in initial and confidence == "matched":
                     confidence = "candidate"
                 results.append(
-                    dict(
-                        index=dst,
-                        hops=hops + 1,
-                        via=peer,
-                        confidence=confidence,
-                        reason=edge["reason"],
-                    )
+                    {
+                        "index": dst,
+                        "hops": hops + 1,
+                        "via": peer,
+                        "confidence": confidence,
+                        "reason": edge["reason"],
+                    }
                 )
                 if dst not in scheduled:
                     scheduled.add(dst)

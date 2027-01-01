@@ -478,7 +478,7 @@ Input Schema:
             if context is not None:
                 try:
                     await context.__aexit__(None, None, None)
-                except BaseException as exc:
+                except BaseException as exc:  # noqa: BLE001 - finish cleanup before re-raising cancellation
                     errors.append(exc)
 
         if errors:

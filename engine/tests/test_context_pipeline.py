@@ -7,16 +7,21 @@ import sys
 from pathlib import Path
 
 import pytest
-
 from repobrain_engine import _cli_entry
 from repobrain_engine.hub import context_index
 from repobrain_engine.hub._utils import run_git
-from repobrain_engine.hub.context_pipeline import _literal_hits, _normalized_file_path, _pack, _size, query_context
-from repobrain_engine.hub.project_scope import resolve_scope
+from repobrain_engine.hub.context_pipeline import (
+    _literal_hits,
+    _normalized_file_path,
+    _pack,
+    _size,
+    query_context,
+)
 from repobrain_engine.hub.project_pipeline import (
     project_status,
     refresh_project,
 )
+from repobrain_engine.hub.project_scope import resolve_scope
 from repobrain_engine.hub.storage import (
     atomic_write_json,
     atomic_write_text,
@@ -64,7 +69,7 @@ def shop(tmp_path, commit_workspace):
         commit_workspace(tmp_path / name)
     atomic_write_json(
         tmp_path / ".repobrain/project.json",
-        dict(project="shop", members=[dict(id=n, root=n) for n in members]),
+        {"project": "shop", "members": [{"id": n, "root": n} for n in members]},
     )
     return tmp_path
 
@@ -300,14 +305,14 @@ def test_budget_counts_whole_rows_and_preserves_endpoint_indices(shop):
 
 
 def test_budget_remaps_links_and_impact_after_oversized_first_row():
-    items = [dict(text="x" * 1000), dict(text="A"), dict(text="B")]
-    links = [dict(source=0, target=1), dict(source=1, target=2)]
-    impact = [dict(via=2, index=0), dict(via=2, index=1)]
-    doc = _pack(dict(matches=3), items, links, impact, 300)
+    items = [{"text": "x" * 1000}, {"text": "A"}, {"text": "B"}]
+    links = [{"source": 0, "target": 1}, {"source": 1, "target": 2}]
+    impact = [{"via": 2, "index": 0}, {"via": 2, "index": 1}]
+    doc = _pack({"matches": 3}, items, links, impact, 300)
 
     assert doc["evidence"] == items[1:]
-    assert doc["links"] == [dict(source=0, target=1)]
-    assert doc["impact"] == [dict(via=1, index=0)]
+    assert doc["links"] == [{"source": 0, "target": 1}]
+    assert doc["impact"] == [{"via": 1, "index": 0}]
     assert (doc["omitted"], doc["omitted_links"], doc["omitted_impact"]) == (1, 1, 1)
     for field, keys, expected in (
         ("links", ("source", "target"), ["A", "B"]),
@@ -315,14 +320,16 @@ def test_budget_remaps_links_and_impact_after_oversized_first_row():
     ):
         row, = doc[field]
         assert [doc["evidence"][row[key]]["text"] for key in keys] == expected
-    assert len(json.dumps(doc, ensure_ascii=False, separators=(",", ":"))) == 166 <= 300
+    size = len(json.dumps(doc, ensure_ascii=False, separators=(",", ":")))
+    assert size == 166
+    assert size <= 300
 
 
 def test_budget_keeps_first_evidence_row_that_fits_exactly():
-    row = dict(text="x" * 402)
-    doc = _pack(dict(matches=1), [row], [], [], 512)
+    row = {"text": "x" * 402}
+    doc = _pack({"matches": 1}, [row], [], [], 512)
     assert (doc["evidence"], doc["omitted"], _size(doc)) == ([row], 0, 512)
-    doc = _pack(dict(matches=1), [row], [], [], 511)
+    doc = _pack({"matches": 1}, [row], [], [], 511)
     assert (doc["evidence"], doc["omitted"]) == ([], 1)
     assert _size(doc) <= 511
 
@@ -332,12 +339,12 @@ def test_budget_keeps_first_evidence_row_that_fits_exactly():
 )
 def test_budget_keeps_first_relation_that_fits_exactly(field, keys):
     # The first row never fits, so the relation has to be remapped from 1, 2 to 0, 1.
-    items = [dict(text="x" * 1000), dict(text="A"), dict(text="B")]
-    rows = dict(links=[], impact=[])
+    items = [{"text": "x" * 1000}, {"text": "A"}, {"text": "B"}]
+    rows = {"links": [], "impact": []}
     rows[field] = [dict(zip(keys, (1, 2)))]
 
     def pack(budget):
-        return _pack(dict(matches=3), items, rows["links"], rows["impact"], budget)
+        return _pack({"matches": 3}, items, rows["links"], rows["impact"], budget)
 
     full = pack(900)
     assert full["evidence"] == items[1:]
@@ -1010,7 +1017,7 @@ def _book_workspace(tmp_path, commit_workspace, ui_source, extra=None):
         commit_workspace(tmp_path / name)
     atomic_write_json(
         tmp_path / ".repobrain/project.json",
-        dict(project="books", members=[dict(id=n, root=n) for n in ("ui", "api")]),
+        {"project": "books", "members": [{"id": n, "root": n} for n in ("ui", "api")]},
     )
     return query_context(tmp_path, anchors=["/v1/books"], impact=True)
 
@@ -1090,7 +1097,7 @@ def test_evidence_handoff_requires_a_fresh_local_reference(tmp_path, commit_work
     for name, checkout in (("sender", original), ("receiver", recipient)):
         atomic_write_json(
             tmp_path / (name + ".json"),
-            dict(project="shop", members=[dict(id="web", root=checkout.name)]),
+            {"project": "shop", "members": [{"id": "web", "root": checkout.name}]},
         )
     sender = str(tmp_path / "sender.json")
     receiver = str(tmp_path / "receiver.json")
@@ -1149,7 +1156,7 @@ def test_npm_manifest_consumers_respect_exact_names_and_project_scope(
         commit_workspace(tmp_path / repo)
     atomic_write_json(
         tmp_path / ".repobrain/project.json",
-        dict(project="shop", members=[dict(id=n, root=n) for n in manifests]),
+        {"project": "shop", "members": [{"id": n, "root": n} for n in manifests]},
     )
 
     result = _manifest_consumers(tmp_path, package)
@@ -1186,8 +1193,8 @@ def test_npm_manifest_consumers_respect_exact_names_and_project_scope(
 
 def _compact_status(rows):
     """Opt-in test prototype: retain IDs, revisions and non-default states."""
-    defaults = dict(state="source_only", knowledge_head=None, dirty=False,
-                    scan_only=False, skipped=0)
+    defaults = {"state": "source_only", "knowledge_head": None, "dirty": False,
+                    "scan_only": False, "skipped": 0}
     return {
         "selected": len(rows),
         "defaults": defaults,
@@ -1211,17 +1218,17 @@ def test_compact_status_preserves_exceptions_and_evidence_budget(tmp_path):
     rows[1]["dirty"] = True
     rows[2].update(state="ancestor", knowledge_head="a" * 40)
     rows[3]["skipped"] = 2
-    rows.append(dict(id="worker", state="unavailable", error="Missing checkout"))
-    out = dict(schema="context.v1", partial=True, repos=rows, matches=4,
-               link_limit_reached=False)
+    rows.append({"id": "worker", "state": "unavailable", "error": "Missing checkout"})
+    out = {"schema": "context.v1", "partial": True, "repos": rows, "matches": 4,
+               "link_limit_reached": False}
     items = [
-        dict(repo=rows[i]["id"], path="entry.py", lines=[1, 1],
-             kind="source", ref=f"example-{i}", text="def run(): pass")
+        {"repo": rows[i]["id"], "path": "entry.py", "lines": [1, 1],
+             "kind": "source", "ref": f"example-{i}", "text": "def run(): pass"}
         for i in range(4)
     ]
     links = [
-        dict(source=0, target=1, kind="http", key="GET /one", confidence="candidate"),
-        dict(source=2, target=3, kind="http", key="GET /two", confidence="candidate"),
+        {"source": 0, "target": 1, "kind": "http", "key": "GET /one", "confidence": "candidate"},
+        {"source": 2, "target": 3, "kind": "http", "key": "GET /two", "confidence": "candidate"},
     ]
     with pytest.raises(ValueError, match="Budget too small"):
         _pack(dict(out), items, links, [], 6000)

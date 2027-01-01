@@ -14,9 +14,9 @@ import os
 import re
 import sys
 import traceback
+from collections.abc import Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from typing import Sequence
 
 from repobrain_engine._answer_format import WORKSPACE_CHANGE_SUFFIX
 from repobrain_engine.hub._utils import redact_secrets
@@ -46,6 +46,7 @@ def _run_ask_pipeline(
 ) -> AnswerResult:
     """Run the ask pipeline for CLI entry points."""
     import asyncio
+
     from repobrain_engine.hub.ask_pipeline import ask_result
 
     return asyncio.run(ask_result(workspace, question, runner_settings=runner_settings))
@@ -122,6 +123,7 @@ def _emit_ask_json(
 def _run_refresh_pipeline(workspace: Path, *, full: bool):
     """Run the refresh pipeline for CLI entry points."""
     import asyncio
+
     from repobrain_engine.hub.pipeline import refresh_pipeline
 
     return asyncio.run(
@@ -138,7 +140,7 @@ def _diagnostic_log_path() -> Path:
         from repobrain_engine.hub.mcp_server import _mcp_log_path
 
         return _mcp_log_path()
-    except Exception:
+    except (ImportError, OSError, RuntimeError, ValueError):
         data_dir = os.environ.get("CLAUDE_PLUGIN_DATA_DIR", "").strip()
         if data_dir:
             base = Path(data_dir).expanduser()
@@ -156,7 +158,7 @@ def _debug_mode_enabled() -> bool:
         from repobrain_engine.config import settings
 
         return bool(settings.DEBUG_MODE)
-    except Exception:
+    except (ImportError, OSError, RuntimeError, ValueError):
         return False
 
 
@@ -205,7 +207,7 @@ def _workspace_command(workspace: Path, *, as_json: bool = False):
             yield
         except KeyboardInterrupt:
             sys.exit(130)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - redact before leaving the workspace scope
             if as_json:
                 message = _one_line_message(exc)
                 if not isinstance(exc, ValueError):
@@ -350,7 +352,7 @@ def context_main(argv: Sequence[str] | None = None) -> None:
         ))
     except KeyboardInterrupt:
         sys.exit(130)
-    except Exception as exc:  # CLI boundary
+    except Exception as exc:  # noqa: BLE001 - emit a redacted CLI error for any backend
         _json_failure(exc)
 
 
@@ -383,7 +385,10 @@ def refresh_main(argv: Sequence[str] | None = None) -> None:
         parser.error("--status cannot be combined with --full, --scan-only, --facts or --jobs")
     if (isinstance(workspace, list) or args.status or args.project is not None
             or args.repos or args.scan_only or args.facts or args.jobs is not None):
-        from repobrain_engine.hub.project_pipeline import project_status, refresh_project
+        from repobrain_engine.hub.project_pipeline import (
+            project_status,
+            refresh_project,
+        )
         try:
             if args.status:
                 _report(project_status(workspace, project=args.project, repos=args.repos))
@@ -395,7 +400,7 @@ def refresh_main(argv: Sequence[str] | None = None) -> None:
             return
         except KeyboardInterrupt:
             sys.exit(130)
-        except Exception as exc:  # CLI boundary
+        except Exception as exc:  # noqa: BLE001 - emit a redacted CLI error for any backend
             _json_failure(exc)
     with _workspace_command(workspace):
         status = _run_refresh_pipeline(
