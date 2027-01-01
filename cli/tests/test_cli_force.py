@@ -4,11 +4,11 @@ import shlex
 from pathlib import Path
 
 import pytest
+from rb_cli import host_adapters
+from rb_cli.cli import app
+from rb_cli.commands import init_cmd as cli
 from rich.console import Console
 from typer.testing import CliRunner
-
-import rb_cli.cli as cli
-from rb_cli.cli import app
 
 runner = CliRunner()
 
@@ -23,7 +23,7 @@ def test_init_reports_only_copied_templates(tmp_path: Path, monkeypatch, force: 
     target = tmp_path / "project"
     target.mkdir()
     (target / "custom.txt").write_text("my customization", encoding="utf-8")
-    monkeypatch.setattr(cli, "_get_templates_dir", lambda: templates)
+    monkeypatch.setattr(host_adapters, "templates_dir", lambda: templates)
 
     args = ["init", str(target)]
     if force:
@@ -115,12 +115,11 @@ def test_init_bootstrap_files_defer_to_agents_md(tmp_path: Path) -> None:
         encoding="utf-8"
     )
 
-    assert "Beautiful is better than ugly." in agents
-    assert "Namespaces are one honking great idea -- let's do more of those!" in agents
-    assert "Authoritative behavior rules live in `AGENTS.md`." in claude
-    assert "Use `AGENTS.md` as the single authoritative behavior file." in cursor
-    assert "`AGENTS.md` is the single source of truth for agent behavior." in context
-    assert "Behavioral rules are defined in `AGENTS.md`." in repobrain_rules
+    assert "Vibe Coding in three steps" in agents
+    for doc in (claude, cursor, context, repobrain_rules):
+        assert "`AGENTS.md`" in doc
+        assert "rb context" in doc
+        assert "never block edits or commits" in doc
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell quoting")

@@ -1,31 +1,14 @@
-# Context Index
+# Project context
 
-This file is a quick index, not a behavioral rulebook.
+Follow the project instructions in `AGENTS.md`.
 
-## Authoritative Rules
-- `AGENTS.md` is the single source of truth for agent behavior.
+1. Use `rb context "task description"` for local source evidence and advisory
+   pitfalls. It runs `rb-context` without calling a model. Add `--anchor SYMBOL`
+   for an exact lookup or `--impact` to trace callers.
+2. Check the cited files, edit and test. Use `rb ask "question"` when a model
+   answer is requested. Pitfalls never block edits or commits.
+3. Use `rb pitfall list` to review prior lessons and `rb pitfall extract` to
+   preview Git fixes. Save a verified lesson with `rb pitfall add`.
 
-## Source Evidence
-- `rb-context "task description" --impact` reads published analysis and current source locally. Check coverage and limitations.
-- `rb-context --anchor "$symbol"` looks up a code identifier.
-  Multiple anchors can share one query.
-- A workspace-local `.repobrain/project.json` or an explicitly trusted
-  `--project` manifest scopes queries across checkouts. Use `--impact` for
-  potential consumers and `--expand` to inspect returned references.
-- Check repository states, `partial` and omitted counts before relying on a
-  result. Local lookup works without a model or a prior refresh.
-
-## Dynamic Project Context
-For versioned knowledge, `.repobrain/current.json` identifies the active
-generation in `.repobrain/generations/`. Legacy artifacts may live directly
-under `.repobrain/`. Read only relevant files available in the chosen version.
-
-- `conventions.md` for project conventions.
-- `structure.md` for a code map.
-- `knowledge_graph.md` for relationship context (if present).
-- `.repobrain/decisions/log.md` for architectural decisions.
-- `.repobrain/memory/` for historical traces and findings.
-
-## Optional Context
-- `mission.md` for high-level project intent.
-- `.context/` for additional injected documentation.
+Use `rb refresh --scan-only` to update the local index without a model.
+Check `rb refresh --status` for the active version of the repository knowledge.

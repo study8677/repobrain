@@ -1,29 +1,49 @@
-from pathlib import Path
+"""Check scoped context queries and engine argument forwarding."""
+
 import re
+from pathlib import Path
 from unittest.mock import patch
 
-from typer.testing import CliRunner
-
 from rb_cli.cli import app
+from typer.testing import CliRunner
 
 
 def test_new_context_prompt_cursor_ask_scope_and_facts_are_explicit(tmp_path):
     runner = CliRunner()
     manifest = tmp_path / "shop.json"
-    with patch("rb_cli.cli._run_hub", return_value=0) as run:
-        result = runner.invoke(app, ["context","退款给谁？","--project",str(manifest),"--cursor","page"])
+    with patch("rb_cli.commands.common.run_hub", return_value=0) as run:
+        result = runner.invoke(
+            app,
+            ["context", "退款给谁？", "--project", str(manifest), "--cursor", "page"],
+        )
         assert result.exit_code == 0, result.output
-        args=run.call_args.args
-        assert "--task=退款给谁？" in args and "--cursor=page" in args and "context.v2" in args
-        assert runner.invoke(app, ["refresh","--facts"]).exit_code == 0
+        args = run.call_args.args
+        assert (
+            "--task=退款给谁？" in args
+            and "--cursor=page" in args
+            and "context.v2" in args
+        )
+        assert runner.invoke(app, ["refresh", "--facts"]).exit_code == 0
         assert "--facts" in run.call_args.args
-        assert runner.invoke(app, ["ask","业务问题","--repo","web","--project",str(manifest)]).exit_code==0
-        assert run.call_args.args[1:]==("ask","业务问题","--project",str(manifest),"--repo","web")
+        assert (
+            runner.invoke(
+                app, ["ask", "业务问题", "--repo", "web", "--project", str(manifest)]
+            ).exit_code
+            == 0
+        )
+        assert run.call_args.args[1:] == (
+            "ask",
+            "业务问题",
+            "--project",
+            str(manifest),
+            "--repo",
+            "web",
+        )
 
 
 def test_context_wrapper_preserves_multiple_targets_and_exit_code(tmp_path):
     runner = CliRunner()
-    with patch("rb_cli.cli._run_hub", return_value=3) as run:
+    with patch("rb_cli.commands.common.run_hub", return_value=3) as run:
         result = runner.invoke(
             app,
             [
@@ -67,7 +87,7 @@ def test_context_wrapper_preserves_multiple_targets_and_exit_code(tmp_path):
 
 
 def test_project_refresh_wrapper(tmp_path):
-    with patch("rb_cli.cli._run_hub", return_value=0) as run:
+    with patch("rb_cli.commands.common.run_hub", return_value=0) as run:
         result = CliRunner().invoke(
             app,
             [
@@ -94,7 +114,7 @@ def test_project_refresh_wrapper(tmp_path):
 
 
 def test_refresh_help_explains_modes_default_jobs_and_conflicts():
-    with patch("rb_cli.cli._run_hub") as run:
+    with patch("rb_cli.commands.common.run_hub") as run:
         result = CliRunner().invoke(app, ["refresh", "--help"])
     assert result.exit_code == 0
     run.assert_not_called()
@@ -113,7 +133,7 @@ def test_refresh_help_explains_modes_default_jobs_and_conflicts():
 
 
 def test_repeat_workspaces_keep_all_selected_paths(tmp_path):
-    with patch("rb_cli.cli._run_hub", return_value=0) as run:
+    with patch("rb_cli.commands.common.run_hub", return_value=0) as run:
         result = CliRunner().invoke(
             app,
             [
@@ -136,7 +156,7 @@ def test_repeat_workspaces_keep_all_selected_paths(tmp_path):
 
 def test_context_wrapper_forwards_task_as_joined_option(tmp_path):
     runner = CliRunner()
-    with patch("rb_cli.cli._run_hub", return_value=2) as run:
+    with patch("rb_cli.commands.common.run_hub", return_value=2) as run:
         result = runner.invoke(
             app,
             [
@@ -157,7 +177,7 @@ def test_context_wrapper_forwards_task_as_joined_option(tmp_path):
             "--impact",
         )
 
-    with patch("rb_cli.cli._run_hub", return_value=0) as run:
+    with patch("rb_cli.commands.common.run_hub", return_value=0) as run:
         result = runner.invoke(
             app,
             [
@@ -179,7 +199,7 @@ def test_context_wrapper_forwards_task_as_joined_option(tmp_path):
             "--json",
         )
 
-    with patch("rb_cli.cli._run_hub", return_value=0) as run:
+    with patch("rb_cli.commands.common.run_hub", return_value=0) as run:
         result = runner.invoke(
             app,
             [
@@ -200,20 +220,21 @@ def test_context_wrapper_forwards_task_as_joined_option(tmp_path):
 
 
 def test_context_wrapper_rejects_question_and_task_together(tmp_path):
-    with patch("rb_cli.cli._run_hub", return_value=0) as run:
+    with patch("rb_cli.commands.common.run_hub", return_value=0) as run:
         result = CliRunner().invoke(
             app,
             ["context", "positional question", "--task", "task question"],
         )
         assert result.exit_code == 2
         # Rich inserts ANSI styling into captured output under CI.
-        assert "Use either a question or --task." in re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+        assert "Use either a question or --task." in re.sub(
+            r"\x1b\[[0-9;]*m", "", result.output
+        )
         run.assert_not_called()
 
 
-
 def test_context_help_explains_default_schemas_and_override():
-    with patch("rb_cli.cli._run_hub") as run:
+    with patch("rb_cli.commands.common.run_hub") as run:
         result = CliRunner().invoke(app, ["context", "--help"])
     assert result.exit_code == 0
     run.assert_not_called()
@@ -226,7 +247,7 @@ def test_context_help_explains_default_schemas_and_override():
 
 
 def test_context_help_explains_evidence_selection_offline():
-    with patch("rb_cli.cli._run_hub") as run:
+    with patch("rb_cli.commands.common.run_hub") as run:
         result = CliRunner().invoke(app, ["context", "--help"])
     assert result.exit_code == 0
     run.assert_not_called()
@@ -245,7 +266,7 @@ def test_context_help_explains_evidence_selection_offline():
 def test_context_wrapper_forwards_explicit_schema_overrides(tmp_path):
     runner = CliRunner()
     common = ["--workspace", str(tmp_path)]
-    with patch("rb_cli.cli._run_hub", return_value=0) as run:
+    with patch("rb_cli.commands.common.run_hub", return_value=0) as run:
         result = runner.invoke(
             app,
             ["context", "refund flow", *common, "--schema", "context.v1"],
@@ -261,7 +282,7 @@ def test_context_wrapper_forwards_explicit_schema_overrides(tmp_path):
             "--task=refund flow",
         )
 
-    with patch("rb_cli.cli._run_hub", return_value=0) as run:
+    with patch("rb_cli.commands.common.run_hub", return_value=0) as run:
         result = runner.invoke(
             app,
             ["context", "--task", "refund flow", *common, "--schema", "context.v2"],

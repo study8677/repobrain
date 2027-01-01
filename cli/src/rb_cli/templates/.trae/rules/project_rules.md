@@ -1,15 +1,23 @@
 # Trae bootstrap rules
 
-Authoritative behavior rules live in `AGENTS.md` at the project root. Read it
-first, then check relevant artifacts as needed in `.repobrain/` (`conventions.md`,
-`structure.md`, `decisions/log.md`, `memory/`).
+Follow the project instructions in `AGENTS.md`.
 
-## Locate code across modules and repositories
+<!-- repobrain:living-knowledge:start -->
+## Vibe Coding in three steps
 
-When tracing behavior or assessing a change with unclear scope, prefer
-`rb-context "task description" --impact` for local, source-linked evidence.
-Use `--anchor` for exact symbols. Check coverage, limitations and current
-files before relying on model interpretations. Local edits in known files can proceed
-without a query. See `AGENTS.md` for project scope and optional model Q&A.
+1. **Find the code.** Use `rb context` with a short task, for example
+   `rb context "trace refund retries"`. This runs `rb-context` locally without
+   a model. Check relevant pitfalls and source references against the current files.
+2. **Make and test the change.** Follow the project's conventions and run
+   focused tests. Use `rb ask` for a model answer when requested. Pitfalls
+   are advisory. They never block edits or commits.
+3. **Share the lesson.** Review `rb pitfall list` for prior observations and
+   `rb pitfall extract` for suggestions from recent fixes. Use `rb pitfall add`
+   for a verified production issue. Leave out test-only failures and fixtures.
 
-Never generate KB docs for test files. Do not log test-only failures or fixture changes as pitfalls, rules, or decisions.
+```sh
+rb pitfall add "Refund retries pay twice" --rule "Reuse the request key" --anchor src/refunds.py
+```
+
+Use the actual problem, prevention and production file from your task.
+<!-- repobrain:living-knowledge:end -->

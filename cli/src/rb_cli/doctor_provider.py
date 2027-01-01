@@ -159,9 +159,9 @@ def _probe_codex() -> tuple[str, str]:
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
+    def redirect_request(self, *args, **kwargs) -> None:
         """Let urllib report the original redirect as an HTTP error."""
-        return None
+        return
 
 
 def _probe_api(workspace: Path, values: dict[str, str]) -> tuple[str, str]:
