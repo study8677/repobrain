@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from repobrain_engine import __version__
 from repobrain_engine.hub import generation_snapshot as generation
 from repobrain_engine.hub import incremental
 from repobrain_engine.hub.language_adapters import get_language_adapter
@@ -69,6 +71,8 @@ def test_real_guards_mark_main_as_entry_point(guard: str) -> None:
         "if (import.meta.mainly) main();\n",
         "if (require.main === moduleName) main();\n",
         "if (myrequire.main === module) main();\n",
+        "if (obj.require.main === module) main();\n",
+        "if (obj.require.main == module) main();\n",
         "if (require.main == moduleName) main();\n",
     ],
 )
@@ -117,7 +121,7 @@ def test_cache_from_an_older_guard_schema_reanalyzes_unchanged_files(tmp_path, c
     # A cache written before the identifier-boundary guard detector is discarded
     # even though the file bytes are unchanged.
     cached = json.loads(cache_path.read_text(encoding="utf-8"))
-    cached["version"] = "1:previous"
+    cached["version"] = f"1:{__version__}:{sys.version}"
     atomic_write_text(cache_path, json.dumps(cached))
     with patch.object(adapter, "analyze", wraps=adapter.analyze) as analyze:
         assert snapshot(head, previous) == expected

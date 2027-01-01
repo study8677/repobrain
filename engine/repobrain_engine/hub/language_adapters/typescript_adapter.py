@@ -29,7 +29,7 @@ _IDENTIFIER_RE = r"[A-Za-z_$][A-Za-z0-9_$]*"
 # "\b" would end a name before a trailing "$".
 _IDENTIFIER_END_RE = r"(?![A-Za-z0-9_$])"
 # "\b" would also end a name before a leading "$" or start inside a longer member.
-_IDENTIFIER_EDGE = r"(?<![\w$])"
+_IDENTIFIER_EDGE = r"(?<![\w$.])"
 # Guards keep identifier boundaries so "myrequire.main" or "moduleName" do not count,
 # while ordinary horizontal whitespace between the tokens is accepted.
 _MAIN_GUARD_RE = re.compile(
