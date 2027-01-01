@@ -85,11 +85,13 @@ jobs:
       - name: Verify CLI commands
         run: |
           rb --help
+          rb --version
+          rb init --help
           rb context --help
           rb ask --help
           rb refresh --help
+          rb pitfall --help
           rb doctor --help
-          rb version
 
   install-golden-path:
     runs-on: ubuntu-latest

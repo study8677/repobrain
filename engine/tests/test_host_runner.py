@@ -8,7 +8,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
 from repobrain_engine.hub.host_runner import (
     SUPPORTED_HOST_RUNNERS,
     HostRunnerError,
@@ -447,17 +446,17 @@ async def test_run_host_runner_rejects_unknown_runner(tmp_path: Path) -> None:
 
 def _settings(**overrides) -> SimpleNamespace:
     """Build a minimal Settings-like object for create_model()."""
-    base = dict(
-        OPENAI_BASE_URL="",
-        OPENAI_API_KEY="",
-        OPENAI_MODEL="gpt-4o-mini",
-        RB_HOST_RUNNER="",
-        RB_HOST_MODEL="gpt-5.3-codex-spark",
-        RB_HOST_COMMAND="",
-        RB_HOST_OUTPUT_MODE="file",
-        RB_HOST_TIMEOUT_SECONDS=240.0,
-        project_root_path=Path("."),
-    )
+    base = {
+        "OPENAI_BASE_URL": "",
+        "OPENAI_API_KEY": "",
+        "OPENAI_MODEL": "gpt-4o-mini",
+        "RB_HOST_RUNNER": "",
+        "RB_HOST_MODEL": "gpt-5.3-codex-spark",
+        "RB_HOST_COMMAND": "",
+        "RB_HOST_OUTPUT_MODE": "file",
+        "RB_HOST_TIMEOUT_SECONDS": 240.0,
+        "project_root_path": Path("."),
+    }
     base.update(overrides)
     return SimpleNamespace(**base)
 

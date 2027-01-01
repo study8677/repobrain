@@ -6,7 +6,6 @@ import subprocess
 from pathlib import Path
 
 import pytest
-
 from repobrain_engine.hub.ask_pipeline import _build_workspace_health_notices
 
 

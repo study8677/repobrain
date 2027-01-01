@@ -5,7 +5,6 @@ import os
 from unittest.mock import patch
 
 import pytest
-
 from repobrain_engine import _cli_entry, config
 from repobrain_engine.hub import _providers, _utils, agents
 from repobrain_engine.hub.host_runner import HostRunnerModel
@@ -110,6 +109,8 @@ def test_workspace_override_for_api_concurrency(tmp_path, monkeypatch):
     with config.use_workspace_settings(tmp_path):
         assert _utils.api_concurrency() == 2
     atomic_write_text(tmp_path / ".env", "RB_API_CONCURRENCY=0\n")
-    with pytest.raises(ValueError, match="RB_API_CONCURRENCY"):
-        with config.use_workspace_settings(tmp_path):
-            _utils.api_concurrency()
+    with (
+        pytest.raises(ValueError, match="RB_API_CONCURRENCY"),
+        config.use_workspace_settings(tmp_path),
+    ):
+        _utils.api_concurrency()

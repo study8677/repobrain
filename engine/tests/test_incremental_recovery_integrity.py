@@ -4,9 +4,11 @@ import json
 from types import SimpleNamespace
 
 import pytest
-
 from repobrain_engine.hub.contracts import RefreshStatus
-from repobrain_engine.hub.incremental_artifacts import execute_affected_groups, update_related_artifacts
+from repobrain_engine.hub.incremental_artifacts import (
+    execute_affected_groups,
+    update_related_artifacts,
+)
 from repobrain_engine.hub.scanner import ScanReport
 from repobrain_engine.hub.storage import use_knowledge_root
 
@@ -72,7 +74,7 @@ async def test_corrupt_incremental_journal_reruns_groups(tmp_path, monkeypatch, 
 
 
 def test_completed_incremental_stages_are_reused_until_artifact_is_missing(tmp_path, monkeypatch):
-    from repobrain_engine.hub import scanner, refresh_pipeline
+    from repobrain_engine.hub import refresh_pipeline, scanner
     calls = {"scan": 0, "structure": 0}
 
     def scan(workspace):

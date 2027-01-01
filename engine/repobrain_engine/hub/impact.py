@@ -4,10 +4,10 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Iterable, Iterator, Mapping
 
 from repobrain_engine.hub._constants import SOURCE_CODE_EXTS
 from repobrain_engine.hub.contracts import (
@@ -101,9 +101,7 @@ def build_initial_candidates(
                 if not any(
                     candidate
                     and (
-                        token_text == candidate
-                        or token_text.endswith(f"/{candidate}")
-                        or token_text.endswith(f".{candidate}")
+                        token_text == candidate or token_text.endswith((f"/{candidate}", f".{candidate}"))
                     )
                     for candidate in changed_tokens
                 ):

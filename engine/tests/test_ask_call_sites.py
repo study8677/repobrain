@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-
 from repobrain_engine.hub.ask_retrieval import _find_call_sites
 
 
@@ -123,8 +122,6 @@ def test_reversed_filesystem_enumeration_stays_deterministic_under_tight_cap(
 ) -> None:
     import os
 
-    from repobrain_engine.hub import ask_retrieval
-
     pkg_a = tmp_path / "a_pkg"
     pkg_z = tmp_path / "z_pkg"
     pkg_a.mkdir()
@@ -140,7 +137,7 @@ def test_reversed_filesystem_enumeration_stays_deterministic_under_tight_cap(
         for dirpath, dirnames, filenames in reversed(entries):
             yield dirpath, list(reversed(dirnames)), list(reversed(filenames))
 
-    monkeypatch.setattr(ask_retrieval.os, "walk", reversed_walk)
+    monkeypatch.setattr(os, "walk", reversed_walk)
 
     capped = _find_call_sites(tmp_path, "prism_gate", limit=2)
     assert capped == [

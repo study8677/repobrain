@@ -12,15 +12,16 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Mapping
+from typing import TYPE_CHECKING
 
 from repobrain_engine.hub._constants import SOURCE_CODE_EXTS
 from repobrain_engine.hub.semantic_index import SemanticIndex, build_semantic_index
 
 if TYPE_CHECKING:
-    from repobrain_engine.hub.language_adapters import FileSemantics, SymbolDef
+    from repobrain_engine.hub.language_adapters import SymbolDef
     from repobrain_engine.hub.scanner import ScanReport
 
 _DEFAULT_GRAPH_FILE_LIMIT: int | None = None
@@ -62,7 +63,7 @@ def validate_graph(graph: Mapping[str, object]) -> None:
             raise ValueError("Invalid knowledge graph edge or missing endpoint.")
 
 
-def build_knowledge_graph(root: Path, report: "ScanReport") -> dict[str, object]:
+def build_knowledge_graph(root: Path, report: ScanReport) -> dict[str, object]:
     """Build a project knowledge graph from scan metadata and shared semantics.
 
     Args:
@@ -168,7 +169,7 @@ def build_knowledge_graph(root: Path, report: "ScanReport") -> dict[str, object]
 
 def _extract_semantic_edges(
     root: Path,
-    report: "ScanReport",
+    report: ScanReport,
     existing_file_ids: set[str],
 ) -> dict[str, object]:
     """Extract adapter-driven semantic nodes and edges for source files.
@@ -335,7 +336,7 @@ def _ensure_symbol_node(
     nodes: list[dict[str, object]],
     seen_symbols: set[str],
     rel_path: str,
-    symbol: "SymbolDef",
+    symbol: SymbolDef,
 ) -> str:
     """Create a symbol node once and return its identifier."""
     symbol_label = symbol.qualified_name or symbol.name

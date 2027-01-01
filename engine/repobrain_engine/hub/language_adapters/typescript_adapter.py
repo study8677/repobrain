@@ -9,7 +9,6 @@ from pathlib import Path
 from repobrain_engine.hub._source_paths import is_test_path
 from repobrain_engine.hub.language_adapters.base import FileSemantics, SymbolDef
 
-
 _IMPORT_FROM_RE = re.compile(
     r"\bimport\s+(?:type\s+)?(?:[^;'\"`]|\"[^\"]*\"|'[^']*'|`[^`]*`)*?"
     r"\s+from\s*['\"]([^'\"]+)['\"]",

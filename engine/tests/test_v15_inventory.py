@@ -1,16 +1,22 @@
 """Seeded inventory, graph, source and Git path regressions for Wave 1A."""
 from __future__ import annotations
 
+import random
 from collections import Counter
 from copy import deepcopy
-import random
 from types import SimpleNamespace
 
 import pytest
-
 from repobrain_engine.hub import (
-    agents, ask_tools, context_index, generation_snapshot, incremental_artifacts, knowledge_graph,
-    refresh_state, scanner, semantic_index,
+    agents,
+    ask_tools,
+    context_index,
+    generation_snapshot,
+    incremental_artifacts,
+    knowledge_graph,
+    refresh_state,
+    scanner,
+    semantic_index,
 )
 from repobrain_engine.hub._utils import run_git
 from repobrain_engine.hub.fact_extraction import fact_prompt

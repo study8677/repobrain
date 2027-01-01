@@ -90,21 +90,15 @@ def test_confidence_tiebreak_precedes_local_and_global_limits(payments):
     assert [(p["repo"], p["id"]) for p in lessons] == [("web", "z4"), ("api", "z0"), ("api", "z1")]
 
 
-def test_stale_diagnostics_survive_filter_and_scope_exclusions(payments):
+def test_stale_diagnostics_survive_recurrence_filter(payments):
     root = payments[0]
     for _ in range(2):
         record_pitfall(
             root, pitfall_id="obsolete", title="refund cents", symptom="old",
             prevention_rule="Old advice", scope=["pay.py"], expires_at="2000-01-01",
         )
-    record_pitfall(
-        root, pitfall_id="excluded", title="refund cents", symptom="old",
-        prevention_rule="Never round", scope=["pay.py"], forbidden_regex="round",
-        scope_glob=["**"], exclude_glob=["pay.py"],
-    )
     lk = _page([root])["living_knowledge"]
     assert [p["id"] for p in lk["pitfalls"]] == ["z0", "z1"]
-    assert not lk["guardrails"]
     assert any("[EXPIRED]" in warning and "obsolete" in warning for warning in lk["warnings"])
 
 
@@ -124,19 +118,19 @@ def test_complete_relationship_and_metadata_fit_before_optional_text():
     assert not page["continuations"]
 
 
-def test_later_unit_that_fits_with_policy_is_not_repeated(tmp_path, commit_workspace):
+def test_later_unit_that_fits_with_reminders_is_not_repeated(tmp_path, commit_workspace):
+    # Keep the repository name stable because it appears in each evidence reference.
+    tmp_path = tmp_path / "payments"
     atomic_write_text(tmp_path / "a.py", f"refund({'1' * 900})\n")
     atomic_write_text(tmp_path / "b.py", "refund(2)\n")
     commit_workspace(tmp_path)
-    record_pitfall(
-        tmp_path, title="Refund", symptom="loss", prevention_rule="Check first",
-        forbidden_regex="legacy", scope_glob=["**"], exclude_glob=["tests/**"],
-    )
-    opts = {"schema": "context.v2", "anchors": ["refund"], "budget": 2100}
+    for _ in range(2):
+        record_pitfall(tmp_path, title="Refund", symptom="loss", prevention_rule="Check first")
+    opts = {"schema": "context.v2", "anchors": ["refund"], "budget": 1775}
     first = query_context(tmp_path, **opts)
     assert _size(first) <= opts["budget"]
     assert [r["path"] for r in first["evidence"]] == ["b.py"]
-    assert first["living_knowledge"]["pitfalls"][0]["guardrail"]["exclude_glob"] == ["tests/**"]
+    assert first["living_knowledge"]["pitfalls"][0]["prevention_rule"] == "Check first"
     more = query_context(tmp_path, **opts, cursor=first["continuations"]["evidence"])
     assert [r["path"] for r in more["evidence"]] == ["a.py"]
     assert "evidence" not in more["continuations"]
@@ -155,46 +149,49 @@ def test_final_unit_fits_exactly_without_provisional_cursors(served):
     assert pack_task(states, result, page=page, budget=_size(complete)) == complete
 
 
-def test_policy_only_page_does_not_hash_unreturnable_lazy_hits(tmp_path):
+def test_stale_warning_cannot_displace_an_exact_fit():
+    states = [{"id": "api", "state": "live"}]
+    result = EvidenceSet([{"repo": "api", "path": "a.py", "kind": "source", "text": "refund()"}])
+    page = Page("test")
+    complete = pack_task(states, result, page=page, budget=2000)
+    living = {"warnings": ["[NEEDS_REVIEW] refund changed"]}
+    assert pack_task(states, result, page=page, budget=_size(complete), living_knowledge=living) == complete
+
+
+def test_small_page_does_not_hash_unreturnable_lazy_hits(tmp_path):
     checkout = Checkout("api", tmp_path, "head", {"a.py"}, False, {}, False)
     checkout.matches["a.py"] = ["refund()"] * 300
     result = EvidenceSet(tail=[(checkout, "a.py", i) for i in range(1, 300, 3)])
     doc = pack_task(
-        [checkout.metadata()], result, budget=800, page=Page("test"),
+        [checkout.metadata()], result, budget=750, page=Page("test"),
         living_knowledge={"rules": [{"content": "refund " * 500}]},
     )
-    assert _size(doc) <= 800 and "evidence" in doc["continuations"]
+    assert _size(doc) <= 750 and "evidence" in doc["continuations"]
     assert not doc["evidence"] and not checkout.digests
 
 
-def test_windows_file_hints_respect_guardrail_exclusions(tmp_path, commit_workspace):
+def test_windows_file_hints_match_advisory_scope(tmp_path, commit_workspace):
     atomic_write_text(tmp_path / "src/说明.py", "def refund(): pass\n")
     commit_workspace(tmp_path)
-    record_pitfall(
-        tmp_path, title="refund", symptom="loss", prevention_rule="Check first",
-        forbidden_regex="legacy", scope_glob=["**"], exclude_glob=["src/说明.py"],
-    )
+    for _ in range(2):
+        record_pitfall(tmp_path, title="Rounding", symptom="loss", prevention_rule="Check first",
+                       scope=["src/说明.py"])
     for hints in ({"files": [r".\src\说明.py"]}, {"task": r"请看src\说明.py:2 refund"}):
         doc = query_context(tmp_path, schema="context.v2", **hints)
         assert [item["path"] for item in doc["evidence"]] == ["src/说明.py"]
-        assert "living_knowledge" not in doc
+        assert doc["living_knowledge"]["pitfalls"][0]["title"] == "Rounding"
 
 
-def test_policy_only_page_reports_gap_and_continues(payments):
+def test_advice_is_optional_when_only_source_evidence_fits(payments):
     root = payments[0]
-    record_pitfall(
-        root, title="refund cents", symptom="loss", prevention_rule="Use Decimal",
-        scope=["pay.py"], forbidden_regex="float", exclude_glob=["legacy/**"],
-    )
+    for _ in range(2):
+        record_pitfall(
+            root, title="refund cents", symptom="loss", prevention_rule="Use Decimal " * 1000,
+            scope=["pay.py"],
+        )
     page = _page([root], budget=1200)
     assert _size(page) <= 1200
-    assert not page["evidence"]
-    assert any("policy" in gap for gap in page["limitations"])
-    lk = page["living_knowledge"]
-    assert lk["guardrails"][0]["enforced"]
-    assert lk["pitfalls"][0]["guardrail"]["exclude_glob"] == ["legacy/**"]
-    more = _page([root], budget=1200, cursor=page["continuations"]["evidence"])
-    assert more["evidence"] and "living_knowledge" not in more
+    assert page["evidence"] and page["living_knowledge"]["omitted"] > 0
 
 
 def test_repeated_expiry_diagnostics_include_count_and_store(payments):

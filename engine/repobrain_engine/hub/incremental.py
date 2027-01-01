@@ -21,18 +21,18 @@ from repobrain_engine.hub._constants import SOURCE_CODE_EXTS
 from repobrain_engine.hub.contracts import (
     ChangeRecord,
     FailureRecord,
-    ImpactCandidate as ImpactCandidate,
-    ImpactDecision as ImpactDecision,
+    ImpactCandidate,
+    ImpactDecision,
     ImpactPlan,
-    ImpactVerification as ImpactVerification,
+    ImpactVerification,
     RefreshStatus,
 )
 from repobrain_engine.hub.generation_snapshot import (
     GROUPING_VERSION,
     SNAPSHOT_SCHEMA_VERSION,
-    DirtyWorktreeError as DirtyWorktreeError,
+    DirtyWorktreeError,
     IncrementalRefreshError,
-    _artifact_path as _artifact_path,
+    _artifact_path,
     _committed_blob_hashes,
     _content_hash,
     _group_inventory,
@@ -40,18 +40,18 @@ from repobrain_engine.hub.generation_snapshot import (
     _run_git,
     ensure_clean_worktree,
     get_head_sha,
-    load_active_snapshot as load_active_snapshot,
+    load_active_snapshot,
     save_snapshot,
 )
 from repobrain_engine.hub.impact import (
     build_impact_plan,
-    build_initial_candidates as build_initial_candidates,
-    run_impact_planner as run_impact_planner,
-    run_impact_verifier as run_impact_verifier,
+    build_initial_candidates,
+    run_impact_planner,
+    run_impact_verifier,
     track_impact_usage,
 )
 from repobrain_engine.hub.incremental_artifacts import (
-    _remove_orphan_agent_docs as _remove_orphan_agent_docs,
+    _remove_orphan_agent_docs,
     execute_affected_groups,
     render_incremental_map,
     update_related_artifacts,
@@ -78,6 +78,33 @@ from .refresh_lifecycle import (
     save_recovery,
 )
 from .refresh_state import _write_refresh_status, failure_reason, refresh_stage
+
+__all__ = [
+    "GROUPING_VERSION",
+    "SNAPSHOT_SCHEMA_VERSION",
+    "ChangeRecord",
+    "DirtyWorktreeError",
+    "ImpactCandidate",
+    "ImpactDecision",
+    "ImpactPlan",
+    "ImpactVerification",
+    "IncrementalRefreshError",
+    "MissingBaselineError",
+    "RefreshStatus",
+    "_artifact_path",
+    "_remove_orphan_agent_docs",
+    "build_change_set",
+    "build_initial_candidates",
+    "build_workspace_snapshot",
+    "ensure_clean_worktree",
+    "get_head_sha",
+    "incremental_refresh",
+    "initialize_full_generation_metadata",
+    "load_active_snapshot",
+    "run_impact_planner",
+    "run_impact_verifier",
+    "save_snapshot",
+]
 
 
 class MissingBaselineError(IncrementalRefreshError):

@@ -13,6 +13,7 @@ from .storage import atomic_write_json, atomic_write_text
 
 if TYPE_CHECKING:
     from repobrain_engine.config import Settings
+
     from .fact_extraction import Analysis
 
 FACTS_VERSION = 2
@@ -79,13 +80,13 @@ def write_group_document(path: Path, content: str | Analysis) -> str:
         raise ValueError("Rule review has not completed.")
     document = content.document
     text = render_document(document)
-    record = dict(
-        version=FACTS_VERSION,
-        inputs=content.inputs,
-        rejected=content.rejected,
-        document=document.model_dump(mode="json"),
-        markdown_digest=_digest(text),
-    )
+    record = {
+        "version": FACTS_VERSION,
+        "inputs": content.inputs,
+        "rejected": content.rejected,
+        "document": document.model_dump(mode="json"),
+        "markdown_digest": _digest(text),
+    }
     record["record_digest"] = _digest(json.dumps(record, sort_keys=True))
     atomic_write_text(path, text, newline="")
     atomic_write_json(path.with_suffix(".facts.json"), record)

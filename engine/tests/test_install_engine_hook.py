@@ -11,7 +11,6 @@ from types import ModuleType
 
 import pytest
 
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -75,15 +74,13 @@ def test_get_installed_engine_version_parses_rb_mcp_version(monkeypatch) -> None
 def test_get_installed_cli_version_parses_rb_version(monkeypatch) -> None:
     hook = _load_hook_module()
     monkeypatch.setattr(hook.shutil, "which", lambda cmd: "/tmp/rb")
-    monkeypatch.setattr(
-        hook.subprocess,
-        "run",
-        lambda *args, **kwargs: subprocess.CompletedProcess(
-            args=args[0], returncode=0, stdout="rb v2.0.1\n", stderr=""
-        ),
-    )
 
-    assert hook.get_installed_cli_version() == "2.0.1"
+    def run(args, **kwargs):
+        assert args == ["/tmp/rb", "--version"]
+        return subprocess.CompletedProcess(args, 0, stdout="rb v3.0.0\n", stderr="")
+
+    monkeypatch.setattr(hook.subprocess, "run", run)
+    assert hook.get_installed_cli_version() == "3.0.0"
 
 
 def test_installation_is_current_requires_versions_and_commands(monkeypatch) -> None:
@@ -403,6 +400,7 @@ def _run_manual_wrapper(
     result = subprocess.run(
         [bash, str(wrapper)],
         env={"PATH": str(bin_dir)},
+        check=False,
         capture_output=True,
         text=True,
         encoding="utf-8",

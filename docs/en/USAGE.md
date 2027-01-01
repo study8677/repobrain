@@ -129,16 +129,27 @@ rb init /path/to/project --force
 
 The slash command `rb-init` has a different purpose: it invokes the `agent-repo-init` skill to scaffold a new repository from the RepoBrain template. It is not a prerequisite for refreshing an existing project. See [Zero-Config Features](ZERO_CONFIG.md) for the template workflow.
 
-You can also record findings and decisions without a model call:
+Use `rb doctor --clean` to remove temporary files in `artifacts/logs/`.
+It asks for confirmation unless you add `--force`. Project notes are preserved.
+
+## Pitfall example
+
+A useful reminder connects an observable symptom to a specific action and
+the production code that explains it. In a RepoBrain checkout, try this
+preview.
 
 ```bash
-rb report "The authentication module needs refactoring"
-rb log-decision "Use PostgreSQL" "The team has operational experience"
+rb pitfall add --title "Refresh during edits" \
+  --symptom "Refresh fails with a dirty worktree" \
+  --rule "Use rb context to inspect edits before committing." \
+  --anchor engine/repobrain_engine/hub/generation_snapshot.py --dry-run
 ```
 
-Reports go to `.repobrain/memory/reports.md`; decisions go to `.repobrain/decisions/log.md`. Both commands accept `--workspace /path/to/project`.
-
-> **Cleanup note:** `rb clean` deletes only temporary files in `artifacts/logs/`; it preserves `.repobrain/memory/` (including `reports.md`) and `.repobrain/decisions/`. Without `--force` it asks for confirmation before deleting anything; `--force` skips the prompt. Review or back up any local files you want to keep before running it.
+Check the source anchor and wording. Remove `--dry-run` to save the note in
+`.repobrain/pitfalls.jsonl`. Use `rb pitfall list` to review it immediately.
+If the issue recurs, record it again. Run `rb context --file engine/repobrain_engine/hub/generation_snapshot.py`
+to see the reminder in `living_knowledge.pitfalls`. Check the source before
+applying the advice. Use `rb pitfall extract` to preview suggestions from recent fixes.
 
 ## Diagnostics
 

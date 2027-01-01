@@ -1,8 +1,11 @@
+"""Test pitfall similarity, confidence and recurrence across repeated reports."""
+
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import pytest
 from repobrain_engine.hub import living_knowledge as lk
+from repobrain_engine.hub.pitfalls.similarity import _features
 from repobrain_engine.hub.storage import atomic_write_text
 
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -39,6 +42,24 @@ def test_compatible_symbols_and_paraphrases(tmp_path):
     assert len(lk.load_pitfalls(tmp_path)) == 4
 
 
+def test_query_only_verifies_source_anchors_for_matching_pitfalls(tmp_path, monkeypatch):
+    from repobrain_engine.hub.pitfalls import lifecycle
+
+    for name in ("pay.py", "other.py"):
+        atomic_write_text(tmp_path / name, "refund()")
+        lk.record_pitfall(tmp_path, pitfall_id=name, anchors=[name], **REPORT)
+    checked = []
+    check = lifecycle._check_anchor
+
+    def track(root, anchor, sources):
+        checked.append(anchor["file"])
+        return check(root, anchor, sources)
+
+    monkeypatch.setattr(lifecycle, "_check_anchor", track)
+    result = lk.list_pitfalls(tmp_path, paths=["pay.py"])
+    assert result["matched"] == 1 and checked == ["pay.py"]
+
+
 def test_cjk_and_english_stemming(tmp_path):
     atomic_write_text(tmp_path / "pay.py", "refund")
     anchors = [{"file": "pay.py", "symbol": "refund"}]
@@ -49,7 +70,6 @@ def test_cjk_and_english_stemming(tmp_path):
                                 anchors=anchors)
     assert merged["recording"]["match"] == "similarity"
     assert merged["status"] == "advisory_reminder"
-    assert not merged["promotion_eligible"] and not merged["recording"]["escalated"]
 
 
 def test_half_life_and_recurrence_for_decisions_and_pitfalls(tmp_path):
@@ -57,7 +77,6 @@ def test_half_life_and_recurrence_for_decisions_and_pitfalls(tmp_path):
     first = lk.record_decision(tmp_path, **decision, now=NOW)
     repeat = lk.record_decision(tmp_path, **decision, now=NOW)
     assert repeat["confidence"] > first["confidence"] > 0
-    assert not repeat["promotion_eligible"]
     lk.record_pitfall(tmp_path, **REPORT, now=NOW)
     fresh = lk.record_pitfall(tmp_path, **REPORT, now=NOW)
     result = lk.query_living_knowledge(tmp_path, now=NOW + timedelta(days=7), half_life_days=7)
@@ -65,8 +84,6 @@ def test_half_life_and_recurrence_for_decisions_and_pitfalls(tmp_path):
         view = result[key][0]
         assert view["decay_factor"] == 0.5
         assert view["confidence"] == item["confidence"] / 2
-        assert not view["promotion_eligible"]
-    assert result["pitfalls"][0]["promotion_reason"] == "low confidence"
     assert lk.load_pitfalls(tmp_path, now=NOW - timedelta(days=2))[0]["decay_factor"] == 1
     for invalid in [0, -1, float("inf"), float("nan")]:
         with pytest.raises(ValueError, match="half_life_days"):
@@ -80,46 +97,40 @@ def test_drift_requires_review_even_when_same_anchor_resubmitted(tmp_path):
     first = lk.record_pitfall(tmp_path, **REPORT, anchors=["pay.py"], now=NOW)
     atomic_write_text(path, "changed")
     blocked = lk.record_pitfall(tmp_path, **REPORT, anchors=["pay.py"], now=NOW)
-    assert blocked["promotion_reason"] == "needs_review"
+    assert blocked["status"] == "needs_review"
     assert blocked["confidence"] < first["confidence"]
-    assert blocked["guardrail"] is None and not blocked["promotion_eligible"]
-    assert not lk.load_guardrails(tmp_path)
     lk.rebaseline_anchors(tmp_path, first["id"], kind="pitfall", now=NOW)
     restored = lk.record_pitfall(tmp_path, **REPORT, anchors=["pay.py"], now=NOW)
     assert restored["is_fresh"] and restored["status"] == "advisory_reminder"
-    assert not restored["was_graduated"]
 
 
-def test_expiry_blocks_promotion(tmp_path):
+def test_expiry_zeroes_confidence(tmp_path):
     lk.record_pitfall(tmp_path, **REPORT, expires_at="2025-12-31", now=NOW)
     blocked = lk.record_pitfall(tmp_path, **REPORT, now=NOW)
-    assert blocked["confidence"] == 0 and blocked["promotion_reason"] == "expired"
-    assert not blocked["was_graduated"] and not lk.load_guardrails(tmp_path)
+    assert blocked["confidence"] == 0 and blocked["status"] == "expired"
 
 
-def test_concurrent_occurrences_and_guardrail_checks(tmp_path):
-    atomic_write_text(tmp_path / "worker.py", "bad()")
-    lk.record_pitfall(tmp_path, **REPORT, forbidden_regex=r"bad\(")
+def test_concurrent_occurrences_and_queries(tmp_path):
+    lk.record_pitfall(tmp_path, **REPORT)
 
     def operation(index):
         if index % 2:
             return lk.record_pitfall(tmp_path, **REPORT)["recurrence_count"]
-        check = lk.check_guardrails(tmp_path, target_paths=["worker.py"])
-        assert check["status"] == "FAIL" and len(check["violations"]) == 1
-        assert not check["warnings"]
+        result = lk.list_pitfalls(tmp_path)
+        assert result["matched"] == 1 and result["pitfalls"][0]["recurrence_count"] >= 1
 
     with ThreadPoolExecutor(max_workers=10) as pool:
         counts = list(pool.map(operation, range(80)))
     assert sorted(c for c in counts if c) == list(range(2, 42))
     pitfall, = lk.load_pitfalls(tmp_path)
-    assert pitfall["recurrence_count"] == 41 and len(lk.load_guardrails(tmp_path)) == 1
+    assert pitfall["recurrence_count"] == 41
 
 
 @pytest.mark.parametrize("rule1, rule2", [
     ("Require currency code", "Reject nonpositive amounts"),
     ("Validate currency", "Validate amount"),
 ])
-def test_shared_generic_cause_at_same_symbol_does_not_graduate(tmp_path, rule1, rule2):
+def test_shared_generic_cause_at_same_symbol_does_not_merge(tmp_path, rule1, rule2):
     atomic_write_text(tmp_path / "pay.py", "def refund(): pass")
     common = {"root_cause": "Missing input validation on request payload",
                   "anchors": [{"file": "pay.py", "symbol": "refund"}]}
@@ -129,7 +140,6 @@ def test_shared_generic_cause_at_same_symbol_does_not_graduate(tmp_path, rule1, 
                                prevention_rule=rule2, **common)
     assert lk.pitfall_similarity(first, second) < lk.SIMILARITY_THRESHOLD
     assert first["id"] != second["id"] and second["recurrence_count"] == 1
-    assert not lk.load_guardrails(tmp_path)
 
 
 @pytest.mark.parametrize("fields", [
@@ -160,7 +170,7 @@ def test_glob_affinity_acronyms_and_inflections(tmp_path):
                               symptom="Payment retries", prevention_rule="Check HTTPRequest keys")
     second = lk.record_pitfall(tmp_path, scope=["src/pay.py"], title="http_request retried",
                                symptom="Payment retried", prevention_rule="Check http_request keys")
-    assert lk._features("HTTPRequest retries")[0] == lk._features("http_request retried")[0]
+    assert _features("HTTPRequest retries")[0] == _features("http_request retried")[0]
     assert first["id"] == second["id"] and second["recording"]["match"] == "similarity"
 
 
@@ -172,19 +182,6 @@ def test_raw_confidence_validation_and_utc_suffix(tmp_path):
             lk.verify_record_freshness(tmp_path, dict(raw, recurrence_count=invalid))
     with pytest.raises(ValueError, match="half_life_days"):
         lk.verify_record_freshness(tmp_path, raw, half_life_days=True)
-
-
-@pytest.mark.parametrize("expired", [True, False])
-def test_blocked_explicit_guardrail_never_attached(tmp_path, expired):
-    atomic_write_text(tmp_path / "pay.py", "before")
-    lk.record_pitfall(tmp_path, **REPORT, now=NOW, anchors=["pay.py"],
-                      expires_at="2025-12-31" if expired else None)
-    if not expired:
-        atomic_write_text(tmp_path / "pay.py", "after")
-    blocked = lk.record_pitfall(tmp_path, **REPORT, now=NOW, forbidden_regex="bad")
-    assert blocked["guardrail"] is None and not blocked["promotion_eligible"]
-    assert lk.load_pitfalls(tmp_path, verify=False)[0]["guardrail"] is None
-    assert not lk.load_guardrails(tmp_path)
 
 
 @pytest.mark.parametrize("kind", ["pitfall", "decision"])

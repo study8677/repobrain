@@ -212,7 +212,7 @@ rb-setup
 rb-refresh
 
 # 3. 验证知识库
-rb report  # 显示检测到的模块、语言等
+rb refresh --status
 
 # 4. 开始提问
 rb-ask "认证是如何工作的？"
@@ -239,7 +239,7 @@ rb-ask "auth 模块有什么变化？"
 rb-ask "数据库连接在哪里？"
 
 # 检查刷新状态
-rb report
+rb refresh --status
 
 # 强制完全刷新（非增量）
 rb-refresh --full
@@ -261,7 +261,7 @@ cat .env | grep OPENAI
 
 ```bash
 # 检查刷新状态
-rb report
+rb refresh --status
 
 # 强制完全刷新（非增量）
 rb-refresh --full
@@ -275,7 +275,7 @@ cat .repobrain/current.json
 
 可能原因：
 1. 知识库未生成或过时 → 运行 `rb-refresh`
-2. 模块未被扫描器检测 → 检查 `rb report` 输出
+2. 模块未被扫描器检测 → 检查 `rb context --file <path>` 输出
 3. 问题路由到错误的模块 → 尝试更具体的问题
 
 ## 🔗 MCP 集成

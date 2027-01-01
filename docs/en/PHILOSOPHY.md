@@ -8,12 +8,14 @@ RepoBrain is that repository knowledge layer.
 
 The core workflow is deliberately small:
 
-1. `rb-refresh` scans the workspace and builds `.repobrain/` knowledge
-   artifacts.
-2. `rb-ask` routes a question to the right module context and answers with
-   source evidence.
-3. Plugins, CLI commands, context files, and MCP expose the same knowledge to
-   different AI development environments.
+1. Index committed code with `rb refresh`. A static scan needs no model.
+2. Use `rb context` for local evidence or `rb ask` for an explanation.
+   Check the cited lines against the current checkout.
+3. Record a pitfall when a lesson could help with a future edit. Show the
+   relevant advice alongside the source and leave the decision to the developer.
+
+Pitfalls are advisory. Recurrence can make a reminder more relevant, but
+should never block work. See the [data flow](../../ARCHITECTURE.md).
 
 ## Design Principles
 

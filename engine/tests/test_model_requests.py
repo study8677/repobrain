@@ -5,7 +5,6 @@ from importlib.util import find_spec
 
 import httpx
 import pytest
-
 from repobrain_engine.config import OPENAI_URL, get_settings, use_workspace_settings
 from repobrain_engine.hub.ask_execution import _run_with_optional_stream
 from repobrain_engine.hub.ask_readers import answer_from_documents

@@ -222,7 +222,7 @@ rb-setup
 rb-refresh
 
 # 3. Verificar base de conocimiento
-rb report  # Muestra módulos detectados, lenguajes, etc.
+rb refresh --status
 
 # 4. Comenzar a hacer preguntas
 rb-ask "¿Cómo funciona la autenticación?"
@@ -249,7 +249,7 @@ rb-ask "¿Qué cambió en el módulo auth?"
 rb-ask "¿Dónde está la conexión de base de datos?"
 
 # Verificar estado de actualización
-rb report
+rb refresh --status
 
 # Forzar actualización completa (no incremental)
 rb-refresh --full
@@ -271,7 +271,7 @@ cat .env | grep OPENAI
 
 ```bash
 # Verificar estado de actualización
-rb report
+rb refresh --status
 
 # Forzar actualización completa (no incremental)
 rb-refresh --full
@@ -285,7 +285,7 @@ cat .repobrain/current.json
 
 Posibles causas:
 1. Base de conocimiento no generada o obsoleta → Ejecutar `rb-refresh`
-2. Módulo no detectado por el escáner → Verificar salida de `rb report`
+2. Módulo no detectado por el escáner → Verificar salida de `rb context --file <path>`
 3. Pregunta enrutada al módulo incorrecto → Probar pregunta más específica
 
 ## 🔗 Integración MCP

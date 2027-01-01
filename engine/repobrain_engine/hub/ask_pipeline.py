@@ -1,9 +1,4 @@
-"""Ask pipeline — answer questions about the project.
-
-Orchestrates version selection, host-runner / provider execution, and
-agent-doc routing. Context builders live in :mod:`ask_context` and code
-retrieval helpers live in :mod:`ask_retrieval`.
-"""
+"""Route project questions to evidence, advisory knowledge and the configured answer provider."""
 from __future__ import annotations
 
 import asyncio
@@ -15,6 +10,14 @@ from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 
 from repobrain_engine._answer_format import WORKSPACE_CHANGE_SUFFIX
+from repobrain_engine.hub._providers import (
+    get_provider_chain,
+    run_with_provider_failover,
+)
+from repobrain_engine.hub._providers import (
+    is_retryable_provider_error as _is_retryable_ask_error,
+)
+from repobrain_engine.hub._utils import api_concurrency, redact_secrets
 from repobrain_engine.hub.ask_context import (  # noqa: F401
     _build_ask_context,
     _build_graph_skill_context,
@@ -22,8 +25,8 @@ from repobrain_engine.hub.ask_context import (  # noqa: F401
     _build_workspace_health_notices,
     _count_commit_lag,
     _get_refresh_commit_lag,
-    _is_structure_query,
     _host_routing_map,
+    _is_structure_query,
     _iter_agent_docs,
     _load_degraded_status_modules,
     _load_project_context,
@@ -35,21 +38,15 @@ from repobrain_engine.hub.ask_context import (  # noqa: F401
     _read_context_file,
     _structured_artifacts_available,
 )
-from repobrain_engine.hub._providers import (
-    get_provider_chain,
-    is_retryable_provider_error as _is_retryable_ask_error,
-    run_with_provider_failover,
-)
-from repobrain_engine.hub._utils import api_concurrency, redact_secrets
 from repobrain_engine.hub.ask_documents import host_knowledge
 from repobrain_engine.hub.ask_evidence import answer_from_context
-from repobrain_engine.hub.ask_readers import answer_from_documents
-from repobrain_engine.hub.ask_result import AnswerResult, as_answer
 from repobrain_engine.hub.ask_execution import (  # noqa: F401 - existing direct callers
     _consume_stream_events,
     _get_ask_retry_config,
     _run_with_optional_stream,
 )
+from repobrain_engine.hub.ask_readers import answer_from_documents
+from repobrain_engine.hub.ask_result import AnswerResult, as_answer
 from repobrain_engine.hub.ask_retrieval import (  # noqa: F401
     _build_retrieval_semantic_answer,
     _extract_blueprints_from_app,
@@ -177,6 +174,7 @@ async def ask_result(
 async def _ask_selected_generation(workspace: Path, question: str) -> AnswerResult:
     """Answer a question about the project against the selected knowledge root."""
     from repobrain_engine.config import get_settings
+
     from .host_runner import configured_host_runner
 
     api_concurrency()
@@ -329,7 +327,7 @@ async def _review_tools(enabled: bool):
         try:
             await manager.initialize()
             tools = manager.get_all_tools_as_callables()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - hide credentials from transport exceptions
             raise RuntimeError(f"MCP initialization failed: {redact_secrets(exc)}") from None
         yield tools
     finally:
@@ -393,7 +391,6 @@ def _inject_living_knowledge_into_packet(
         return packet
     lk_block = {
         "priority": "highest",
-        "guardrails": living_result["guardrails"],
         "pitfalls": living_result["pitfalls"],
         "decisions": living_result["decisions"],
         "rules": [living_result["rules"]] if living_result["rules"] is not None else [],

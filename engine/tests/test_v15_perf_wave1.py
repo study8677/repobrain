@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import ast
-import io
 import json
 import os
 import random
@@ -12,52 +11,21 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-
 from repobrain_engine.hub import (
-    _guardrail_matchers as matchers,
     _merkle,
-    ask_retrieval as ask,
     context_index,
-    context_packing as packing,
     context_pipeline,
     module_grouping,
     scanner,
     structure,
 )
+from repobrain_engine.hub import ask_retrieval as ask
+from repobrain_engine.hub import context_packing as packing
 from repobrain_engine.hub._utils import committed_inputs
-from repobrain_engine.hub.language_adapters.typescript_adapter import TypeScriptLanguageAdapter
+from repobrain_engine.hub.language_adapters.typescript_adapter import (
+    TypeScriptLanguageAdapter,
+)
 from repobrain_engine.hub.storage import atomic_write_text
-
-
-def test_guardrail_offsets_reused_only_for_the_same_source_and_newlines():
-    js = matchers.Source("app.ts", "// Foo()\u2028Foo()\u2029'Foo()'\r\nFoo()")
-    py = matchers.Source("app.py", "from pkg import Ｆoo as f\r\n# Foo()\r\nf()\r\n")
-    with patch.object(matchers, "_line_starts", wraps=matchers._line_starts) as starts:
-        for _ in range(10):
-            for source, raw, masked in ((js, [1, 2, 3, 4], [2, 4]), (py, [2], [])):
-                for text, expected in ((source.text, raw), (source.code, masked)):
-                    hits = matchers.match_regex(text, source.path, "Foo", strip_trivia=False)
-                    assert [h["line"] for h in hits] == expected
-            assert py.match_call_universal("pkg.Foo") == [
-                {"line": 3, "column": 1, "actual_backend": "python_ast"}
-            ]
-            assert js.match_call_universal("Foo") == [
-                {"line": n, "column": 1, "actual_backend": "universal_lexer"} for n in (2, 4)
-            ]
-        assert starts.call_count == 4
-        assert [h["line"] for h in matchers.match_regex(js.text, "app.go", "Foo", strip_trivia=False)] == [
-            1, 1, 1, 2,
-        ]
-        assert starts.call_count == 5
-    partial = matchers.Source("bad.py", "if :")
-    assert partial.match_call_universal("absent", allow_partial=True) == []
-    with pytest.raises(SyntaxError):
-        partial.match_call_universal("absent")
-    with patch.object(matchers.re, "compile", wraps=matchers.re.compile) as compile_pattern:
-        assert js.match_call_universal("pkg.absent") == []
-        js.match_call_universal("Foo")[0]["line"] = 0
-        assert js.match_call_universal("Foo")[0]["line"] == 2
-        compile_pattern.assert_not_called()
 
 
 def test_retrieval_one_walk_and_exact_calls_per_name(tmp_path, monkeypatch):
@@ -204,7 +172,13 @@ def _serialized(out):
 
 def _reference_reminders(out, living, budget):
     """Slow oracle for this fixture. Trial every edit against the complete JSON."""
-    lk = out["living_knowledge"]
+    fields = ("warnings", "pitfalls", "decisions", "rules")
+    lk = {"priority": "highest", **{key: [] for key in fields},
+          "omitted": sum(len(living[key]) for key in fields)}
+    packed = packing._insert_living_knowledge_top(out, lk)
+    if len(_serialized(packed)) > budget:
+        return out
+    out = packed
 
     def fits():
         return len(_serialized(out)) <= budget
@@ -220,21 +194,9 @@ def _reference_reminders(out, living, budget):
             lk[field].pop()
         lk["omitted"] += 1
 
-    for warning in living["warnings"]:
-        append("warnings", warning)
-    for field in ("pitfalls", "guardrails"):
-        for index, compact in enumerate(lk[field]):
-            original = next(x for x in living[field] if x["id"] == compact["id"])
-            if original.get("pitfall_id"):
-                continue
-            lk[field][index] = original
-            if not fits():
-                lk[field][index] = compact
-    for pitfall in living["pitfalls"]:
-        if not pitfall.get("guardrail"):
-            append("pitfalls", pitfall)
-    for decision in living["decisions"]:
-        append("decisions", decision)
+    for field in ("warnings", "pitfalls", "decisions"):
+        for item in living[field]:
+            append(field, item)
     for rule in living["rules"]:
         content = rule["content"]
         lk["rules"].append(rule)
@@ -253,16 +215,14 @@ def _reference_reminders(out, living, budget):
                 lk["rules"].pop()
                 continue
         lk["omitted"] -= 1
-    lk["pitfalls"].sort(key=lambda p: {"needs_review": 1, "expired": 2}.get(p["status"], 0))
+    return out
 
 
 def test_incremental_budget_matches_full_serialization(monkeypatch):
     text = '金额🙂"\\\n\t '
-    linked = {"id": "bound", "pitfall_id": "old", "pitfall_status": "expired"}
     living = {
-        "guardrails": [linked, {"id": "solo", "matcher": "regex", "details": text * 6}],
         "pitfalls": [
-            {"id": "old", "status": "expired", "guardrail": linked, "details": text * 3},
+            {"id": "old", "status": "fresh", "details": text * 3},
             {"id": "new", "status": "fresh", "details": text * 5},
         ],
         "decisions": [{"id": "vote", "decision": text, "details": text * 4}],
@@ -289,21 +249,21 @@ def test_incremental_budget_matches_full_serialization(monkeypatch):
     assert any('"truncated":true' in doc for doc in expected)
 
 
-def test_policy_upgrades_serialize_response_once(monkeypatch):
-    living = {"guardrails": [{"id": str(n), "details": "extra"} for n in range(160)]}
-    out = packing.pack_policy({"schema": "context.v1"}, living, 100000)
+def test_reminders_serialize_response_once(monkeypatch):
+    living = {"pitfalls": [{"id": str(n), "details": "extra"} for n in range(160)]}
+    out = {"schema": "context.v1"}
     size = packing._size
     response_sizes = []
 
     def counted(obj):
-        if obj is out:
+        if isinstance(obj, dict) and "schema" in obj:
             response_sizes.append(size(obj))
         return size(obj)
 
     monkeypatch.setattr(packing, "_size", counted)
-    packing.pack_reminders(out, living, 100000)
+    out = packing.pack_reminders(out, living, 100000)
     assert len(response_sizes) == 1
-    assert out["living_knowledge"]["guardrails"] == living["guardrails"]
+    assert out["living_knowledge"]["pitfalls"] == living["pitfalls"]
 
 
 def test_typescript_shared_views_keep_line_local_declarations(tmp_path):

@@ -5,10 +5,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
 from repobrain_engine.hub.knowledge_graph import build_knowledge_graph
 from repobrain_engine.hub.language_adapters import get_language_adapter
-from repobrain_engine.hub.language_adapters.treesitter_adapter import TreeSitterLanguageAdapter
+from repobrain_engine.hub.language_adapters.treesitter_adapter import (
+    TreeSitterLanguageAdapter,
+)
 from repobrain_engine.hub.scanner import full_scan
 from repobrain_engine.hub.semantic_index import analyze_source_file
 
@@ -53,55 +54,55 @@ def test_rust_adapter_extracts_symbols_imports_entrypoints_and_graph_edges(tmp_p
 def test_java_cpp_csharp_ruby_kotlin_extract_symbols_and_imports(tmp_path: Path) -> None:
     samples = {
         "src/App.java": (
-            "package com.acme.app;\n"
+            ("package com.acme.app;\n"
             "import com.acme.core.Service;\n"
             "public class App {\n"
             "    public static void main(String[] args) {}\n"
-            "}\n",
+            "}\n"),
             "Java",
             {"App", "main"},
             "com.acme.core.Service",
             True,
         ),
         "src/engine.cpp": (
-            '#include "engine.h"\n'
+            ('#include "engine.h"\n'
             "namespace core {\n"
             "class Runner { public: void start() {} };\n"
             "}\n"
-            "int main() { return 0; }\n",
+            "int main() { return 0; }\n"),
             "C++",
             {"Runner", "start", "main"},
             "engine.h",
             True,
         ),
         "src/UserService.cs": (
-            "using System;\n"
+            ("using System;\n"
             "namespace Demo {\n"
             "    public interface IRepo {}\n"
             "    public class UserService { public void Run() {} }\n"
-            "}\n",
+            "}\n"),
             "C#",
             {"IRepo", "UserService", "Run"},
             "System",
             False,
         ),
         "lib/worker.rb": (
-            'require_relative "helper"\n'
+            ('require_relative "helper"\n'
             "module App\n"
             "  class Worker\n"
             "    def perform; end\n"
             "  end\n"
-            "end\n",
+            "end\n"),
             "Ruby",
             {"App", "Worker", "perform"},
             "helper",
             False,
         ),
         "src/Main.kt": (
-            "package com.demo\n"
+            ("package com.demo\n"
             "import com.demo.Util\n"
             "class Engine { fun run() {} }\n"
-            "fun main() {}\n",
+            "fun main() {}\n"),
             "Kotlin",
             {"Engine", "run", "main"},
             "com.demo.Util",

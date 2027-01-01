@@ -2,19 +2,31 @@
 from __future__ import annotations
 
 import json
-import subprocess
 
 import pytest
-
 from repobrain_engine.config import reset_settings
+from repobrain_engine.hub._utils import run_git
 from repobrain_engine.hub.contracts import RefreshStatus
 from repobrain_engine.hub.incremental import build_workspace_snapshot
-from repobrain_engine.hub.refresh_lifecycle import generation_config, load_baseline, save_recovery
+from repobrain_engine.hub.refresh_lifecycle import (
+    generation_config,
+    load_baseline,
+    save_recovery,
+)
 from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
 from repobrain_engine.hub.storage import (
-    atomic_write_json, atomic_write_text, create_generation, knowledge_root,
+    atomic_write_json,
+    atomic_write_text,
+    create_generation,
+    knowledge_root,
     read_current_pointer,
 )
+
+
+def _git(workspace, *args: str) -> str:
+    result = run_git(args, cwd=workspace)
+    result.check_returncode()
+    return result.stdout.strip()
 
 
 @pytest.fixture
@@ -39,7 +51,7 @@ def full_worker(monkeypatch):
 
     async def build(workspace, *, resume=False):
         calls.append((knowledge_root(workspace), resume))
-        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=workspace, text=True).strip()
+        head = _git(workspace, "rev-parse", "HEAD")
         snapshot = build_workspace_snapshot(workspace, head)
         for group in snapshot["groups"].values():
             atomic_write_text(knowledge_root(workspace) / group["artifact_path"], "# Complete source knowledge\n")
@@ -77,8 +89,8 @@ async def test_full_always_starts_new_generation(project, full_worker):
 async def test_changed_commit_selects_incremental(project, full_worker, monkeypatch):
     await refresh_pipeline(project)
     (project / "src" / "service.py").write_text("def price():\n    return 12\n")
-    subprocess.run(["git", "add", "src/service.py"], cwd=project, check=True)
-    subprocess.run(["git", "commit", "-qm", "修改价格"], cwd=project, check=True)
+    _git(project, "add", "src/service.py")
+    _git(project, "commit", "-qm", "修改价格")
     calls = []
 
     async def incremental(workspace, *, config, baseline_pointer):
@@ -98,8 +110,8 @@ async def test_grouping_upgrade_rebuilds_after_readme_change(project, full_worke
     # Reproduce the v1 layout: the tiny remainder joined the full 50-file group.
     for i in range(50):
         (project / "src" / f"part{i}.py").write_text("value = 1\n", encoding="utf-8")
-    subprocess.run(["git", "add", "src"], cwd=project, check=True)
-    subprocess.run(["git", "commit", "-qm", "51 source files"], cwd=project, check=True)
+    _git(project, "add", "src")
+    _git(project, "commit", "-qm", "51 source files")
     with monkeypatch.context() as old:
         old.setattr(incremental, "GROUPING_VERSION", "functional-groups-v1")
         old.setattr(module_grouping, "MAX_FILES_PER_GROUP", 51)
@@ -111,8 +123,8 @@ async def test_grouping_upgrade_rebuilds_after_readme_change(project, full_worke
     assert (await incremental.incremental_refresh(project)).overall_status == "unresolved"
 
     (project / "README.md").write_text("# Project\n", encoding="utf-8")
-    subprocess.run(["git", "add", "README.md"], cwd=project, check=True)
-    subprocess.run(["git", "commit", "-qm", "docs only"], cwd=project, check=True)
+    _git(project, "add", "README.md")
+    _git(project, "commit", "-qm", "docs only")
 
     async def fail(workspace, *, resume=False):
         return RefreshStatus(refresh_run_id="failure", overall_status="partial")
@@ -142,8 +154,8 @@ async def test_grouping_upgrade_recovers_kebab_case_source_at_same_head(project,
     bundle = "src/index-009ZE0m4.js"
     for path in (source, bundle):
         (project / path).write_text("export function run() { return 1; }\n", encoding="utf-8")
-    subprocess.run(["git", "add", "src"], cwd=project, check=True)
-    subprocess.run(["git", "commit", "-qm", "JavaScript source and bundle"], cwd=project, check=True)
+    _git(project, "add", "src")
+    _git(project, "commit", "-qm", "JavaScript source and bundle")
     head = incremental.get_head_sha(project)
 
     # Model the old v3 filter on the same committed tree. Only the model worker
@@ -178,6 +190,7 @@ async def test_grouping_upgrade_recovers_kebab_case_source_at_same_head(project,
 @pytest.fixture
 def no_semantic_impact(monkeypatch):
     from types import SimpleNamespace
+
     from agents import Runner
     from repobrain_engine.hub import agents, impact
     from repobrain_engine.hub.contracts import ImpactDecision, ImpactVerification
@@ -205,16 +218,16 @@ async def test_refresh_rebuilds_relocated_group_documents(project, full_worker, 
     (src / "service.py").unlink()
     for i in range(50 if split else 51):
         (src / f"part{i:02}.py").write_text("value = 1\n", encoding="utf-8")
-    subprocess.run(["git", "add", "src"], cwd=project, check=True)
-    subprocess.run(["git", "commit", "-qm", "baseline"], cwd=project, check=True)
+    _git(project, "add", "src")
+    _git(project, "commit", "-qm", "baseline")
     await refresh_pipeline(project)
 
     if split:
         (src / "part50.py").write_text("value = 1\n", encoding="utf-8")
     else:
         (src / "part50.py").unlink()
-    subprocess.run(["git", "add", "src"], cwd=project, check=True)
-    subprocess.run(["git", "commit", "-qm", "change group layout"], cwd=project, check=True)
+    _git(project, "add", "src")
+    _git(project, "commit", "-qm", "change group layout")
 
     assert (await refresh_pipeline(project)).overall_status == "success"
     _, snapshot = load_baseline(project, generation_config())
@@ -236,8 +249,8 @@ async def test_incomplete_incremental_generation_is_never_promoted(
     await refresh_pipeline(project)
     pointer = read_current_pointer(project)
     (project / "README.md").write_text("# New title\n", encoding="utf-8")
-    subprocess.run(["git", "add", "README.md"], cwd=project, check=True)
-    subprocess.run(["git", "commit", "-qm", "docs only"], cwd=project, check=True)
+    _git(project, "add", "README.md")
+    _git(project, "commit", "-qm", "docs only")
 
     def incomplete(workspace, *args):
         (knowledge_root(workspace) / missing).unlink()
@@ -270,6 +283,7 @@ async def test_legacy_scan_only_is_not_complete_baseline(project, full_worker):
 @pytest.mark.parametrize("failure", ["partial", "exception", "cancel"])
 async def test_first_build_failure_is_automatically_resumed(project, full_worker, monkeypatch, failure):
     import asyncio
+
     from repobrain_engine.hub import refresh_pipeline as pipeline
 
     build = pipeline._refresh_pipeline_into_generation
@@ -349,13 +363,13 @@ async def test_config_change_rebuilds_and_does_not_resume_old_task(project, full
 
 @pytest.mark.asyncio
 async def test_changed_head_and_corrupt_recovery_records_are_not_reused(project, full_worker):
-    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=project, text=True).strip()
+    head = _git(project, "rev-parse", "HEAD")
     stale = create_generation(project, "stale", clone_active=False)
     save_recovery(stale, mode="full", target_head=head,
                   baseline_generation=None, config=generation_config())
     broken = create_generation(project, "z-broken", clone_active=False)
     atomic_write_text(broken / "resume.json", "broken")
-    subprocess.run(["git", "commit", "--allow-empty", "-qm", "新版本"], cwd=project, check=True)
+    _git(project, "commit", "--allow-empty", "-qm", "新版本")
     result = await refresh_pipeline(project)
     assert not result.resumed and full_worker[-1][0] not in {stale, broken}
 
@@ -396,12 +410,13 @@ def test_credentials_are_not_persisted_in_recovery_metadata(project, monkeypatch
 @pytest.mark.asyncio
 async def test_root_level_code_full_build_has_valid_incremental_baseline(project, monkeypatch):
     from types import SimpleNamespace
+
     from agents import Runner
     from repobrain_engine.hub import agents
 
     (project / "entry.py").write_text("def main():\n    return 42\n")
-    subprocess.run(["git", "add", "entry.py"], cwd=project, check=True)
-    subprocess.run(["git", "commit", "-qm", "添加根目录入口"], cwd=project, check=True)
+    _git(project, "add", "entry.py")
+    _git(project, "commit", "-qm", "添加根目录入口")
     monkeypatch.setattr(agents, "create_model", lambda _: "test-model")
     calls = []
 
@@ -428,7 +443,6 @@ async def test_full_refresh_rejects_colliding_module_docs_before_writing(project
     from types import SimpleNamespace
 
     from agents import Runner
-
     from repobrain_engine.hub import agents
     from repobrain_engine.hub._utils import run_git
     from repobrain_engine.hub.refresh_result import format_refresh_result
@@ -503,7 +517,7 @@ async def test_compact_target_is_scoped_and_controls_resume(project, full_worker
     from repobrain_engine.config import use_workspace_settings
 
     default = generation_config()
-    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=project, text=True).strip()
+    head = _git(project, "rev-parse", "HEAD")
     other = project.parent / "other-settings"
     other.mkdir()
     (other / ".env").write_text("RB_MODULE_DOC_TARGET_CHARS=4000\n", encoding="utf-8")

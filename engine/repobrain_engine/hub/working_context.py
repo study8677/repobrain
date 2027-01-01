@@ -1,15 +1,15 @@
 """Transient source context for questions against committed knowledge."""
 from __future__ import annotations
 
+import hashlib
+import os
+import re
+import stat
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-import hashlib
-import os
 from pathlib import Path
-import re
-import stat
-from typing import Iterator
 
 from repobrain_engine.hub._utils import redact_secrets, run_git
 
@@ -23,7 +23,8 @@ class WorkingContext:
     fingerprint: str = ""
 
 
-_current: ContextVar[WorkingContext] = ContextVar("ask_working_context", default=WorkingContext())
+_EMPTY_CONTEXT = WorkingContext()
+_current: ContextVar[WorkingContext] = ContextVar("ask_working_context", default=_EMPTY_CONTEXT)
 _STATUS_PATHS = ["--", ".", ":(exclude).repobrain", ":(exclude).repobrain/**"]
 _EXCLUDED_LOCKFILES = frozenset({
     "package-lock.json",

@@ -3,7 +3,6 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
 from repobrain_engine.hub.pipeline import (
     _build_ask_context,
     _format_scan_report,
@@ -123,6 +122,7 @@ async def test_refresh_pipeline_creates_conventions(
 
     with patch.dict("sys.modules", {"agents": mock_agents_module}):
         import importlib
+
         import repobrain_engine.hub.pipeline as pipeline_mod
         importlib.reload(pipeline_mod)
 
@@ -208,8 +208,8 @@ async def test_generic_host_runner_full_refresh_promotes_generation(
     (tmp_path / "test_main.py").write_text("TEST_ONLY_BODY = 2\n", encoding="utf-8")
     commit_workspace(tmp_path)
 
-    from repobrain_engine.config import reset_settings
     import repobrain_engine.hub.refresh_pipeline as refresh_mod
+    from repobrain_engine.config import reset_settings
     from repobrain_engine.hub.storage import active_generation_root
 
     reset_settings()
@@ -262,11 +262,10 @@ async def test_failed_map_write_prevents_full_refresh_promotion(
     (tmp_path / "main.py").write_text("value = 1\n", encoding="utf-8")
     commit_workspace(tmp_path)
 
-    from repobrain_engine.config import reset_settings
     import repobrain_engine.hub.refresh_pipeline as refresh_mod
-    from repobrain_engine.hub.storage import active_generation_root
-
+    from repobrain_engine.config import reset_settings
     from repobrain_engine.hub import incremental_artifacts
+    from repobrain_engine.hub.storage import active_generation_root
 
     save = incremental_artifacts.atomic_write_text
 
@@ -596,6 +595,7 @@ def test_ask_tools_can_be_wrapped_for_answer_agent() -> None:
     agents at runtime. This test guards that the wiring exists and produces
     the SDK FunctionTool objects the Agent constructor expects."""
     from pathlib import Path
+
     from repobrain_engine.hub.agents import _wrap_tools
     from repobrain_engine.hub.ask_tools import create_ask_tools
 

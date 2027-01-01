@@ -1,35 +1,15 @@
-"""RepoBrain Knowledge Hub — MCP Server.
-
-Expose local evidence through `get_context` and single-workspace Q&A and
-refresh through `ask_project` and `refresh_project`. In --project mode
-only the read-only evidence tool is exposed.
-
-Usage (stdio transport):
-    python -m repobrain_engine.hub.mcp_server --workspace /path/to/project
-
-Or via the installed entry-point:
-    rb-mcp --workspace /path/to/project
-
-Then configure in Claude Code's MCP settings (~/.claude/mcp.json):
-    {
-      "mcpServers": {
-        "repobrain": {
-          "command": "rb-mcp",
-          "args": ["--workspace", "/path/to/your/project"]
-        }
-      }
-    }
-"""
+"""Serve workspace-scoped evidence, Ask and advisory project knowledge over MCP stdio."""
 from __future__ import annotations
 
 import asyncio
 import os
 import sys
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
-from typing import Annotated, Any, Callable, Literal
+from typing import Annotated, Any, Literal
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
@@ -38,7 +18,8 @@ from pydantic import Field, ValidationError
 from repobrain_engine.config import use_workspace_settings
 from repobrain_engine.hub._utils import redact_secrets as _redact_secrets
 from repobrain_engine.hub.context_pipeline import MAX_BUDGET, MIN_BUDGET
-from repobrain_engine.hub.pitfall_extraction import MAX_COMMITS
+
+from .mcp_workspace import _resolve_workspace, _usable, _workspace_for_request
 
 _ROOTS_TIMEOUT_SECONDS = 5.0
 
@@ -151,7 +132,7 @@ def _format_tool_error(tool_name: str, exc: Exception) -> str:
 
 async def _run_mutation(operation: Callable[[], dict[str, Any]]) -> dict[str, Any]:
     """Cancelling an await does not stop an already running thread."""
-    from repobrain_engine.hub.living_knowledge import cancellable_mutation
+    from .pitfalls.files import cancellable_mutation
 
     cancelled = Event()
     with cancellable_mutation(cancelled):
@@ -160,87 +141,6 @@ async def _run_mutation(operation: Callable[[], dict[str, Any]]) -> dict[str, An
         except asyncio.CancelledError:
             cancelled.set()
             raise
-
-
-def _usable(value: str | None) -> bool:
-    """Ignore empty inputs and unexpanded host placeholders."""
-    return bool(value and value.strip() and "${" not in value)
-
-
-def _resolve_workspace(workspace: str | None) -> Path:
-    """Resolve workspace path from argument, env, or upward-scan from cwd.
-
-    Resolution order:
-      1. --workspace argument (if usable)
-      2. WORKSPACE_PATH env var (if usable)
-      3. Walk up from cwd looking for a `.env` or `.git` marker — the
-         common signature of a project root. This rescues cases where an
-         MCP host doesn't substitute variables and spawns the server from
-         a non-project cwd (cache dir, /, etc.).
-      4. cwd as last resort.
-
-    Treats values containing un-expanded `${...}` placeholders as missing.
-    """
-    if _usable(workspace):
-        resolved = Path(workspace).expanduser().resolve()
-        print(f"[rb-mcp] workspace from --arg: {resolved}", file=sys.stderr)
-        return resolved
-    env = os.environ.get("WORKSPACE_PATH", "")
-    if _usable(env):
-        resolved = Path(env).expanduser().resolve()
-        print(f"[rb-mcp] workspace from WORKSPACE_PATH env: {resolved}", file=sys.stderr)
-        return resolved
-
-    cwd = Path.cwd().resolve()
-    for d in [cwd, *cwd.parents]:
-        if (d / ".env").is_file() or (d / ".git").exists():
-            print(
-                f"[rb-mcp] workspace auto-detected by scanning up from cwd ({cwd}): {d}",
-                file=sys.stderr,
-            )
-            return d
-    print(f"[rb-mcp] workspace fallback to cwd (no .env/.git found upward): {cwd}", file=sys.stderr)
-    return cwd
-
-
-def _root_uri_to_path(uri: str) -> Path | None:
-    """Accept local, absolute file URIs, including Windows drive letters."""
-    from urllib.parse import urlparse
-    from urllib.request import url2pathname
-
-    parsed = urlparse(uri)
-    if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
-        return None
-    path = Path(url2pathname(parsed.path))
-    return path.resolve() if path.is_absolute() else None
-
-
-async def _workspace_for_request(fallback: Path, ctx: Context | None) -> Path:
-    """Only auto-detected workspaces consult client roots. Never cache a session root."""
-    if ctx is None:
-        return fallback
-    session = ctx.request_context.session
-    params = session.client_params
-    if params is None or params.capabilities.roots is None:
-        return fallback
-    try:
-        result = await asyncio.wait_for(session.list_roots(), timeout=_ROOTS_TIMEOUT_SECONDS)
-    except asyncio.TimeoutError:
-        raise ValueError(
-            "MCP roots/list timed out. Start rb-mcp with --workspace to select a repository."
-        ) from None
-    if not result.roots:
-        return fallback
-    roots = {_root_uri_to_path(str(root.uri)) for root in result.roots}
-    if len(roots) != 1:
-        raise ValueError(
-            "Ambiguous MCP roots. Start rb-mcp with --workspace for one repository "
-            "or --project for a repository manifest."
-        )
-    root = roots.pop()
-    if root is None or not root.is_dir():
-        raise ValueError("MCP root must be an existing local directory. Specify --workspace.")
-    return root
 
 
 def serve(workspace: Path, *, discover_roots: bool = False, project: str | None = None) -> None:
@@ -254,10 +154,8 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
         instructions += (
             " Use ask_project for a separate model-generated answer. "
             "Use refresh_project to update the knowledge base when requested. "
-            "Use extract_pitfalls to preview Git lessons and log_mistake to capture an advisory draft. "
-            "Use record_pitfall, record_decision, and check_guardrails to manage "
-            "and verify living project knowledge. Use diagnose_living_knowledge to inspect "
-            "store integrity and freshness without writing."
+            "Use list_pitfalls to find relevant lessons and record_pitfall to save advice. "
+            "Use diagnose_living_knowledge to inspect freshness."
         )
     mcp = RepoBrainMCP("RepoBrain Knowledge Hub", instructions=instructions)
 
@@ -265,7 +163,7 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
         if project is not None or not discover_roots:
             return workspace
         with _tool_errors("roots/list"):
-            return await _workspace_for_request(workspace, ctx)
+            return await _workspace_for_request(workspace, ctx, _ROOTS_TIMEOUT_SECONDS)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     async def get_context(
@@ -367,244 +265,21 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
                 f"  {rb_dir / 'structure.md'}"
             )
 
-    async def record_pitfall(
-        title: str,
-        symptom: str,
-        prevention_rule: str,
-        root_cause: str = "",
-        scope: list[str] | None = None,
-        anchors: list[str | dict[str, Any]] | None = None,
-        terms: list[str] | None = None,
-        expires_at: str | None = None,
-        pitfall_id: str | None = None,
-        forbidden_regex: str | None = None,
-        scope_glob: list[str] | None = None,
-        exclude_glob: list[str] | None = None,
-        case_sensitive: bool = True,
-        guardrail_message: str | None = None,
-        dry_run: bool = False,
-        ctx: Context = None,
+    async def invoke_local(
+        name: str, ctx: Context | None, operation: Callable[..., dict[str, Any]], **kwargs: Any,
     ) -> dict[str, Any]:
-        """Record a project pitfall in .repobrain/pitfalls.jsonl.
-
-        Fresh, confident recurrences graduate only with an executable matcher.
-        Prose alone becomes an advisory reminder. An explicit forbidden_regex
-        can graduate on the first occurrence.
-
-        Anchors accept workspace-relative strings ("path", "path:line",
-        "path:start-end") or objects with file, line, end_line, quote, symbol.
-
-        Returns the verified pitfall record plus recording metadata
-        (action, match, similarity, escalated), recurrence_count, status, and
-        guardrail. Includes confidence, decay_factor, promotion_eligible,
-        promotion_reason, match_score and match_reason. Set dry_run to preview
-        the result without changing any files.
-        """
-        from repobrain_engine.hub.living_knowledge import (
-            record_pitfall as _record_pitfall,
-        )
-
+        """Pass request-local settings to the worker and redact errors before leaving that scope."""
         target = await resolve(ctx)
-
-        def _run() -> dict[str, Any]:
-            with use_workspace_settings(target):
-                return _record_pitfall(
-                    target,
-                    title=title,
-                    symptom=symptom,
-                    prevention_rule=prevention_rule,
-                    root_cause=root_cause,
-                    scope=scope,
-                    anchors=anchors,
-                    terms=terms,
-                    expires_at=expires_at,
-                    pitfall_id=pitfall_id,
-                    forbidden_regex=forbidden_regex,
-                    scope_glob=scope_glob,
-                    exclude_glob=exclude_glob,
-                    case_sensitive=case_sensitive,
-                    guardrail_message=guardrail_message,
-                    dry_run=dry_run,
-                )
-
-        with _tool_errors("record_pitfall"):
-            return await _run_mutation(_run)
-
-    async def record_decision(
-        decision: str,
-        rationale: str,
-        title: str | None = None,
-        invariants: list[str] | None = None,
-        scope: list[str] | None = None,
-        anchors: list[str | dict[str, Any]] | None = None,
-        expires_at: str | None = None,
-        decision_id: str | None = None,
-        also_append_log_md: bool = True,
-        dry_run: bool = False,
-        ctx: Context = None,
-    ) -> dict[str, Any]:
-        """Record an architectural decision in .repobrain/decisions.jsonl.
-
-        Upserts by decision_id (or deterministic id derived from title and
-        decision) and mirrors new entries into .repobrain/decisions/log.md
-        when also_append_log_md is true. Set dry_run to preview without writing.
-
-        Anchors accept workspace-relative strings ("path", "path:line",
-        "path:start-end") or objects with file, line, end_line, quote, symbol.
-
-        Returns the verified decision record plus recording metadata
-        (action: created/updated, log_md).
-        """
-        from repobrain_engine.hub.living_knowledge import (
-            record_decision as _record_decision,
-        )
-
-        target = await resolve(ctx)
-
-        def _run() -> dict[str, Any]:
-            with use_workspace_settings(target):
-                return _record_decision(
-                    target,
-                    decision=decision,
-                    rationale=rationale,
-                    title=title,
-                    invariants=invariants,
-                    scope=scope,
-                    anchors=anchors,
-                    expires_at=expires_at,
-                    decision_id=decision_id,
-                    also_append_log_md=also_append_log_md,
-                    dry_run=dry_run,
-                )
-
-        with _tool_errors("record_decision"):
-            return await _run_mutation(_run)
-
-    async def extract_pitfalls(
-        since: str | None = None,
-        limit: Annotated[int, Field(strict=True, ge=1, le=MAX_COMMITS)] = 50,
-        ctx: Context = None,
-    ) -> dict[str, Any]:
-        """Preview matched mistakes from fixes, reverts and test-backed changes without writing.
-        since accepts a Git date. limit bounds non-merge commits scanned (1–500).
-        """
-        from repobrain_engine.hub.pitfall_extraction import extract_pitfalls as extract
-
-        target = await resolve(ctx)
-
-        def _run() -> dict[str, Any]:
-            with use_workspace_settings(target):
-                return extract(target, since=since, limit=limit)
-
-        with _tool_errors("extract_pitfalls"):
-            return await asyncio.to_thread(_run)
-
-    async def log_mistake(
-        from_diff: Literal["staged", "working"] | None = None,
-        from_commit: str | None = None,
-        test_failure: str | None = None,
-        dry_run: bool = False,
-        ctx: Context = None,
-    ) -> dict[str, Any]:
-        """Record a corrective diff as an advisory draft. Replay and approval are separate CLI actions.
-
-        Choose from_diff ('staged' or 'working') or from_commit (SHA or HEAD).
-        Include an optional test_failure summary. Use dry_run to preview.
-        """
-        from repobrain_engine.hub.pitfall_extraction import log_mistake as record
-
-        target = await resolve(ctx)
-
-        def _run() -> dict[str, Any]:
-            with use_workspace_settings(target):
-                return record(target, from_diff=from_diff, from_commit=from_commit,
-                              test_failure=test_failure, dry_run=dry_run)
-
-        with _tool_errors("log_mistake"):
-            return await _run_mutation(_run)
-
-    async def rebaseline_anchors(
-        record_id: str | None = None,
-        all_stale: bool = False,
-        kind: Literal["pitfall", "decision"] | None = None,
-        dry_run: bool = True,
-        ctx: Context = None,
-    ) -> dict[str, Any]:
-        """Preview SHA-256 updates by record_id or all_stale. Use dry_run=false only
-        after reviewing refactors. Optional kind selects pitfall or decision.
-        """
-        from repobrain_engine.hub.living_knowledge import rebaseline_stale_anchors
-
-        target = await resolve(ctx)
-
-        def _run() -> dict[str, Any]:
-            with use_workspace_settings(target):
-                return rebaseline_stale_anchors(
-                    target, record_id=record_id, all_stale=all_stale, kind=kind, dry_run=dry_run,
-                )
-
-        with _tool_errors("rebaseline_anchors"):
-            return await _run_mutation(_run)
-
-    async def diagnose_living_knowledge(ctx: Context = None) -> dict[str, Any]:
-        """Report local store integrity, schema, freshness, duplicate and guardrail warnings."""
-        from repobrain_engine.hub.living_knowledge import (
-            diagnose_living_knowledge as diagnose,
-        )
-
-        target = await resolve(ctx)
-
-        def _run() -> dict[str, Any]:
-            with use_workspace_settings(target):
-                return diagnose(target)
-
-        with _tool_errors("diagnose_living_knowledge"):
-            return await asyncio.to_thread(_run)
-
-    async def check_guardrails(
-        target_paths: list[str] | None = None,
-        include_drifted: bool = True,
-        ctx: Context = None,
-    ) -> dict[str, Any]:
-        """Scan the workspace against graduated and manual RepoBrain guardrails.
-
-        Optionally restrict scanning to specific workspace-relative
-        target_paths. Set include_drifted=False to skip guardrails whose
-        source pitfall anchors have drifted.
-
-        Returns status, passed, exit_code, checked_guardrails, checked_files,
-        rule_coverage, coverage_summary, violations with actual_backend, and warnings.
-        Missing or incomplete coverage is distinct from a clean PASS.
-        """
-        from repobrain_engine.hub.living_knowledge import (
-            check_guardrails as _check_guardrails,
-        )
-
-        target = await resolve(ctx)
-
-        def _run() -> dict[str, Any]:
-            with use_workspace_settings(target):
-                return dict(
-                    _check_guardrails(
-                        target,
-                        target_paths=target_paths,
-                        include_drifted=include_drifted,
-                    )
-                )
-
-        with _tool_errors("check_guardrails"):
-            return await asyncio.to_thread(_run)
+        with ExitStack() as scope, _tool_errors(name):
+            scope.enter_context(use_workspace_settings(target))
+            return await _run_mutation(lambda: operation(target, **kwargs))
 
     if project is None:
+        from .pitfalls.mcp import register_knowledge_tools
+
         mcp.tool()(ask_project)
         mcp.tool()(refresh_project)
-        mcp.tool()(record_pitfall)
-        mcp.tool()(log_mistake)
-        mcp.tool()(record_decision)
-        mcp.tool()(rebaseline_anchors)
-        mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))(extract_pitfalls)
-        mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))(check_guardrails)
-        mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))(diagnose_living_knowledge)
+        register_knowledge_tools(mcp, invoke_local)
     mcp.run(transport="stdio")
 
 

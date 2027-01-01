@@ -130,7 +130,8 @@ def get_installed_engine_version() -> str | None:
             [rb_mcp, "--version"],
             check=False,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
         )
     except Exception:
@@ -149,10 +150,11 @@ def get_installed_cli_version() -> str | None:
         return None
     try:
         completed = subprocess.run(
-            [rb, "version"],
+            [rb, "--version"],
             check=False,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
         )
     except Exception:

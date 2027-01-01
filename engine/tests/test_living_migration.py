@@ -1,8 +1,12 @@
+"""Verify legacy knowledge stays readable and migrations preserve the original files."""
+
 import json
 from pathlib import Path
 
 import pytest
 from repobrain_engine.hub import living_knowledge as lk
+from repobrain_engine.hub.pitfalls import files
+from repobrain_engine.hub.pitfalls import store as stores
 from repobrain_engine.hub.storage import atomic_write_text
 
 
@@ -10,7 +14,7 @@ def legacy_stores(root):
     lk.record_pitfall(root, title="Shell", symptom="Breaks quoting", prevention_rule="Avoid shell")
     lk.record_decision(root, decision="Local", rationale="Offline")
     control = root / ".repobrain"
-    for name in ("pitfalls.jsonl", "decisions.jsonl", "guardrails.json"):
+    for name in ("pitfalls.jsonl", "decisions.jsonl"):
         path = control / name
         data = json.loads(path.read_text(encoding="utf-8"))
         data["schema_version"] = 1
@@ -28,44 +32,30 @@ def snapshot(root):
             for p in root.rglob("*") if p.is_file()}
 
 
-def test_migration_repairs_both_copies_of_overlong_generated_id(tmp_path):
-    lk.record_pitfall(tmp_path, title="Retired API", symptom="Bad result", prevention_rule="Use v2",
-                      pitfall_id="short", forbidden_regex="old_api")
+def test_former_rules_become_advice_without_reading_or_replacing_the_rule_file(tmp_path):
+    lk.record_pitfall(tmp_path, title="Retired API", symptom="Bad result", prevention_rule="Use v2")
     control = tmp_path / ".repobrain"
-    pid = "a" * 128
-    old_id = "guardrail-" + pid
-    names = {lk.PITFALLS_FILENAME, lk.GUARDRAILS_FILENAME}
-    for name in names:
-        path = control / name
-        atomic_write_text(path, path.read_text(encoding="utf-8").replace("short", pid))
+    path = control / "pitfalls.jsonl"
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    stored.update(status="graduated_to_guardrail", recurrence_count=2,
+                  guardrail={"forbidden_regex": "[broken", "command": "unused"})
+    atomic_write_text(path, json.dumps(stored))
+    obsolete = control / "guardrails.json"
+    atomic_write_text(obsolete, "invalid legacy data")
     before = snapshot(control)
-    pitfall, = lk.load_pitfalls(tmp_path)
-    rule, = lk.load_guardrails(tmp_path)
-    assert rule == pitfall["guardrail"] and rule["pitfall_id"] == pid
-    assert len(rule["id"]) <= 128 and rule["id"] in rule["ci_check_snippet"]
-    assert lk.diagnose_living_knowledge(tmp_path)["migration_needed"]
+    pitfall, = lk.query_living_knowledge(tmp_path, recurring_only=True)["pitfalls"]
+    assert pitfall["status"] == "advisory_reminder" and pitfall["prevention_rule"] == "Use v2"
+    assert "guardrail" not in pitfall
     preview = lk.migrate_living_knowledge(tmp_path, dry_run=True)
-    assert set(preview["changes"]) == names and snapshot(control) == before
+    assert set(preview["changes"]) == {"pitfalls.jsonl"} and snapshot(control) == before
     done = lk.migrate_living_knowledge(tmp_path)
     assert done["changes"] == preview["changes"]
-    for name in names:
-        backup, = (control / "backups").glob(f"{name}.*.bak")
-        assert backup.read_bytes() == before[Path(name)][0]
-        assert old_id not in (control / name).read_text(encoding="utf-8")
-    assert lk.load_guardrails(tmp_path) == [lk.load_pitfalls(tmp_path)[0]["guardrail"]] == [rule]
+    assert (tmp_path / done["backups"][0]).read_bytes() == before[Path(path.name)][0]
+    assert "guardrail" not in path.read_text(encoding="utf-8")
+    lk.record_pitfall(tmp_path, title="Retired API", symptom="Bad result", prevention_rule="Use v2")
+    assert lk.load_pitfalls(tmp_path)[0]["recurrence_count"] == 3
+    assert snapshot(control)[Path(obsolete.name)] == before[Path(obsolete.name)]
     assert lk.migrate_living_knowledge(tmp_path)["files_changed"] == 0
-
-
-def test_migration_does_not_shorten_invalid_manual_ids(tmp_path):
-    pid = "a" * 119
-    rule = {"id": "guardrail-" + pid, "pitfall_id": pid, "source": "manual", "forbidden_regex": "old_api"}
-    control = tmp_path / ".repobrain"
-    atomic_write_text(control / lk.GUARDRAILS_FILENAME, json.dumps({"schema_version": 2, "guardrails": [rule]}))
-    before = snapshot(control)
-    for read in (lk.load_guardrails, lk.migrate_living_knowledge):
-        with pytest.raises(lk.LivingKnowledgeError, match="guardrail id"):
-            read(tmp_path)
-    assert snapshot(control) == before
 
 
 def test_migration_snapshots_only_changed_stores(tmp_path):
@@ -79,11 +69,11 @@ def test_migration_snapshots_only_changed_stores(tmp_path):
     before = snapshot(control)
     preview = lk.migrate_living_knowledge(tmp_path, dry_run=True)
     assert snapshot(control) == before
-    assert preview["files_changed"] == 3 and preview["backups"] == []
+    assert preview["files_changed"] == 2 and preview["backups"] == []
     assert preview["changes"]["pitfalls.jsonl"]["lines"] == [3]
     done = lk.migrate_living_knowledge(tmp_path)
     assert done["changes"] == preview["changes"]
-    assert len(done["backups"]) == 3
+    assert len(done["backups"]) == 2
     for name in done["changes"]:
         backup, = (control / "backups").glob(f"{name}.*.bak")
         assert backup.read_bytes() == before[Path(name)][0]
@@ -100,7 +90,6 @@ def test_migration_snapshots_only_changed_stores(tmp_path):
 @pytest.mark.parametrize(("filename", "load"), [
     ("pitfalls.jsonl", lk.load_pitfalls),
     ("decisions.jsonl", lk.load_decisions),
-    ("guardrails.json", lk.load_guardrails),
 ])
 def test_future_schema_blocks_reads_writes_and_entire_migration(tmp_path, filename, load):
     control = legacy_stores(tmp_path)
@@ -127,7 +116,7 @@ def test_failed_backup_does_not_replace_any_sources(tmp_path, monkeypatch):
             raise OSError("disk full")
         atomic_write_text(path, *args, **kwargs)
 
-    monkeypatch.setattr(lk, "atomic_write_text", fail_on_second)
+    monkeypatch.setattr(stores, "atomic_write_text", fail_on_second)
     with pytest.raises(OSError, match="disk full"):
         lk.migrate_living_knowledge(tmp_path)
     assert all(snapshot(control)[name] == info for name, info in before.items())
@@ -140,12 +129,12 @@ def test_ordinary_write_also_backs_up_only_affected_legacy_files(tmp_path):
     lk.record_pitfall(tmp_path, **args, dry_run=True)
     assert before == snapshot(control)
     lk.record_pitfall(tmp_path, **args)
-    assert len(list((control / "backups").glob("*.bak"))) == 2
+    assert len(list((control / "backups").glob("*.bak"))) == 1
     report = lk.migrate_living_knowledge(tmp_path, dry_run=True)
     assert set(report["changes"]) == {"decisions.jsonl"}
 
 
-@pytest.mark.parametrize("content", [None, '{"schema_version":2,"guardrails":[]}',
+@pytest.mark.parametrize("content", [None, " ",
                                      '{"schema_version":99}', '{bad'])
 def test_migration_without_a_lock_has_no_preflight_side_effects(tmp_path, content):
     root = tmp_path / "checkout"
@@ -154,10 +143,10 @@ def test_migration_without_a_lock_has_no_preflight_side_effects(tmp_path, conten
     assert not root.exists()
     root.mkdir()
     if content:
-        atomic_write_text(root / ".repobrain/guardrails.json", content)
+        atomic_write_text(root / ".repobrain/pitfalls.jsonl", content)
     before = snapshot(root)
     for preview in (True, False):
-        if content and "guardrails" not in content:
+        if content and content.strip():
             with pytest.raises(lk.LivingKnowledgeError):
                 lk.migrate_living_knowledge(root, dry_run=preview)
         else:
@@ -167,7 +156,7 @@ def test_migration_without_a_lock_has_no_preflight_side_effects(tmp_path, conten
 
 
 @pytest.mark.parametrize("name", [
-    "", "rules.md", "pitfalls.jsonl", "decisions.jsonl", "guardrails.json",
+    "", "rules.md", "pitfalls.jsonl", "decisions.jsonl",
     "decisions", "decisions/log.md", "living_knowledge.lock", "backups",
 ])
 def test_control_symlinks_never_read_or_replace_external_files(tmp_path, name):
@@ -193,7 +182,8 @@ def test_control_symlinks_never_read_or_replace_external_files(tmp_path, name):
         raise
     before = snapshot(outside)
     if name == "backups":
-        atomic_write_text(control / "guardrails.json", '{"schema_version":1,"guardrails":[]}')
+        old = legacy_stores(tmp_path / "legacy")
+        atomic_write_text(control / "pitfalls.jsonl", (old / "pitfalls.jsonl").read_text(encoding="utf-8"))
     if name not in ("decisions", "decisions/log.md", "rules.md"):
         with pytest.raises(lk.LivingKnowledgeError, match="symlink"):
             lk.migrate_living_knowledge(root)
@@ -238,17 +228,17 @@ def test_concurrent_first_writers_do_not_resolve_busy_lock_file(tmp_path, monkey
 
     def acquire(_):
         start.wait(timeout=5)
-        with lk._store_lock(root) as locked:
+        with files._store_lock(root) as locked:
             return locked
 
     monkeypatch.setattr(Path, "resolve", resolve_during_creation)
     with ThreadPoolExecutor(max_workers=4) as pool:
         assert list(pool.map(acquire, range(4))) == [True] * 4
-    with lk._store_lock(root, read_only=True) as locked:
+    with files._store_lock(root, read_only=True) as locked:
         assert locked
 
 
-@pytest.mark.parametrize("reader", ["query", "diagnose", "check", "preview"])
+@pytest.mark.parametrize("reader", ["query", "diagnose", "preview"])
 def test_first_writer_during_lockless_snapshot(tmp_path, monkeypatch, reader):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event, get_ident
@@ -257,7 +247,7 @@ def test_first_writer_during_lockless_snapshot(tmp_path, monkeypatch, reader):
     (control / lk.LOCK_FILENAME).unlink()
     first_read = Event()
     writer_done = Event()
-    original = lk._read_store
+    original = stores._read_store
     reads = []
     main = get_ident()
 
@@ -275,37 +265,32 @@ def test_first_writer_during_lockless_snapshot(tmp_path, monkeypatch, reader):
             if reader == "preview":
                 lk.migrate_living_knowledge(tmp_path)
             else:
-                lk.record_pitfall(tmp_path, title="New", symptom="Crash", prevention_rule="Avoid",
-                                  forbidden_regex="bad")
+                lk.record_pitfall(tmp_path, title="New", symptom="Crash", prevention_rule="Avoid")
         finally:
             writer_done.set()
 
-    monkeypatch.setattr(lk, "_read_store", pause_after_pitfalls)
+    monkeypatch.setattr(stores, "_read_store", pause_after_pitfalls)
     with ThreadPoolExecutor(max_workers=1) as pool:
         writer = pool.submit(first_writer)
         result = {"query": lk.query_living_knowledge, "diagnose": lk.diagnose_living_knowledge,
-                  "check": lk.check_guardrails,
                   "preview": lambda ws: lk.migrate_living_knowledge(ws, dry_run=True)}[reader](tmp_path)
         writer.result(timeout=5)
     assert len(reads) == 2
     if reader == "query":
-        assert result["guardrails"][0]["pitfall_status"] == "graduated_to_guardrail"
+        assert {p["title"] for p in result["pitfalls"]} == {"Shell", "New"}
     elif reader == "diagnose":
-        assert result["freshness"]["graduated"] == 1 and result["status"] != "error"
-    elif reader == "check":
-        assert result["checked_guardrails"] == 1 and result["status"] == "uncovered_zero_files"
-        assert len(result["warnings"]) == 1 and "no files matched" in result["warnings"][0]
+        assert result["freshness"]["active"] == 3 and result["status"] != "error"
     else:
         assert result["files_changed"] == 0
 
 
 @pytest.mark.parametrize("writer", ["pitfall", "decision", "migration"])
-def test_snapshot_readers_wait_for_both_replacements(tmp_path, monkeypatch, writer):
+def test_snapshot_readers_wait_for_writer_completion(tmp_path, monkeypatch, writer):
     from concurrent.futures import ThreadPoolExecutor, TimeoutError
     from threading import Event
 
     legacy_stores(tmp_path)
-    original = lk.atomic_write_text
+    original = stores.atomic_write_text
     paused, release = Event(), Event()
 
     def pause_after_first_write(path, *args, **kwargs):
@@ -314,10 +299,10 @@ def test_snapshot_readers_wait_for_both_replacements(tmp_path, monkeypatch, writ
             paused.set()
             assert release.wait(5)
 
-    monkeypatch.setattr(lk, "atomic_write_text", pause_after_first_write)
+    monkeypatch.setattr(stores, "atomic_write_text", pause_after_first_write)
     operations = {
         "pitfall": lambda: lk.record_pitfall(tmp_path, title="Shell", symptom="Breaks quoting",
-                                            prevention_rule="Avoid shell", forbidden_regex="sh"),
+                                            prevention_rule="Avoid shell"),
         "decision": lambda: lk.record_decision(tmp_path, decision="Use queues", rationale="FIFO"),
         "migration": lambda: lk.migrate_living_knowledge(tmp_path),
     }
@@ -339,6 +324,6 @@ def test_snapshot_readers_wait_for_both_replacements(tmp_path, monkeypatch, writ
     if writer == "migration":
         assert not diagnosis["migration_needed"]
     if writer == "pitfall":
-        assert result["guardrails"][0]["pitfall_status"] == "graduated_to_guardrail"
+        assert result["pitfalls"][0]["recurrence_count"] == 2
     if writer == "decision":
         assert diagnosis["legacy"]["matched"] == len(result["decisions"]) == 2

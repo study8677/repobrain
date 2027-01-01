@@ -272,6 +272,7 @@ def test_ask_main_json_value_error_is_json(
 def test_refresh_main_selects_automatic_or_full(arguments, full, monkeypatch, capsys):
     from pathlib import Path
     from types import SimpleNamespace
+
     from repobrain_engine import _cli_entry
 
     calls = []
@@ -301,6 +302,7 @@ def test_refresh_main_rejects_removed_flags(old_flag, monkeypatch):
 @pytest.mark.parametrize('state,code', [('partial', 2), ('unresolved', 2), ('failed', 1)])
 def test_refresh_main_propagates_non_success(state, code, monkeypatch, capsys):
     from types import SimpleNamespace
+
     from repobrain_engine import _cli_entry
     monkeypatch.setattr(
         _cli_entry, '_run_refresh_pipeline',

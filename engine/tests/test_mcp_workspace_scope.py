@@ -3,22 +3,25 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
 
+import pytest
 from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
-import pytest
-
 from repobrain_engine._cli_entry import context_main
 from repobrain_engine.config import active_workspace_root, get_settings
 from repobrain_engine.hub import mcp_server, pipeline
 from repobrain_engine.hub._utils import run_git
-from repobrain_engine.hub.storage import atomic_write_json, atomic_write_text, read_current_pointer
+from repobrain_engine.hub.storage import (
+    atomic_write_json,
+    atomic_write_text,
+    read_current_pointer,
+)
 
 
 def _project(root: Path, name: str) -> Path:
@@ -52,10 +55,12 @@ async def _session(tmp_path: Path, *args: str, roots, workspace_env: str = ""):
             "RB_HOST_COMMAND": "",
         },
     )
-    async with stdio_client(params) as streams:
-        async with ClientSession(*streams, list_roots_callback=roots) as client:
-            await client.initialize()
-            yield client
+    async with (
+        stdio_client(params) as streams,
+        ClientSession(*streams, list_roots_callback=roots) as client,
+    ):
+        await client.initialize()
+        yield client
 
 
 @pytest.mark.asyncio
@@ -238,9 +243,9 @@ async def test_manifest_cli_and_mcp_return_the_same_evidence(tmp_path, capsys, r
 async def test_v2_stdio_lookup_matches_cli_and_retains_missing_member(tmp_path, capsys):
     _project(tmp_path, "web")
     manifest = tmp_path / "shop.json"
-    atomic_write_json(manifest, dict(project="shop", members=[
-        dict(id="web", root="web"), dict(id="unavailable", root="missing"),
-    ]))
+    atomic_write_json(manifest, {"project": "shop", "members": [
+        {"id": "web", "root": "web"}, {"id": "unavailable", "root": "missing"},
+    ]})
     with pytest.raises(SystemExit) as exc:
         context_main(["get_origin", "--project", str(manifest)])
     assert exc.value.code == 3

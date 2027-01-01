@@ -4,8 +4,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Iterable, Mapping
 
 from repobrain_engine.hub.storage import (
     atomic_write_json,
@@ -191,7 +191,11 @@ def update_related_artifacts(
         _export_normalized_graph_store,
         _write_host_runner_git_insights,
     )
-    from repobrain_engine.hub.scanner import extract_git_insights, extract_structure, full_scan
+    from repobrain_engine.hub.scanner import (
+        extract_git_insights,
+        extract_structure,
+        full_scan,
+    )
 
     selected = set(artifacts)
     root = knowledge_root(workspace)

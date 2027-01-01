@@ -4,7 +4,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-
 from repobrain_engine.hub.language_adapters.python_adapter import PythonLanguageAdapter
 
 

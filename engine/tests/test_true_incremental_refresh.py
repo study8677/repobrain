@@ -6,18 +6,25 @@ import subprocess
 from pathlib import Path
 
 import pytest
-
-from repobrain_engine.hub.contracts import ChangeRecord, ImpactDecision, ImpactVerification
+from repobrain_engine.hub.contracts import (
+    ChangeRecord,
+    ImpactDecision,
+    ImpactVerification,
+)
+from repobrain_engine.hub.impact import (
+    _production_changes,
+    build_impact_plan,
+    build_initial_candidates,
+)
 from repobrain_engine.hub.incremental import (
-    _remove_orphan_agent_docs,
     DirtyWorktreeError,
+    _remove_orphan_agent_docs,
     build_change_set,
     build_workspace_snapshot,
     ensure_clean_worktree,
     incremental_refresh,
     save_snapshot,
 )
-from repobrain_engine.hub.impact import _production_changes, build_impact_plan, build_initial_candidates
 from repobrain_engine.hub.storage import (
     create_generation,
     knowledge_root,

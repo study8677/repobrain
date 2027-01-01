@@ -18,7 +18,6 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
 HOOK = ROOT / "hooks" / "install_engine.py"
 REQUIRED_COMMANDS = ("rb", "rb-ask", "rb-context", "rb-refresh", "rb-mcp")
@@ -46,7 +45,8 @@ def run(
         cwd=str(cwd),
         env=env,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
         timeout=900,
     )
@@ -102,7 +102,7 @@ def verify_current_install(env: dict[str, str], bin_dir: Path, workspace: Path) 
     engine_version = project_version(ROOT / "engine")
     cli_version = project_version(ROOT / "cli")
 
-    rb_version = run([str(commands["rb"]), "version"], env=env).stdout
+    rb_version = run([str(commands["rb"]), "--version"], env=env).stdout
     if f"rb v{cli_version}" not in rb_version:
         raise RuntimeError(f"rb reported the wrong version: {rb_version!r}")
 
@@ -112,7 +112,9 @@ def verify_current_install(env: dict[str, str], bin_dir: Path, workspace: Path) 
 
     for name in ("rb-ask", "rb-context", "rb-refresh", "rb-mcp"):
         run([str(commands[name]), "--help"], env=env)
-    run([str(commands["rb"]), "doctor", "--help"], env=env)
+    for command in ("init", "refresh", "context", "ask", "pitfall", "doctor"):
+        run([str(commands["rb"]), command, "--help"], env=env)
+    run([str(commands["rb"]), "pitfall", "list", "--json"], env=env, cwd=workspace)
 
     doctor_env = env.copy()
     doctor_env["RB_HOST_RUNNER"] = "codex"

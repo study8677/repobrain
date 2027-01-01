@@ -13,7 +13,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
 from repobrain_engine.hub.refresh_pipeline import (
     DEFAULT_HOST_TIMEOUT_SECONDS,
     MODULE_TIMEOUT_OVERHEAD_SECONDS,

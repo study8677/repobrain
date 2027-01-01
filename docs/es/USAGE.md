@@ -141,16 +141,22 @@ rb init /path/to/project --force
 
 El comando slash `rb-init` tiene otra función: invoca la skill `agent-repo-init` para crear un repositorio nuevo desde la plantilla de RepoBrain. No es un requisito para actualizar un proyecto existente. Consulta [Características Zero-Config](ZERO_CONFIG.md).
 
-También puedes registrar hallazgos y decisiones sin llamar a un modelo:
+Usa `rb doctor --clean` para borrar los archivos temporales de `artifacts/logs/`.
+Conserva las notas del proyecto y pide confirmación salvo que añadas `--force`.
+
+## Ejemplo de un problema recurrente
+
+Desde el repositorio de RepoBrain, comprueba el archivo afectado y revisa la sugerencia.
 
 ```bash
-rb report "El módulo de autenticación necesita refactoring"
-rb log-decision "Usar PostgreSQL" "El equipo tiene experiencia operativa"
+rb pitfall add "No se puede actualizar con cambios pendientes" \
+  --rule "Usa rb context para revisar los cambios antes del commit." \
+  --anchor engine/repobrain_engine/hub/generation_snapshot.py --dry-run
 ```
 
-Los hallazgos se escriben en `.repobrain/memory/reports.md` y las decisiones en `.repobrain/decisions/log.md`. Ambos comandos aceptan `--workspace /path/to/project`.
-
-> **Nota sobre la limpieza:** `rb clean` solo elimina archivos temporales de `artifacts/logs/`; conserva `.repobrain/memory/` (incluido `reports.md`) y `.repobrain/decisions/`. Sin `--force` pide confirmación antes de borrar; `--force` omite la pregunta. Revisa o guarda una copia de los archivos locales que quieras conservar antes de ejecutarlo.
+Quita `--dry-run` para guardar la nota y usa `rb pitfall list` para consultarla.
+Si el problema se repite, regístralo de nuevo. `rb context` muestra los avisos
+pertinentes sin bloquear cambios. `rb pitfall extract` propone notas a partir del historial de Git.
 
 ## Diagnóstico
 

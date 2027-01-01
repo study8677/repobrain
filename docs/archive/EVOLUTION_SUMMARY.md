@@ -1,10 +1,12 @@
 # RepoBrain 演进落地总结：活规则与防复发踩坑知识层 (`feat/living-rules-pitfalls-v1`)
 
+> 历史记录。本文描述早期的拦截机制，当前设计以[架构说明](../../ARCHITECTURE.md)为准。
+
 ## v1.1 集成结果
 
-**测试文件零 token 开销**。生成模块文档、事实和变更影响提示前，`rb-refresh` 在本地排除测试文件。测试代码仍可通过 `rb context` 检索。扫描、排序、踩坑提取和锚点维护共用 [`_source_paths.py`](engine/repobrain_engine/hub/_source_paths.py) 的路径边界判断，避免误判 `latest.py` 和 `Contest.java`。
+**测试文件零 token 开销**。生成模块文档、事实和变更影响提示前，`rb-refresh` 在本地排除测试文件。测试代码仍可通过 `rb context` 检索。扫描、排序、踩坑提取和锚点维护共用 [`_source_paths.py`](../../engine/repobrain_engine/hub/_source_paths.py) 的路径边界判断，避免误判 `latest.py` 和 `Contest.java`。
 
-**活知识维护**。三个[命令](cli/README.md#living-rules-and-pitfalls)在单仓模式下也提供 MCP 工具。
+**活知识维护**。三个[命令](../../cli/README.md#living-rules-and-pitfalls)在单仓模式下也提供 MCP 工具。
 
 | CLI | MCP | 用途 |
 | --- | --- | --- |
@@ -25,7 +27,7 @@
 | #443 | 双向匹配事件时分别核对消息代理、命名空间和集群，排除同名跨环境误匹配。 |
 | #348、#298 | 补充 `rb context` 的证据选择参数说明，并验证预算裁剪后关联和影响索引仍指向正确证据。 |
 
-**[离线基准](benchmarks/living-rules/README.md)通过率 100%**。运行 `python benchmarks/living-rules/run_benchmark.py`，共 **6/6 套、29/29 项**达标，未调用模型。新增两套评测覆盖多语言 Git 草稿、干扰项下的文件级提醒、锚点漂移、90 天置信度衰减与二次复发升级。原有评测中，召回精度与召回率均为 22/22，违规拦截为 9/9，合规样本误报为 0/3。
+**[离线基准](../../benchmarks/living-rules/README.md)通过率 100%**。运行 `python benchmarks/living-rules/run_benchmark.py`，共 **6/6 套、29/29 项**达标，未调用模型。新增两套评测覆盖多语言 Git 草稿、干扰项下的文件级提醒、锚点漂移、90 天置信度衰减与二次复发升级。原有评测中，召回精度与召回率均为 22/22，违规拦截为 9/9，合规样本误报为 0/3。
 
 **集成验证**。引擎与 CLI 合计 1,683 项测试通过，另有 5 项子测试通过。唯一的预期失败是 Axios `baseURL` 路由解析问题（#195）。仓库契约检查通过。
 

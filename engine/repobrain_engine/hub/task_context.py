@@ -6,8 +6,8 @@ import asyncio
 import json
 from pathlib import Path
 
-from .context_pipeline import query_context
 from .ask_result import AnswerResult
+from .context_pipeline import query_context
 from .refresh_lifecycle import read_json_object
 from .storage import knowledge_root
 from .working_context import WorkingContext, use_working_context
