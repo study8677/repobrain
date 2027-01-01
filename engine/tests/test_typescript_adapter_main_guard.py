@@ -89,3 +89,25 @@ def test_quotes_before_a_real_guard_do_not_hide_it(before: str) -> None:
     semantics = _analyze(before + MAIN + "if (import.meta.main) main();\n", "tool.jsx")
 
     assert semantics.entrypoints == ["main"]
+
+
+def test_tab_separated_require_main_guard_is_recognized() -> None:
+    semantics = _analyze(MAIN + "if (require.main\t===\tmodule) main();\n")
+
+    assert semantics.entrypoints == ["main"]
+
+
+def test_stale_semantic_cache_version_is_not_reused() -> None:
+    import sys
+
+    from repobrain_engine import __version__
+    from repobrain_engine.hub._semantic_cache import SEMANTIC_VERSION, CachedFile, SemanticCache
+
+    assert SEMANTIC_VERSION.startswith("2:")
+    stale = SemanticCache(version=f"1:{__version__}:{sys.version}")
+    stale.files["app.js"] = CachedFile(checksum="abc")
+    fresh = SemanticCache()
+
+    stale.reuse(fresh, {"app.js": "abc"})
+
+    assert "app.js" not in fresh.files
