@@ -88,7 +88,7 @@ def load_skills(agent_tools: dict[str, Callable[..., Any]]) -> str:
                 if content:
                     skill_docs.append(f"\n--- SKILL: {skill_name} ---\n{content}")
                     if verbose:
-                        print(f"     ✓ Loaded documentation from SKILL.md")
+                        print("     ✓ Loaded documentation from SKILL.md")
             except Exception as e:
                 if verbose:
                     print(f"     ❌ Failed to load docs: {e}")

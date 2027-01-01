@@ -131,8 +131,6 @@ def test_refresh_filesystem_reports_generated_artifacts(
     module = _load_skill_tools_module("knowledge-layer")
 
     async def fake_refresh_pipeline(workspace: Path, *, full: bool = False):
-        from types import SimpleNamespace
-
         assert full is True
         rb_dir = workspace / ".repobrain"
         rb_dir.mkdir(parents=True, exist_ok=True)

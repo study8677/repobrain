@@ -1,9 +1,4 @@
-"""Ask pipeline — answer questions about the project.
-
-Orchestrates version selection, host-runner / provider execution, and
-agent-doc routing. Context builders live in :mod:`ask_context` and code
-retrieval helpers live in :mod:`ask_retrieval`.
-"""
+"""Route project questions to evidence, advisory knowledge and the configured answer provider."""
 from __future__ import annotations
 
 import asyncio
@@ -375,7 +370,6 @@ def _inject_living_knowledge_into_packet(
         return packet
     lk_block = {
         "priority": "highest",
-        "guardrails": living_result["guardrails"],
         "pitfalls": living_result["pitfalls"],
         "decisions": living_result["decisions"],
         "rules": [living_result["rules"]] if living_result["rules"] is not None else [],

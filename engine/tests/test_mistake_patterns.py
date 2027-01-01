@@ -1,4 +1,4 @@
-"""Each executable proposal must distinguish a real removal from its correction."""
+"""Extract a mistake only when the removed expression differs from its correction."""
 import re
 
 import pytest

@@ -1,33 +1,35 @@
-"""Local, opt-in failure reports and review-only candidates.
-
-Reports are untrusted observations. Only a corrective diff supplies executable
-evidence. An approval always replays its matcher on the original Git blobs.
-"""
+"""Parse bounded test and review reports and link advisory drafts to corrective diffs."""
 from __future__ import annotations
 
 import json
 import re
-import tokenize
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Iterable
-from hashlib import sha256
+from collections.abc import Iterable
 from io import StringIO
 from pathlib import Path, PurePosixPath
-from subprocess import TimeoutExpired
-from typing import Any
 
-from . import living_knowledge as lk
-from ._guardrail_matchers import Source
 from ._source_paths import is_test_path
-from ._utils import redact_secrets, run_git
-from .storage import atomic_write_text
+from ._utils import redact_secrets
+from .pitfalls.drafts import (
+    DRAFTS_FILENAME,
+    Row,
+    _digest,
+    _path,
+    candidate_draft,
+    capture,
+    incident_fingerprint,
+)
+from .pitfalls.files import _workspace_root
+from .pitfalls.models import MAX_SCAN_BYTES
 
-DRAFTS_FILENAME = "pitfall_drafts.jsonl"
-Row = dict[str, Any]
+__all__ = [
+    "DRAFTS_FILENAME", "incident_fingerprint", "ingest_failure_signals",
+    "parse_junit_xml", "parse_review_comments", "parse_test_failures",
+]
 
 
 def _bounded(text: str) -> str:
-    if not isinstance(text, str) or len(text.encode()) > lk.MAX_SCAN_BYTES:
+    if not isinstance(text, str) or len(text.encode()) > MAX_SCAN_BYTES:
         raise ValueError("Expected a text report within MAX_SCAN_BYTES.")
     return text
 
@@ -36,22 +38,6 @@ def _summary(text: str) -> str:
     if not isinstance(text, str):
         raise TypeError("Expected text in failure report.")
     return " ".join(redact_secrets(text).split())[:320]
-
-
-def _digest(*fields: object) -> str:
-    return sha256(json.dumps(fields, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-
-
-def _path(name: str) -> str:
-    if not isinstance(name, str):
-        raise TypeError("Expected a file path.")
-    return PurePosixPath(redact_secrets(name).replace("\\", "/")).as_posix() if name else ""
-
-
-def incident_fingerprint(source_kind: str, scope: Iterable[str] | str, target: str, source_id: str) -> str:
-    paths = [scope] if isinstance(scope, str) else scope
-    return _digest(source_kind.strip().lower(), sorted({_path(path) for path in paths}),
-                   " ".join(target.split()), source_id.strip())
 
 
 _LOCATION = re.compile(r"""(?:^|[\s('"])([^\s()'"]+\.(?:py|[cm]?[jt]sx?|go|rs|java|cpp)):(\d+)\b""")
@@ -283,7 +269,7 @@ _NOISE = re.compile(r"^(?:\W*)(?:nit(?:pick)?s?|lgtm|looks good|great|nice|thank
 
 
 def parse_review_comments(report: str | Row | list[Row]) -> list[Row]:
-    """Extract actionable GitHub review comments, never treating prose as a matcher."""
+    """Extract actionable GitHub review comments with file locations."""
     payload = json.loads(_bounded(report)) if isinstance(report, str) else report
     if isinstance(payload, dict):
         payload = payload.get("comments", [payload])
@@ -316,79 +302,6 @@ def parse_review_comments(report: str | Row | list[Row]) -> list[Row]:
             "commit_sha": _summary(comment.get("commit_id") or ""),
         })
     return rows
-
-
-def candidate_draft(source_kind: str, source_id: str, target: str, **fields: Any) -> Row:
-    fingerprint = incident_fingerprint(source_kind, fields["scope"], target, source_id)
-    return {**fields, "source_kind": source_kind, "source_id": source_id,
-            "id": f"incident-{fingerprint}", "incident_id": f"incident-{fingerprint}",
-            "incident_fingerprint": fingerprint, "occurrence_count": 1, "status": "candidate_draft",
-            "authority": "auto_captured", "enforcement": "advisory_only"}
-
-
-def _read(root: Path) -> dict[str, Row]:
-    rows = {}
-    for number, line in enumerate(lk._control_text(root, DRAFTS_FILENAME).split("\n"), 1):
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-            if not isinstance(row, dict) or not isinstance(row.get("id"), str):
-                raise TypeError("Expected a draft with a string id.")
-            if row["id"] in rows:
-                raise ValueError("Duplicate draft id.")
-            rows[row["id"]] = row
-        except (TypeError, ValueError) as exc:
-            raise lk.LivingKnowledgeError(f"{DRAFTS_FILENAME}:{number}: {exc}") from None
-    return rows
-
-
-def _write(root: Path, rows: dict[str, Row]) -> None:
-    content = "".join(json.dumps(d, ensure_ascii=False, sort_keys=True) + "\n" for d in rows.values())
-    atomic_write_text(lk._safe_control_path(root, DRAFTS_FILENAME),
-                      lk._checked_content(content, DRAFTS_FILENAME), newline="")
-
-
-def _capture(root: Path, drafts: list[Row], dry_run: bool,
-             legacy_ids: dict[str, str] | None = None) -> tuple[list[Row], int]:
-    """Compare and insert under the same OS lock. Never refresh a duplicate's baseline."""
-    batch_ids = {draft["id"] for draft in drafts}
-    legacy_ids = legacy_ids or {}
-
-    def insert() -> tuple[list[Row], int]:
-        rows = _read(root)
-        size = len(rows)
-        selected = {}
-        links_changed = False
-        for draft in drafts:
-            key = draft["id"]
-            # Compatibility policy for pre-upgrade standalone pytest ERROR drafts:
-            # only untagged historical records (no summary_status) are ambiguous.
-            # If a standalone ERROR matches such an untagged record that no FAILED
-            # entry in this batch claims, reuse it untouched rather than silently
-            # reclassifying it or creating a duplicate draft. Newly captured FAILED
-            # drafts carry summary_status="FAILED" and are never aliased by ERROR.
-            legacy_key = legacy_ids.get(key)
-            legacy_row = rows.get(legacy_key) if legacy_key else None
-            if (legacy_row is not None
-                    and "summary_status" not in legacy_row
-                    and key not in rows
-                    and legacy_key not in batch_ids):
-                selected[legacy_key] = legacy_row
-                continue
-            stored = rows.setdefault(key, draft)
-            if draft.get("related_incidents"):
-                previous = stored.get("related_incidents", [])
-                merged = sorted(set(previous).union(draft["related_incidents"]))
-                if merged != previous:
-                    stored["related_incidents"] = merged
-                    links_changed = True
-            selected[key] = stored
-        if not dry_run and (len(rows) > size or links_changed):
-            _write(root, rows)
-        return list(selected.values()), 0 if dry_run else len(rows) - size
-
-    return lk._record_operation(root, dry_run, insert) if drafts else ([], 0)
 
 
 def ingest_failure_signals(workspace: Path | str, *, test_output: str = "", source_id: str = "",
@@ -424,171 +337,4 @@ def ingest_failure_signals(workspace: Path | str, *, test_output: str = "", sour
             and d["line"] is not None and start <= d["line"] <= end
         })
         drafts.append(correction)
-    return _capture(lk._workspace_root(workspace), drafts, dry_run, legacy_ids=legacy_ids)[0]
-
-
-def read_blob(root: Path, spec: str) -> bytes:
-    """Read bytes directly from the selected object, including :./path in the index."""
-    try:
-        size = run_git(["cat-file", "-s", spec], cwd=root)
-        if size.returncode:
-            raise RuntimeError(redact_secrets(size.stderr.strip() or "Cannot size Git blob."))
-        if int(size.stdout) > lk.MAX_SCAN_BYTES:
-            raise ValueError("Git blob exceeds MAX_SCAN_BYTES.")
-        blob = run_git(["show", "--no-textconv", spec], cwd=root, binary=True)
-    except TimeoutExpired:
-        raise RuntimeError("Git blob read timed out.") from None
-    if blob.returncode:
-        raise RuntimeError(redact_secrets(blob.stderr.decode("utf-8", errors="replace").strip()))
-    if len(blob.stdout) != int(size.stdout):
-        raise ValueError("Git blob changed during capture.")
-    return blob.stdout
-
-
-def _candidate(rows: dict[str, Row], incident_id: str) -> Row:
-    row = rows.get(incident_id)
-    if not row or row.get("source_kind") not in {"staged", "working", "commit"}:
-        raise ValueError("Replay requires a captured corrective diff.")
-    if row.get("status") == "candidate_draft" and (
-        row.get("authority") != "auto_captured" or row.get("enforcement") != "advisory_only"
-    ):
-        raise ValueError("Invalid candidate authority.")
-    return row
-
-
-def _rule(root: Path, row: Row) -> lk.Guardrail:
-    path, = row["scope"]
-    call = row["candidate_forbidden_call"]
-    rule = lk._build_guardrail(
-        root, row, forbidden_regex=row["candidate_forbidden_regex"], forbidden_calls=[call] if call else [],
-        scope_glob=[path], exclude_glob=["*/**"] if "/" not in path else [],
-        case_sensitive=True, message=None, source="explicit",
-    )
-    if not rule or rule["matcher"] != row["candidate_matcher"]:
-        raise ValueError("Candidate has no compatible runtime matcher.")
-    return rule
-
-
-def _replay_evidence(rule: lk.Guardrail, row: Row) -> str:
-    return _digest(rule, row["bad_blob"], row["good_blob"], row["anchors"], row["bad_span"])
-
-
-def _replay_snapshots(root: Path, row: Row) -> tuple[Row, Callable[[bytes], list[int]]]:
-    """Replay the captured pair and return the same matcher for any clean controls."""
-    path, = row["scope"]
-    rule = _rule(root, row)
-    pattern = lk._executable_pattern(rule["forbidden_regex"], True)
-
-    def hits(data: bytes) -> list[int]:
-        if not data.strip() or len(data) > lk.MAX_SCAN_BYTES or b"\0" in data:
-            raise ValueError("Expected a non-empty text snapshot within MAX_SCAN_BYTES.")
-        try:
-            source = Source(path, data)
-            if "\ufffd" in source.text:
-                raise ValueError("Invalid snapshot encoding.")
-            return sorted(lk._matching_lines(source, rule, pattern))
-        except (SyntaxError, tokenize.TokenError, RecursionError, UnicodeError) as exc:
-            raise ValueError(redact_secrets(f"Cannot replay {path}: {exc}")) from exc
-
-    before, after = row["bad_blob"], row["good_blob"]
-    if not all(re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", oid) for oid in (before, after)):
-        raise ValueError("Invalid Git snapshot identifiers.")
-    bad = read_blob(root, before)
-    if row["source_kind"] == "working":
-        current, relative = lk._resolve_inside(root, path, what="Replay")
-        if relative != path or not current.is_file() or current.stat().st_size > lk.MAX_SCAN_BYTES:
-            raise ValueError("Expected a regular working snapshot within MAX_SCAN_BYTES.")
-        good = current.read_bytes()
-    else:
-        good = read_blob(root, after)
-    if row["anchors"] != [{"file": path, "sha256": sha256(good).hexdigest()}]:
-        raise ValueError("Corrected snapshot no longer matches the captured anchor.")
-    bad_hits, good_hits = hits(bad), hits(good)
-    start, end = row["bad_span"]
-    passed = bool(bad_hits) and all(start <= n <= end for n in bad_hits) and not good_hits
-    return {"verified": passed, "bad_hits": bad_hits, "good_hits": good_hits, "control_hits": [],
-            "normalized_sha256": sha256(good.replace(b"\r\n", b"\n")).hexdigest(),
-            "evidence": _replay_evidence(rule, row)}, hits
-
-
-def verify_candidate_replay(workspace: Path | str, incident_id: str, *,
-                            clean_controls: Iterable[str | bytes] = ()) -> Row:
-    """Verify full captured before/after snapshots and any additional clean controls."""
-    root = lk._workspace_root(workspace)
-    with lk._store_lock(root):
-        rows = _read(root)
-        row = _candidate(rows, incident_id)
-        if row["status"] != "candidate_draft":
-            raise ValueError("Expected a pending candidate.")
-        result, hits = _replay_snapshots(root, row)
-        prior = row.get("replay", {})
-        if isinstance(clean_controls, (bytes, str)):
-            clean_controls = [clean_controls]
-        complete = False
-        try:
-            for control in clean_controls:
-                result["control_hits"].append(hits(control.encode() if isinstance(control, str) else control))
-            complete = True
-        finally:
-            # Keep observed counterexamples even if a later control raises.
-            result["verified"] = complete and result["verified"] and not any(result["control_hits"])
-            if prior.get("evidence") == result["evidence"] and any(prior["control_hits"]):
-                result = prior
-            elif prior != result:
-                row["replay"] = result
-                _write(root, rows)
-        return result
-
-
-def approve_candidate_rule(workspace: Path | str, incident_id: str, *, approver: str) -> Row:
-    """Activate a replayed rule once, recording the reviewer on the authoritative pitfall."""
-    if not isinstance(approver, str):
-        raise TypeError("Supply an explicit approver.")
-    reviewer = _summary(approver)
-    if not reviewer or reviewer != approver.strip() or "<redacted>" in reviewer:
-        raise ValueError("Supply an explicit approver.")
-    root = lk._workspace_root(workspace)
-    with lk._store_lock(root):
-        rows = _read(root)
-        row = _candidate(rows, incident_id)
-        receipt = row.get("replay", {})
-        if (row["status"] not in {"candidate_draft", "approved"} or receipt.get("verified") is not True
-                or any(receipt["control_hits"])):
-            raise ValueError("Successful bad/good replay required before approval.")
-        rule = _rule(root, row)
-        store = lk._read_store(root, lk.PITFALLS_FILENAME)
-        prior = next((p for p in store.records if p["id"] == incident_id), None)
-        approved = row["status"] == "approved"
-        recorded_by = row.get("approver") if approved else reviewer
-        reason = f"Approved by {recorded_by} after replay {receipt['evidence']}"
-        if approved:
-            if (row.get("authority") != "human_approved" or row.get("enforcement") != "blocking"
-                    or receipt["evidence"] != _replay_evidence(rule, row)
-                    or not prior or prior["status"] != "graduated_to_guardrail"
-                    or prior["guardrail"] != rule or prior["root_cause"] != reason
-                    or lk.verify_record_freshness(root, prior)["is_expired"]
-                    or rule not in lk.load_guardrails(root)):
-                raise ValueError("Approved draft is out of sync with the stored pitfall or guardrail.")
-            return row
-        result, _ = _replay_snapshots(root, row)
-        if not result["verified"] or result["evidence"] != receipt["evidence"]:
-            raise ValueError("Candidate changed since replay.")
-        path, = row["scope"]
-        anchors = lk._build_anchors(root, [path])
-        if not anchors or anchors[0]["file"] != path or anchors[0]["sha256"] != result["normalized_sha256"]:
-            raise ValueError("Current file differs from the verified correction.")
-        if prior:
-            # Repair an interrupted mirror/draft write without counting a second occurrence.
-            if prior["guardrail"] != rule or prior["root_cause"] != reason:
-                raise ValueError("Conflicting pitfall for incident.")
-        else:
-            if any(g["id"] == rule["id"] for g in lk.load_guardrails(root)):
-                raise ValueError("Conflicting guardrail for incident.")
-            stamp = lk._iso(lk._utc_now(None))
-            record = {**row, "status": "graduated_to_guardrail", "guardrail": rule, "anchors": anchors,
-                      "created_at": stamp, "updated_at": stamp, "root_cause": reason}
-            store.records.append(lk._validate_pitfall(root, record, incident_id))
-        lk._save_records(root, store)
-        row.update(status="approved", authority="human_approved", approver=reviewer, enforcement="blocking")
-        _write(root, rows)
-        return row
+    return capture(_workspace_root(workspace), drafts, dry_run, legacy_ids=legacy_ids)[0]

@@ -18,16 +18,14 @@ from .contracts import GroupFactsDocument, ModuleClaim
 from .fact_extraction import is_test_source
 from .living_knowledge import (
     DECISIONS_FILENAME,
-    GUARDRAILS_FILENAME,
     LEGACY_DECISIONS_RELPATH,
     PITFALLS_FILENAME,
     RULES_FILENAME,
-    _read_control_bytes,
-    _read_snapshot,
-    _safe_control_path,
     query_living_knowledge,
-    select_recurring_pitfalls,
 )
+from .pitfalls.files import _read_control_bytes, _read_snapshot, _safe_control_path
+from .pitfalls.markdown import _status_tag
+from .pitfalls.retrieval import _tier
 
 # Ordinary recurring pitfalls surfaced across all repositories of one request.
 MAX_CONTEXT_PITFALLS = 3
@@ -340,7 +338,6 @@ _LIVING_KNOWLEDGE_FILES = (
     RULES_FILENAME,
     PITFALLS_FILENAME,
     DECISIONS_FILENAME,
-    GUARDRAILS_FILENAME,
     LEGACY_DECISIONS_RELPATH,
 )
 
@@ -397,35 +394,6 @@ def _module_variants(path: str) -> list[str]:
     return variants
 
 
-def _status_tag(record: Mapping[str, Any], default: str) -> str:
-    if record.get("is_expired"):
-        return "[EXPIRED]"
-    if record.get("is_drifted"):
-        return "[NEEDS_REVIEW - SOURCE DRIFTED]"
-    return "[GUARDRAIL]" if record.get("was_graduated") else default
-
-
-def _priority_label(record: Mapping[str, Any]) -> str:
-    if record.get("is_expired"):
-        return "expired"
-    if record.get("is_drifted"):
-        return "needs_review"
-    if record.get("status") == "graduated_to_guardrail":
-        return "guardrail"
-    return "active"
-
-
-def _status_rank(record: Mapping[str, Any]) -> int:
-    status = record.get("status")
-    if status == "graduated_to_guardrail":
-        return 0
-    if status in ("active", "advisory_reminder"):
-        return 1
-    if status == "needs_review":
-        return 2
-    return 3
-
-
 def _shape_anchor(anchor: Mapping[str, Any]) -> dict[str, Any]:
     shaped: dict[str, Any] = {"file": str(anchor["file"])}
     if anchor.get("line") is not None:
@@ -450,109 +418,27 @@ def _shape_drift(drift: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
-def _shape_guardrail(guardrail: Mapping[str, Any], *, repo: str | None) -> dict[str, Any]:
-    shaped = _shape_embedded_guardrail(guardrail)
-    shaped["title"] = redact_secrets(str(guardrail["title"]))
-    shaped["message"] = redact_secrets(str(guardrail["message"]))
-    if repo is not None:
-        shaped["repo"] = repo
-    if guardrail.get("pitfall_id") is not None:
-        shaped["pitfall_id"] = guardrail["pitfall_id"]
-    if "pitfall_status" in guardrail and guardrail["pitfall_status"] is not None:
-        shaped["pitfall_status"] = guardrail["pitfall_status"]
-    if "is_fresh" in guardrail:
-        shaped["is_fresh"] = bool(guardrail["is_fresh"])
-    return shaped
-
-
-def _shape_embedded_guardrail(guardrail: Mapping[str, Any]) -> dict[str, Any]:
-    shaped: dict[str, Any] = {
-        "id": str(guardrail["id"]),
-        "scope_glob": list(guardrail.get("scope_glob") or []),
-    }
-    if guardrail.get("case_sensitive") is False:
-        shaped["case_sensitive"] = False
-    if guardrail.get("match_comments"):
-        shaped["match_comments"] = True
-    if guardrail.get("matcher"):
-        shaped["matcher"] = guardrail["matcher"]
-    if guardrail.get("forbidden_calls"):
-        shaped["forbidden_calls"] = guardrail["forbidden_calls"]
-    if guardrail.get("forbidden_regex") is not None:
-        shaped["forbidden_regex"] = guardrail["forbidden_regex"]
-    if guardrail.get("exclude_glob"):
-        shaped["exclude_glob"] = list(guardrail["exclude_glob"])
-    if guardrail.get("source"):
-        shaped["source"] = guardrail["source"]
-    return shaped
-
-
-def _shape_pitfall(item: Mapping[str, Any], *, repo: str | None) -> dict[str, Any]:
+def _shape_record(item: Mapping[str, Any], *, repo: str | None) -> dict[str, Any]:
     shaped: dict[str, Any] = {
         "id": str(item["id"]),
         "title": redact_secrets(str(item["title"])),
-        "tag": _status_tag(item, "[PITFALL]"),
-        "priority": _priority_label(item),
+        "tag": _status_tag(item, "[PITFALL]" if "symptom" in item else "[DECISION]"),
+        "priority": "active" if item["is_fresh"] else item["status"],
         "status": str(item["status"]),
         "base_status": str(item["base_status"]),
         "confidence": item["confidence"],
         "decay_factor": item["decay_factor"],
-        "promotion_eligible": item["promotion_eligible"],
-        "promotion_reason": item["promotion_reason"],
         "is_fresh": bool(item["is_fresh"]),
         "is_drifted": bool(item["is_drifted"]),
         "is_expired": bool(item["is_expired"]),
-        "was_graduated": bool(item["was_graduated"]),
-        "recurrence_count": int(item["recurrence_count"]),
-        "symptom": redact_secrets(str(item["symptom"])),
-        "prevention_rule": redact_secrets(str(item["prevention_rule"])),
     }
     if repo is not None:
         shaped["repo"] = repo
-    if item.get("root_cause"):
-        shaped["root_cause"] = redact_secrets(str(item["root_cause"]))
-    if item.get("scope"):
-        shaped["scope"] = list(item["scope"])
-    if item.get("anchors"):
-        shaped["anchors"] = [_shape_anchor(a) for a in item["anchors"]]
-    if item.get("expires_at") is not None:
-        shaped["expires_at"] = item["expires_at"]
-    if item.get("drift_reasons"):
-        shaped["drift_reasons"] = [redact_secrets(str(r)) for r in item["drift_reasons"]]
-    if item.get("drift"):
-        shaped["drift"] = _shape_drift(item["drift"])
-    if item.get("guardrail") is not None:
-        shaped["guardrail"] = _shape_embedded_guardrail(item["guardrail"])
-    if item.get("source"):
-        shaped["source"] = str(item["source"])
-    if "score" in item:
-        shaped["score"] = int(item["score"])
-    if item.get("match_reasons"):
-        shaped["match_reasons"] = list(item["match_reasons"])[:3]
-    return shaped
-
-
-def _shape_decision(item: Mapping[str, Any], *, repo: str | None) -> dict[str, Any]:
-    shaped: dict[str, Any] = {
-        "id": str(item["id"]),
-        "title": redact_secrets(str(item["title"])),
-        "tag": _status_tag(item, "[DECISION]"),
-        "priority": _priority_label(item),
-        "status": str(item["status"]),
-        "base_status": str(item["base_status"]),
-        "confidence": item["confidence"],
-        "decay_factor": item["decay_factor"],
-        "promotion_eligible": item["promotion_eligible"],
-        "promotion_reason": item["promotion_reason"],
-        "is_fresh": bool(item["is_fresh"]),
-        "is_drifted": bool(item["is_drifted"]),
-        "is_expired": bool(item["is_expired"]),
-        "decision": redact_secrets(str(item["decision"])),
-    }
-    if repo is not None:
-        shaped["repo"] = repo
-    if item.get("rationale"):
-        shaped["rationale"] = redact_secrets(str(item["rationale"]))
+    if "symptom" in item:
+        shaped["recurrence_count"] = item["recurrence_count"]
+    for key in ("symptom", "prevention_rule", "root_cause", "decision", "rationale"):
+        if item.get(key):
+            shaped[key] = redact_secrets(str(item[key]))
     if item.get("invariants"):
         shaped["invariants"] = [redact_secrets(str(inv)) for inv in item["invariants"]]
     if item.get("scope"):
@@ -634,14 +520,9 @@ def collect_living_knowledge(
     )
 
     paths_by_repo: dict[str, dict[str, None]] = {name: {} for name in checkouts}
-    # Module aliases are for retrieval only. Never let tests.pay bypass a
-    # guardrail exclusion on tests/pay.py.
-    files_by_repo: dict[str, set[str]] = {name: set() for name in checkouts}
     symbols_by_repo: dict[str, list[str]] = {name: list(base_symbols) for name in checkouts}
 
-    def _add_path(repo_name: str, rel_path: str, *, is_file: bool = True) -> None:
-        if is_file:
-            files_by_repo[repo_name].add(rel_path)
+    def _add_path(repo_name: str, rel_path: str) -> None:
         bucket = paths_by_repo[repo_name]
         if not rel_path or rel_path in bucket:
             return
@@ -691,19 +572,15 @@ def collect_living_knowledge(
     for name, checkout in checkouts.items():
         hints, queries[name] = query_hints(checkout.root)
         for hint in hints:
-            if hint not in files_by_repo[name]:
-                _add_path(name, hint, is_file=hint in checkout.files)
+            _add_path(name, hint)
 
     all_pitfalls: list[dict[str, Any]] = []
     all_decisions: list[dict[str, Any]] = []
-    all_guardrails: list[dict[str, Any]] = []
     all_rules: list[dict[str, Any]] = []
     all_warnings: list[str] = []
-    seen_guardrails: set[tuple[str | None, str]] = set()
     multi_target = len(checkouts) > 1 or project_root is not None
 
     for label, root, is_project in targets:
-        rule_paths: set[str] = set()
         if is_project:
             hint_paths, query_text = query_hints(root)
             query_paths: list[str] = []
@@ -713,8 +590,6 @@ def collect_living_knowledge(
                     candidate = (repo_root / rel).resolve()
                     if ("/" in rel or candidate.exists()) and candidate.is_relative_to(root):
                         proj_rel = candidate.relative_to(root).as_posix()
-                        if rel in files_by_repo[repo_name]:
-                            rule_paths.add(proj_rel)
                         if proj_rel not in query_paths:
                             query_paths.append(proj_rel)
                     if rel not in query_paths:
@@ -731,7 +606,6 @@ def collect_living_knowledge(
             query_text = queries[label]
             query_paths = list(paths_by_repo[label])
             query_symbols = symbols_by_repo.get(label, base_symbols)
-            rule_paths = files_by_repo[label]
 
         res = query_living_knowledge(
             root,
@@ -741,18 +615,12 @@ def collect_living_knowledge(
             include_rules=True,
             max_pitfalls=MAX_CONTEXT_PITFALLS,
             recurring_only=True,
-            rule_paths=sorted(rule_paths),
         )
         repo_tag = label if multi_target else None
         for pitfall in res["pitfalls"]:
-            all_pitfalls.append(_shape_pitfall(pitfall, repo=repo_tag))
+            all_pitfalls.append(_shape_record(pitfall, repo=repo_tag))
         for decision in res["decisions"]:
-            all_decisions.append(_shape_decision(decision, repo=repo_tag))
-        for guardrail in res["guardrails"]:
-            key = (repo_tag, str(guardrail["id"]))
-            if key not in seen_guardrails:
-                seen_guardrails.add(key)
-                all_guardrails.append(_shape_guardrail(guardrail, repo=repo_tag))
+            all_decisions.append(_shape_record(decision, repo=repo_tag))
         if res["rules"] is not None:
             rule_entry: dict[str, Any] = {
                 "path": res["rules"]["path"],
@@ -767,35 +635,15 @@ def collect_living_knowledge(
             if tagged not in all_warnings:
                 all_warnings.append(tagged)
 
-    if not (all_pitfalls or all_decisions or all_guardrails or all_rules or all_warnings):
+    if not (all_pitfalls or all_decisions or all_rules or all_warnings):
         return None
 
     all_pitfalls.sort(
-        key=lambda r: (_status_rank(r), -r["score"], -r["confidence"], r.get("repo", ""), r["id"])
+        key=lambda r: (_tier(r), -r["score"], -r["confidence"], r.get("repo", ""), r["id"])
     )
-    # Each root is already limited; apply the same limit to the combined list and
-    # drop the guardrails that only came along with a pitfall left out here.
-    kept_pitfalls = select_recurring_pitfalls(all_pitfalls, MAX_CONTEXT_PITFALLS)
-    kept_ids = {(p.get("repo"), p["id"]) for p in kept_pitfalls}
-    dropped_guardrails = {
-        (p.get("repo"), p["guardrail"]["id"])
-        for p in all_pitfalls
-        if p.get("guardrail") and (p.get("repo"), p["id"]) not in kept_ids
-    }
-    all_pitfalls = kept_pitfalls
-    all_guardrails = [g for g in all_guardrails if (g.get("repo"), g["id"]) not in dropped_guardrails]
-    all_decisions.sort(key=lambda r: (_status_rank(r), -r.get("score", 0), r.get("repo", ""), r["id"]))
-    all_guardrails.sort(
-        key=lambda g: (
-            not g.get("is_fresh", True),
-            g.get("pitfall_status") not in (None, "graduated_to_guardrail"),
-            g.get("repo", ""),
-            g["id"],
-        )
-    )
+    all_decisions.sort(key=lambda r: (_tier(r), -r.get("score", 0), r.get("repo", ""), r["id"]))
     return {
-        "guardrails": all_guardrails,
-        "pitfalls": all_pitfalls,
+        "pitfalls": all_pitfalls[:MAX_CONTEXT_PITFALLS],
         "decisions": all_decisions,
         "rules": all_rules,
         "warnings": all_warnings,

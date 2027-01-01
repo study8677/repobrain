@@ -3,7 +3,6 @@ from pathlib import Path
 
 from repobrain_engine.hub._merkle import (
     SNAPSHOT_VERSION,
-    MerkleTree,
     build_tree,
     build_workspace_tree,
     compute_content_hash,

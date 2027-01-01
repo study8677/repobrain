@@ -1,4 +1,4 @@
-"""Infer conservative, distinguishing matchers from corrective replacements."""
+"""Identify concrete code replacements that distinguish a mistake from its correction."""
 from __future__ import annotations
 
 import ast
@@ -15,10 +15,9 @@ class Mistake:
     regex: str
     specificity: int
     kind: str
-    call: str | None = None
 
 
-# Only generalize to a call name when banning the whole call is meaningful.
+# Describe familiar call replacements by name, independent of the arguments.
 # A different signature (notably datetime.now(tz)) needs an expression matcher.
 _CALLS = {"round", "yaml.load", "eval", "exec", "os.system", "pickle.loads"}
 _NAME = r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*"
@@ -146,7 +145,7 @@ def _classify(old: ast.AST, new: ast.AST, bad: str, good: str) -> Mistake | None
         ):
             return None
         if before in _CALLS:
-            return Mistake(f"{before}(...)", good, _literal(before + "("), 90, "call", before)
+            return Mistake(f"{before}(...)", good, _literal(before + "("), 90, "call")
         score = 90 if before.endswith((".startswith", ".endswith")) else 80
         return Mistake(bad, good, _literal(bad), score, "call")
     elif len(old.args) == len(new.args) and all(_same(a, b) for a, b in zip(old.args, new.args)):
@@ -173,7 +172,7 @@ def _analyze(removed: str, added: str) -> Mistake | None:
     if op and replacement and op[1] == replacement[1] and op[3] == replacement[3] and op[2] != replacement[2]:
         return Mistake(left, right, _literal(left), 80, "operator")
     if left.endswith("(") and right.endswith("(") and left[:-1] in _CALLS and re.fullmatch(_NAME, right[:-1]):
-        return Mistake(left + "...)", right + "...)", _literal(left), 90, "call", left[:-1])
+        return Mistake(left + "...)", right + "...)", _literal(left), 90, "call")
     try:
         old = ast.parse(left, mode="eval").body
         new = ast.parse(right, mode="eval").body
@@ -256,7 +255,7 @@ def _generic(removed: str, added: str) -> Mistake | None:
         return None
     if bad.endswith(")") and "\n" not in bad and len(_literal(bad)) <= 1000:
         return Mistake(bad, good, _literal(bad), 80, "call")
-    # A call prefix is executable even if the arguments span several lines.
+    # Use a short call prefix for multiline arguments.
     bad = removed[before[i].start():before[i + 1].end()]
     return Mistake(x + "(...)", y + "(...)", _literal(bad), 80, "call")
 

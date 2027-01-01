@@ -10,17 +10,13 @@ from repobrain_engine.hub import living_knowledge as lk
 from repobrain_engine.hub.contracts import EvidenceSpan
 from repobrain_engine.hub.living_knowledge import (
     DECISIONS_FILENAME,
-    GUARDRAILS_FILENAME,
     PITFALLS_FILENAME,
     LivingKnowledgeError,
     anchor_to_evidence_span,
-    check_guardrails,
-    derive_forbidden_regex,
     file_sha256,
     format_living_knowledge_for_ask,
     glob_match,
     load_decisions,
-    load_guardrails,
     load_legacy_decisions_md,
     load_pitfalls,
     load_rules_md,
@@ -32,6 +28,7 @@ from repobrain_engine.hub.living_knowledge import (
     render_living_knowledge_markdown,
     verify_record_freshness,
 )
+from repobrain_engine.hub.pitfalls.files import _store_lock
 
 
 def _write(root: Path, rel: str, text: str) -> Path:
@@ -67,7 +64,7 @@ def test_first_writer_validates_created_directory_without_resolving_busy_lock(
         return resolve(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "resolve", resolve_during_creation)
-    with pytest.raises(LivingKnowledgeError, match="Control path escapes the workspace"), lk._store_lock(root):
+    with pytest.raises(LivingKnowledgeError, match="Control path escapes the workspace"), _store_lock(root):
         pytest.fail("Acquired a lock outside the workspace")
     assert not lock.exists()
 
@@ -100,13 +97,11 @@ def test_record_and_load_pitfall_with_anchors_and_evidence_span(tmp_path: Path) 
         "action": "created",
         "match": None,
         "similarity": None,
-        "escalated": False,
     }
     assert created["status"] == "active"
     assert created["base_status"] == "active"
     assert created["is_fresh"] is True
     assert created["recurrence_count"] == 1
-    assert created["guardrail"] is None
     assert created["expires_at"] == "2027-06-30"
     assert len(created["anchors"]) == 2
     expected_sha = file_sha256(src)
@@ -285,7 +280,7 @@ def test_unrepresentable_utc_expiry_is_a_validation_error(value):
             lk.normalize_expires_at(expiry)
 
 
-def test_malformed_jsonl_and_guardrails_raise_clearly(tmp_path: Path) -> None:
+def test_malformed_jsonl_raises_clearly(tmp_path: Path) -> None:
     repobrain = tmp_path / ".repobrain"
     repobrain.mkdir()
     (repobrain / PITFALLS_FILENAME).write_text("{not valid json\n", encoding="utf-8")
@@ -295,10 +290,6 @@ def test_malformed_jsonl_and_guardrails_raise_clearly(tmp_path: Path) -> None:
     (repobrain / DECISIONS_FILENAME).write_text('{"id":"d1"}\n', encoding="utf-8")
     with pytest.raises(LivingKnowledgeError, match=r"decisions\.jsonl:1"):
         load_decisions(tmp_path)
-
-    (repobrain / GUARDRAILS_FILENAME).write_text('{"schema_version": 99, "guardrails": []}', encoding="utf-8")
-    with pytest.raises(LivingKnowledgeError, match="schema_version"):
-        load_guardrails(tmp_path)
 
 
 def test_record_decision_upsert_and_legacy_log_md(tmp_path: Path) -> None:
@@ -383,7 +374,7 @@ def test_drift_on_file_edit_and_delete_and_rebaseline(tmp_path: Path) -> None:
     assert "deleted or moved" in missing["drift_reasons"][0]
 
 
-def test_expiry_and_status_precedence_for_graduated_pitfall(tmp_path: Path) -> None:
+def test_expiry_and_status_precedence_for_recurring_pitfall(tmp_path: Path) -> None:
     src = _write(tmp_path, "app/worker.py", "x = 1\n")
     # Hit 1
     record_pitfall(
@@ -397,8 +388,7 @@ def test_expiry_and_status_precedence_for_graduated_pitfall(tmp_path: Path) -> N
         expires_at="2026-06-10",
         now=_utc(2026, 6, 1),
     )
-    # Hit 2 -> graduates
-    grad = record_pitfall(
+    recurring = record_pitfall(
         tmp_path,
         pitfall_id="no-eval",
         title="Avoid eval",
@@ -408,30 +398,23 @@ def test_expiry_and_status_precedence_for_graduated_pitfall(tmp_path: Path) -> N
         anchors=["app/worker.py"],
         now=_utc(2026, 6, 2),
     )
-    assert grad["status"] == "graduated_to_guardrail"
-    assert grad["was_graduated"] is True
+    assert recurring["status"] == "advisory_reminder"
 
     # Valid through the end of 2026-06-10 UTC
     end_of_day = load_pitfalls(tmp_path, now=datetime(2026, 6, 10, 23, 59, 59, tzinfo=timezone.utc))[0]
-    assert end_of_day["status"] == "graduated_to_guardrail"
+    assert end_of_day["status"] == "advisory_reminder"
     assert end_of_day["is_expired"] is False
 
-    # Drifted before expiry -> needs_review, preserving was_graduated & guardrail
     src.write_text("x = 2\n", encoding="utf-8")
     drifted = load_pitfalls(tmp_path, now=_utc(2026, 6, 10, 12, 0))[0]
     assert drifted["status"] == "needs_review"
-    assert drifted["base_status"] == "graduated_to_guardrail"
-    assert drifted["was_graduated"] is True
-    assert drifted["guardrail"] is not None
+    assert drifted["base_status"] == "advisory_reminder"
     assert drifted["is_drifted"] is True
     assert drifted["is_expired"] is False
 
-    # Expired + drifted -> expired takes precedence, while drift_reasons & guardrail stay visible
     expired = load_pitfalls(tmp_path, now=_utc(2026, 6, 11, 0, 0))[0]
     assert expired["status"] == "expired"
-    assert expired["base_status"] == "graduated_to_guardrail"
-    assert expired["was_graduated"] is True
-    assert expired["guardrail"] is not None
+    assert expired["base_status"] == "advisory_reminder"
     assert expired["is_expired"] is True
     assert expired["is_drifted"] is True
     assert expired["drift_reasons"]
@@ -458,11 +441,11 @@ def test_verify_record_freshness_datetime_cutoff(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2-hit guardrail escalation (English, Chinese, explicit, scope isolation)
+# Recurring lessons and scope isolation
 # ---------------------------------------------------------------------------
 
 
-def test_two_hit_escalation_english_similarity_and_guardrails_sync(tmp_path: Path) -> None:
+def test_recurring_english_similarity(tmp_path: Path) -> None:
     _write(tmp_path, "engine/hub/runner.py", "import os\n")
 
     first = record_pitfall(
@@ -477,7 +460,6 @@ def test_two_hit_escalation_english_similarity_and_guardrails_sync(tmp_path: Pat
     )
     assert first["recurrence_count"] == 1
     assert first["status"] == "active"
-    assert load_guardrails(tmp_path) == []
 
     second = record_pitfall(
         tmp_path,
@@ -491,22 +473,15 @@ def test_two_hit_escalation_english_similarity_and_guardrails_sync(tmp_path: Pat
     assert second["id"] == first["id"]
     assert second["recording"]["action"] == "merged"
     assert second["recording"]["match"] == "similarity"
-    assert second["recording"]["escalated"] is True
     assert second["recurrence_count"] == 2
-    assert second["status"] == "graduated_to_guardrail"
+    assert second["status"] == "advisory_reminder"
     assert second["terms"] == ["shell", "windows"]
-    assert second["guardrail"] is not None
-    assert second["guardrail"]["forbidden_regex"] == r"os\.system\("
-    assert "engine/hub/**" in second["guardrail"]["scope_glob"]
-    assert "rb check-guardrails" in second["guardrail"]["ci_check_snippet"]
-
-    guardrails = load_guardrails(tmp_path)
-    assert len(guardrails) == 1
-    assert guardrails[0]["id"] == f"guardrail-{first['id']}"
-    assert guardrails[0]["pitfall_id"] == first["id"]
+    assert "guardrail" not in second
+    assert not (tmp_path / ".repobrain/guardrails.json").exists()
+    assert "guardrail" not in (tmp_path / ".repobrain/pitfalls.jsonl").read_text(encoding="utf-8")
 
 
-def test_two_hit_escalation_chinese_similarity(tmp_path: Path) -> None:
+def test_recurring_chinese_similarity(tmp_path: Path) -> None:
     _write(tmp_path, "engine/hub/mcp_server.py", "state = {}\n")
 
     first = record_pitfall(
@@ -530,10 +505,8 @@ def test_two_hit_escalation_chinese_similarity(tmp_path: Path) -> None:
     )
     assert second["id"] == first["id"]
     assert second["recording"]["match"] == "similarity"
-    assert second["recording"]["escalated"] is True
     assert second["recurrence_count"] == 2
-    assert second["status"] == "graduated_to_guardrail"
-    assert second["guardrail"]["forbidden_regex"] == r"os\.environ"
+    assert second["status"] == "advisory_reminder"
 
 
 def test_disjoint_scopes_do_not_merge(tmp_path: Path) -> None:
@@ -560,216 +533,6 @@ def test_disjoint_scopes_do_not_merge(tmp_path: Path) -> None:
     )
     assert p1["id"] != p2["id"]
     assert len(load_pitfalls(tmp_path)) == 2
-
-
-def test_derive_forbidden_regex_polarity_cases() -> None:
-    assert derive_forbidden_regex("Never call `os.system(`; use `subprocess.run` instead.") == r"os\.system\("
-    assert derive_forbidden_regex("Use `ContextVar` instead of `os.environ[`.") == r"os\.environ\["
-    assert derive_forbidden_regex("禁止直接修改 `os.environ`，应改用 `ContextVar`") == r"os\.environ"
-    assert derive_forbidden_regex("Avoid silent fallback", symptom="Found `except Exception: pass`") == (
-        r"except\ Exception:\ pass"
-    )
-    assert derive_forbidden_regex("Always pass `encoding='utf-8'`") is None
-
-
-def test_guardrail_ids_round_trip_across_length_boundary(tmp_path):
-    ids = ["Z", "a" * 118, *("a" * length for length in range(119, 129)), "a" * 127 + "_"]
-    expected = {}
-    for pid in ids:
-        args = {"title": "Retired API", "symptom": "Bad result", "prevention_rule": "Use v2",
-                "pitfall_id": pid, "forbidden_regex": "old_api"}
-        preview = record_pitfall(tmp_path, **args, dry_run=True)
-        saved = record_pitfall(tmp_path, **args)
-        assert saved["guardrail"] == preview["guardrail"]
-        rule = saved["guardrail"]
-        assert rule["pitfall_id"] == pid and rule["id"] in rule["ci_check_snippet"]
-        if len(pid) <= 118:
-            assert rule["id"] == "guardrail-" + pid
-        expected[pid] = rule
-        assert {p["id"]: p["guardrail"] for p in load_pitfalls(tmp_path)} == expected
-        assert {g["pitfall_id"]: g for g in load_guardrails(tmp_path)} == expected
-    assert len({rule["id"] for rule in expected.values()}) == len(ids)
-
-
-@pytest.mark.parametrize("dry_run", [False, True])
-@pytest.mark.parametrize("target", ["pitfall", "envelope"])
-def test_preflight_rejects_invalid_generated_rule_before_either_write(tmp_path, monkeypatch, target, dry_run):
-    pid = "a" * 119
-    args = {"title": "Retired API", "symptom": "Bad result", "prevention_rule": "Use v2",
-            "pitfall_id": pid, "forbidden_regex": "old_api"}
-    record_pitfall(tmp_path, **args)
-    control = tmp_path / ".repobrain"
-    before = {p: p.read_bytes() for p in control.iterdir()}
-    if target == "pitfall":
-        build = lk._build_guardrail
-        monkeypatch.setattr(lk, "_build_guardrail", lambda *a, **kw: {**build(*a, **kw), "id": "guardrail-" + pid})
-    else:
-        merge = lk._merged_guardrails
-        monkeypatch.setattr(lk, "_merged_guardrails", lambda *a: [{**merge(*a)[0], "id": "guardrail-" + pid}])
-    with pytest.raises(LivingKnowledgeError, match="guardrail id"):
-        record_pitfall(tmp_path, **args, dry_run=dry_run)
-    assert {p: p.read_bytes() for p in control.iterdir()} == before
-
-
-def test_explicit_guardrail_graduates_immediately_and_survives_recurrence(tmp_path: Path) -> None:
-    _write(tmp_path, "engine/mod.py", "ok = True\n")
-    first = record_pitfall(
-        tmp_path,
-        pitfall_id="no-bare-except",
-        title="No silent bare except",
-        symptom="except Exception: pass hides failures",
-        prevention_rule="Log or re-raise exceptions.",
-        scope=["engine"],
-        forbidden_regex=r"except\s+Exception\s*:\s*pass",
-        scope_glob=["engine/**/*.py"],
-        exclude_glob=["engine/tests/**"],
-        case_sensitive=False,
-    )
-    assert first["status"] == "graduated_to_guardrail"
-    assert first["recording"]["escalated"] is True
-    assert first["guardrail"]["source"] == "explicit"
-
-    second = record_pitfall(
-        tmp_path,
-        pitfall_id="no-bare-except",
-        title="No silent bare except",
-        symptom="except Exception: pass hides failures",
-        prevention_rule="Log or re-raise exceptions.",
-    )
-    assert second["recurrence_count"] == 2
-    assert second["guardrail"]["forbidden_regex"] == r"except\s+Exception\s*:\s*pass"
-    assert second["guardrail"]["exclude_glob"] == ["engine/tests/**"]
-    assert second["guardrail"]["case_sensitive"] is False
-
-
-# ---------------------------------------------------------------------------
-# check_guardrails (PASS, FAIL, line numbers, globs, skip dirs, drift/expiry)
-# ---------------------------------------------------------------------------
-
-
-def test_check_guardrails_pass_fail_exact_lines_and_filters(tmp_path: Path) -> None:
-    # An empty workspace has no enforcement coverage.
-    empty = check_guardrails(tmp_path)
-    assert empty["status"] == "no_executable_guardrails"
-    assert empty["passed"] is False
-    assert empty["exit_code"] == 0
-    assert empty["checked_guardrails"] == 0
-
-    _write(tmp_path, "engine/good.py", "import subprocess\nsubprocess.run(['echo', 'hi'])\n")
-    _write(tmp_path, "engine/bad.py", "import os\n\ndef boom():\n    os.system('ls')\n")
-    _write(tmp_path, "engine/tests/test_ok.py", "def test_it():\n    os.system('ignored')\n")
-    _write(tmp_path, ".git/hook.py", "os.system('git internal')\n")
-    _write(tmp_path, "__pycache__/bad.py", "os.system('cache')\n")
-    bin_file = tmp_path / "engine" / "blob.py"
-    bin_file.write_bytes(b"\x00\x01os.system('binary')")
-
-    record_pitfall(
-        tmp_path,
-        pitfall_id="no-os-system",
-        title="Ban os.system",
-        symptom="os.system causes shell injection",
-        prevention_rule="Never call `os.system(`.",
-        scope=["engine"],
-        forbidden_regex=r"\bos\.system\(",
-        scope_glob=["engine/**/*.py"],
-        exclude_glob=["engine/tests/**"],
-    )
-
-    fail = check_guardrails(tmp_path)
-    assert fail["status"] == "FAIL"
-    assert fail["passed"] is False
-    assert fail["exit_code"] == 1
-    assert fail["checked_guardrails"] == 1
-    assert fail["checked_files"] == 2  # good.py and bad.py only
-    assert len(fail["violations"]) == 1
-    v = fail["violations"][0]
-    assert v["guardrail_id"] == "guardrail-no-os-system"
-    assert v["pitfall_id"] == "no-os-system"
-    assert v["file"] == "engine/bad.py"
-    assert v["line"] == 4
-    assert "os.system('ls')" in v["snippet"]
-    assert v["prevention_rule"] == "Never call `os.system(`."
-
-    # Targeting only the clean file passes
-    scoped_pass = check_guardrails(tmp_path, target_paths=["engine/good.py"])
-    assert scoped_pass["status"] == "PASS"
-    assert scoped_pass["exit_code"] == 0
-    assert scoped_pass["checked_files"] == 1
-
-    # Fix bad.py -> full workspace passes
-    _write(tmp_path, "engine/bad.py", "import subprocess\n\ndef safe():\n    subprocess.run(['ls'])\n")
-    clean = check_guardrails(tmp_path)
-    assert clean["status"] == "PASS"
-    assert clean["exit_code"] == 0
-    assert clean["violations"] == []
-
-
-def test_check_guardrails_drifted_and_expired_handling(tmp_path: Path) -> None:
-    anchor = _write(tmp_path, "pkg/code.py", "eval('1')\n")
-    record_pitfall(
-        tmp_path,
-        pitfall_id="ban-eval",
-        title="Ban eval",
-        symptom="eval is unsafe",
-        prevention_rule="Never call `eval(`.",
-        scope=["pkg"],
-        anchors=["pkg/code.py"],
-        forbidden_regex=r"\beval\(",
-        scope_glob=["pkg/**"],
-        expires_at="2026-06-10",
-        now=_utc(2026, 6, 1),
-    )
-
-    # Modify file -> drifted
-    anchor.write_text("# edited\neval('2')\n", encoding="utf-8")
-
-    # include_drifted=True: still enforces and warns
-    enforced = check_guardrails(tmp_path, include_drifted=True, now=_utc(2026, 6, 5))
-    assert enforced["status"] == "FAIL"
-    assert len(enforced["violations"]) == 1
-    assert enforced["violations"][0]["line"] == 2
-    assert any("needs review" in w and "still enforced" in w for w in enforced["warnings"])
-
-    # include_drifted=False: skips and warns
-    skipped = check_guardrails(tmp_path, include_drifted=False, now=_utc(2026, 6, 5))
-    assert skipped["status"] == "no_executable_guardrails"
-    assert skipped["checked_guardrails"] == 0
-    assert any("include_drifted=False" in w for w in skipped["warnings"])
-
-    # Expired: not enforced and warns
-    expired = check_guardrails(tmp_path, include_drifted=True, now=_utc(2026, 6, 11))
-    assert expired["status"] == "no_executable_guardrails"
-    assert expired["checked_guardrails"] == 0
-    assert any("expired" in w for w in expired["warnings"])
-
-
-def test_check_guardrails_invalid_stored_regex_raises(tmp_path: Path) -> None:
-    repobrain = tmp_path / ".repobrain"
-    repobrain.mkdir()
-    (repobrain / GUARDRAILS_FILENAME).write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "guardrails": [
-                    {
-                        "id": "manual-bad",
-                        "pitfall_id": None,
-                        "title": "Bad regex",
-                        "forbidden_regex": "[unclosed",
-                        "scope_glob": ["**"],
-                        "exclude_glob": [],
-                        "case_sensitive": True,
-                        "message": "broken",
-                        "ci_check_snippet": "rb check-guardrails",
-                        "source": "manual",
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    with pytest.raises(LivingKnowledgeError, match="Invalid forbidden_regex"):
-        check_guardrails(tmp_path)
 
 
 # ---------------------------------------------------------------------------
@@ -801,7 +564,7 @@ def test_query_living_knowledge_ranking_bilingual_rules_and_legacy_decisions(tmp
         now=_utc(2026, 6, 1),
     )
 
-    # 2) Graduated guardrail pitfall (Chinese + English)
+    # 2) Recurring pitfall (Chinese + English)
     for day in (1, 2):
         record_pitfall(
             tmp_path,
@@ -866,11 +629,9 @@ def test_query_living_knowledge_ranking_bilingual_rules_and_legacy_decisions(tmp
     assert "Always run pytest" in result["rules"]["content"]
     assert result["rules"]["truncated"] is False
 
-    # Tier ordering: graduated_to_guardrail -> active -> needs_review -> expired
+    # Fresh records precede drifted and expired records.
     ids = [p["id"] for p in result["pitfalls"]]
     assert ids == ["cn-env-isolation", "lock-file-race", "drifted-mcp", "expired-temp"]
-    assert len(result["guardrails"]) == 1
-    assert result["guardrails"][0]["id"] == "guardrail-cn-env-isolation"
     assert any("[NEEDS_REVIEW]" in w and "drifted-mcp" in w for w in result["warnings"])
     assert any("[EXPIRED]" in w and "expired-temp" in w for w in result["warnings"])
 
@@ -886,10 +647,10 @@ def test_query_living_knowledge_ranking_bilingual_rules_and_legacy_decisions(tmp
     assert any(d.get("legacy") is True and "Keep CLI wrapper thin" in d["decision"] for d in legacy_result["decisions"])
     assert len(load_legacy_decisions_md(tmp_path)) == 2  # pre-existing + mirrored
 
-    # Markdown rendering marks guardrails, drifted, expired clearly
+    # Markdown distinguishes current and stale advice.
     md = render_living_knowledge_markdown(result)
     assert "## RepoBrain Living Knowledge" in md
-    assert "[GUARDRAIL]" in md
+    assert "[PITFALL]" in md
     assert "[NEEDS_REVIEW - SOURCE DRIFTED]" in md
     assert "[EXPIRED]" in md
     assert "### Freshness Warnings" in md
@@ -914,7 +675,7 @@ def test_load_rules_md_missing_and_empty(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_secret_redaction_across_writes_reads_and_guardrail_snippets(
+def test_secret_redaction_across_writes_reads_and_rendering(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("TEST_LIVE_TOKEN", "super-secret-env-token-999")
@@ -934,14 +695,10 @@ def test_secret_redaction_across_writes_reads_and_guardrail_snippets(
         prevention_rule="Never log `Authorization: Bearer` tokens or call `os.system(`.",
         scope=["app"],
         anchors=["app/client.py"],
-        forbidden_regex=r"\bos\.system\(",
-        scope_glob=["app/**"],
     )
     raw_pitfalls = (tmp_path / ".repobrain" / PITFALLS_FILENAME).read_text(encoding="utf-8")
-    raw_guardrails = (tmp_path / ".repobrain" / GUARDRAILS_FILENAME).read_text(encoding="utf-8")
     for leaked in ("sk-abc1234567890", "mysecrettoken12345", "super-secret-env-token-999", "rawkey12345678"):
         assert leaked not in raw_pitfalls
-        assert leaked not in raw_guardrails
         assert leaked not in json.dumps(pitfall)
 
     record_decision(
@@ -958,22 +715,8 @@ def test_secret_redaction_across_writes_reads_and_guardrail_snippets(
 
     rules = load_rules_md(tmp_path)
     assert rules is not None and "sk-live1234567890" not in rules["content"]
-
-    # Guardrail check redacts secrets in violation snippets
-    check = check_guardrails(tmp_path)
-    assert check["status"] == "FAIL"
-    assert "topsecret123456" not in check["violations"][0]["snippet"]
-    assert "<redacted>" in check["violations"][0]["snippet"]
-
-    # Refuses persisting a secret directly inside forbidden_regex
-    with pytest.raises(ValueError, match="secret"):
-        record_pitfall(
-            tmp_path,
-            title="Bad regex with secret",
-            symptom="s",
-            prevention_rule="r",
-            forbidden_regex="sk-realkey1234567890",
-        )
+    rendered = format_living_knowledge_for_ask(tmp_path)
+    assert "super-secret-env-token-999" not in rendered and "<redacted>" in rendered
 
 
 def test_glob_match_and_similarity_helpers() -> None:
@@ -1035,92 +778,6 @@ def test_shared_title_prefix_with_unrelated_symptom_does_not_merge(tmp_path: Pat
     assert p2["recurrence_count"] == 1
     assert p2["status"] == "active"
     assert pitfall_similarity(p1, p2) < 0.6
-
-
-def test_second_hit_backtick_pattern_adopted_for_guardrail_derivation(tmp_path: Path) -> None:
-    _write(tmp_path, "engine/hub/runner.py", "os.system('bad')\n")
-
-    first = record_pitfall(
-        tmp_path,
-        title="Avoid os.system shell calls",
-        symptom="Calling os.system breaks argument quoting on Windows",
-        prevention_rule="Never call os.system directly; use subprocess.run instead.",
-        scope=["engine/hub"],
-        now=_utc(2026, 6, 1),
-    )
-    assert first["guardrail"] is None
-
-    second = record_pitfall(
-        tmp_path,
-        title="Avoid os.system shell invocation",
-        symptom="Calling os.system breaks argument quoting on Windows paths",
-        prevention_rule="Never call `os.system(` directly; use `subprocess.run` instead.",
-        scope=["engine/hub"],
-        now=_utc(2026, 6, 2),
-    )
-    assert second["id"] == first["id"]
-    assert second["recurrence_count"] == 2
-    assert second["status"] == "graduated_to_guardrail"
-    assert second["guardrail"]["forbidden_regex"] == r"os\.system\("
-    check = check_guardrails(tmp_path)
-    assert check["status"] == "FAIL"
-    assert len(check["violations"]) == 1
-
-
-def test_query_matches_guardrail_scope_glob_and_standalone_manual_guardrails(tmp_path: Path) -> None:
-    _write(tmp_path, "engine/hub/worker.py", "x = 1\n")
-    _write(tmp_path, "engine/tests/test_worker.py", "x = 1\n")
-
-    # Pitfall with explicit guardrail scope_glob/exclude_glob but no scope/anchors
-    record_pitfall(
-        tmp_path,
-        pitfall_id="glob-only-guardrail",
-        title="Ban pickle loads",
-        symptom="pickle.loads executes arbitrary code",
-        prevention_rule="Never call `pickle.loads(`.",
-        forbidden_regex=r"\bpickle\.loads\(",
-        scope_glob=["engine/**/*.py"],
-        exclude_glob=["engine/tests/**"],
-    )
-
-    # Add a standalone manual guardrail (pitfall_id=None) in guardrails.json
-    guardrails_path = tmp_path / ".repobrain" / GUARDRAILS_FILENAME
-    payload = json.loads(guardrails_path.read_text(encoding="utf-8"))
-    payload["guardrails"].append(
-        {
-            "id": "manual-no-yaml-load",
-            "pitfall_id": None,
-            "title": "Ban unsafe yaml.load",
-            "forbidden_regex": r"yaml\.load\(",
-            "scope_glob": ["engine/**/*.py"],
-            "exclude_glob": ["engine/tests/**"],
-            "case_sensitive": True,
-            "message": "Use yaml.safe_load instead of yaml.load.",
-            "ci_check_snippet": "rb check-guardrails --workspace .",
-            "source": "manual",
-        }
-    )
-    guardrails_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-
-    # Path-only query matches pitfall via guardrail.scope_glob, and respects exclude_glob
-    hit = query_living_knowledge(tmp_path, "", paths=["engine/hub/worker.py"])
-    assert [p["id"] for p in hit["pitfalls"]] == ["glob-only-guardrail"]
-    assert {g["id"] for g in hit["guardrails"]} == {
-        "guardrail-glob-only-guardrail",
-        "manual-no-yaml-load",
-    }
-
-    excluded = query_living_knowledge(tmp_path, "", paths=["engine/tests/test_worker.py"])
-    assert excluded["pitfalls"] == []
-    assert excluded["guardrails"] == []
-
-    # Query-only call (paths=None) still surfaces standalone manual guardrail
-    by_query = query_living_knowledge(tmp_path, "unsafe yaml.load")
-    assert [g["id"] for g in by_query["guardrails"]] == ["manual-no-yaml-load"]
-
-    # Match-all call (empty query, paths=None) surfaces standalone manual guardrail too
-    all_items = query_living_knowledge(tmp_path, "")
-    assert "manual-no-yaml-load" in {g["id"] for g in all_items["guardrails"]}
 
 
 def test_case_insensitive_query_symbols_award_bonus_once_and_preserve_spelling(
