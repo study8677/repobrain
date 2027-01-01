@@ -28,6 +28,9 @@ _EXPORT_FROM_RE = re.compile(
 _IDENTIFIER_RE = r"[A-Za-z_$][A-Za-z0-9_$]*"
 # "\b" would end a name before a trailing "$".
 _IDENTIFIER_END_RE = r"(?![A-Za-z0-9_$])"
+_MAIN_GUARD_RE = re.compile(
+    rf"(?<![A-Za-z0-9_$.])(?:require\.main[ \t]*={{2,3}}[ \t]*module|import\.meta\.main){_IDENTIFIER_END_RE}"
+)
 _QUOTE_OR_COMMENT = re.compile(r"""['"`/]""")
 _MODULE_SUFFIXES = (".tsx", ".ts", ".jsx", ".js", ".mjs", ".cjs")
 _LANGUAGE_BY_SUFFIX = {
@@ -534,11 +537,7 @@ class TypeScriptLanguageAdapter:
 
     def _has_main_guard(self, masked_content: str) -> bool:
         """Detect common JS/TS script entrypoint guards outside comments and strings."""
-        return (
-            "require.main === module" in masked_content
-            or "require.main == module" in masked_content
-            or "import.meta.main" in masked_content
-        )
+        return bool(_MAIN_GUARD_RE.search(masked_content))
 
     def _strip_module_suffix(self, value: str) -> str:
         """Remove JS/TS module file suffixes from a path-like value."""
