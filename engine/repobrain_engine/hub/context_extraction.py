@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from repobrain_engine.hub._utils import redact_secrets
+from repobrain_engine.hub.context_axios import axios_prefixes
 
 _EXTS = {
     ".py",
@@ -447,6 +448,7 @@ def _http(
     body: list[str],
     prefix: str | None,
     ext: str,
+    axios_base: str = "",
 ) -> tuple[str, str, str] | None:
     method = name.upper()
     owner = receiver.lower()
@@ -521,7 +523,15 @@ def _http(
             method = "GET"
         url = _python_url(args, 1, "url") if ext == ".py" else _literal(args[offset + 1])
     elif method in _VERBS:
-        if decorated or owner in {
+        if axios_base and not decorated:
+            config_index = 2 if method in {"POST", "PUT", "PATCH"} else 1
+            if len(args) > config_index:
+                options = args[config_index]
+                if options[:1] != ["{"] or _field(options, "baseURL", computed_keys=True) is not None:
+                    return None
+            if url.startswith("/") and not url.startswith("//"):
+                url = axios_base.rstrip("/") + url
+        elif decorated or owner in {
             "app",
             "router",
             "routes",
@@ -840,6 +850,7 @@ def extract_relations(path: str, text: str) -> list[dict]:
     owners = None
     prefixes = {}
     class_prefix, class_end = "", -1
+    clients = axios_prefixes(tokens, lines, pairs) if ext in _JS_EXTS and "baseURL" in tokens else {}
     wrappers = set()
     if ext in _JS_EXTS and "=>" in tokens:
         wrappers = _fetch_wrappers(tokens, lines, pairs)
@@ -921,7 +932,7 @@ def extract_relations(path: str, text: str) -> list[dict]:
             details = _event(name, receiver, args, _event_options(tokens, pairs, i + 1, body, ext))
         else:
             prefix = class_prefix if i < class_end else prefixes.get(receiver, "")
-            details = _http(name, receiver, decorated, args, body, prefix, ext)
+            details = _http(name, receiver, decorated, args, body, prefix, ext, clients.get(receiver, ""))
         if not details:
             continue
         role, key, scope = details

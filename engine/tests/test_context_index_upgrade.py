@@ -314,3 +314,14 @@ def test_source_replacement_during_open_does_not_mix_file_identities(tmp_path, m
 
     monkeypatch.setattr(os, "open", replace_before_open)
     assert context_index.read_source(tmp_path, source.name) is None
+
+
+def test_v19_rebuilds_axios_instance_paths(tmp_path):
+    atomic_write_text(tmp_path / "client.ts", "const api = axios.create({baseURL: '/v2'}); api.get('/items')")
+    hashes = {"client.ts": "unchanged"}
+    previous = {"file_hashes": hashes, "context_index": {
+        "version": 19, "records": {"client.ts": [{"key": "GET /items"}]},
+    }}
+    rebuilt = context_index.build_context_index(tmp_path, hashes, previous)
+    assert [row["key"] for row in rebuilt["records"]["client.ts"]] == ["GET /v2/items"]
+    assert rebuilt == context_index.build_context_index(tmp_path, hashes, None)
