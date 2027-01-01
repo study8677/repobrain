@@ -54,17 +54,7 @@ server.
 
 ## 📊 Project Structure
 
-```
-.
-├── cli/                         # rb CLI, templates, offline helpers
-├── engine/repobrain_engine/    # Knowledge engine, hub, MCP server, sandbox
-├── commands/                    # Shared slash-command definitions
-├── skills/                      # Plugin-facing skills
-├── docs/                        # Documentation in multiple languages
-├── artifacts/                   # Plans, reports, and benchmark outputs
-├── memory/                      # Markdown interaction memory
-└── .repobrain/                # Generated knowledge base in target repos
-```
+See [Architecture](../../ARCHITECTURE.md) for the directory map, module ownership and test commands.
 
 ## 🎓 Documentation by Role
 
@@ -114,7 +104,7 @@ A: Use Docker or run `rb-mcp --workspace <project>`. See [Quick Start](QUICK_STA
 A: Yes! Use the swarm system. See [Multi-Agent Swarm](SWARM_PROTOCOL.md).
 
 **Q: How do I add context/knowledge?**
-A: Create files in `.context/` directory. They're automatically loaded! See [Zero-Config Features](ZERO_CONFIG.md).
+A: Start with `rb context` for local evidence. Save a [pitfall](USAGE.md#pitfall-example) to help the next person working on that code.
 
 **Q: What is the Knowledge Hub?**
 A: The Knowledge Hub (`rb-ask`, `rb-refresh`, `rb report`, `rb log-decision`) maintains project context in `.repobrain/`, making all AI IDEs smarter. See the main [README](../../README.md).

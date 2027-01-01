@@ -22,8 +22,8 @@ de archivos.
 
 ## 🌟 Características Clave
 
-### 🧠 Motor de Memoria Infinita
-La resumización recursiva comprime automáticamente el historial—los límites de contexto se acabaron.
+### Consultas locales
+Usa `rb context` para localizar archivos, líneas de código y notas relevantes.
 
 ### 🛠️ Protocolo Universal de Herramientas
 Patrón genérico ReAct. Solo coloca cualquier función Python en `engine/repobrain_engine/tools/`, y el Agente aprende a usarla automáticamente.
@@ -55,32 +55,7 @@ Llama cualquier API compatible con OpenAI mediante la herramienta integrada `cal
 
 ## 📊 Estructura del Proyecto
 
-```
-.
-├── cli/                         # rb CLI, plantillas IDE, herramientas offline
-├── engine/repobrain_engine/    # Motor de conocimiento, hub, servidor MCP, sandbox
-│   ├── hub/                     # Knowledge Hub
-│   │   ├── scanner.py           #   Escáner de módulos
-│   │   ├── refresh_pipeline.py  #   Pipeline de generación de conocimiento
-│   │   ├── ask_pipeline.py      #   Pipeline de preguntas y respuestas
-│   │   ├── agents.py            #   Refresh/Ask Swarm agents
-│   │   ├── incremental.py       #   Actualización incremental automática
-│   │   ├── host_runner.py       #   Backend CLI local (sin API key)
-│   │   ├── mcp_server.py        #   Servidor rb-mcp
-│   │   ├── storage.py           #   Almacenamiento de base de conocimiento (current.json)
-│   │   └── language_adapters/   #   Adaptadores multi-lenguaje
-│   ├── tools/                   # Implementación de herramientas
-│   ├── sandbox/                 # Ejecución local / microsandbox
-│   ├── skills/                  # Skills (research, knowledge-layer, etc.)
-│   ├── memory.py                # Gestión de memoria Markdown
-│   └── mcp_client.py            # Integración MCP
-├── commands/                    # Definiciones de slash commands compartidos
-├── skills/                      # Skills orientados a plugins
-├── docs/                        # Documentación multi-idioma
-├── artifacts/                   # Planes, informes, salidas de benchmarks
-├── memory/                      # Memoria de interacción Markdown
-└── .repobrain/                 # Base de conocimiento generada en repos objetivo
-```
+Consulta [Arquitectura](../../ARCHITECTURE.md) para ver los directorios, las responsabilidades de cada módulo y las pruebas.
 
 ## 🎓 Documentación por Rol
 
@@ -130,7 +105,7 @@ R: ¡Usa Docker! Ver sección Docker en [Inicio Rápido](QUICK_START.md).
 R: ¡Sí! Usa el sistema de swarm. Ver [Protocolo de Swarm](SWARM_PROTOCOL.md).
 
 **P: ¿Cómo agrego contexto/conocimiento?**
-R: ¡Crea archivos en directorio `.context/`. Se cargan automáticamente! Ver [Características Zero-Config](ZERO_CONFIG.md).
+R: Usa `rb context` para encontrar referencias en el código local. Consulta la [guía de uso](USAGE.md) para guardar notas del proyecto.
 
 **P: ¿Qué es el Knowledge Hub?**
 R: El Knowledge Hub (`rb-ask`, `rb-refresh`, `rb report`, `rb log-decision`) mantiene contexto del proyecto en `.repobrain/`, haciendo todos los IDEs de IA más inteligentes. Ver el [README](../../README.md) principal.

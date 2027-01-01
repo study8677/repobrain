@@ -140,6 +140,25 @@ Reports go to `.repobrain/memory/reports.md`; decisions go to `.repobrain/decisi
 
 > **Cleanup note:** `rb clean` deletes only temporary files in `artifacts/logs/`; it preserves `.repobrain/memory/` (including `reports.md`) and `.repobrain/decisions/`. Without `--force` it asks for confirmation before deleting anything; `--force` skips the prompt. Review or back up any local files you want to keep before running it.
 
+## Pitfall example
+
+A useful reminder connects an observable symptom to a specific action and
+the production code that explains it. In a RepoBrain checkout, try this
+preview with the CLI that lists `log-pitfall` in `rb --help`.
+
+```bash
+rb log-pitfall --title "Refresh during edits" \
+  --symptom "Refresh fails with a dirty worktree" \
+  --rule "Use rb context to inspect edits before committing." \
+  --anchor engine/repobrain_engine/hub/generation_snapshot.py --dry-run
+```
+
+Check the source anchor and wording. Remove `--dry-run` to save the note in
+`.repobrain/pitfalls.jsonl`. CLI 2.3.0 stores the first occurrence. If the
+same issue happens again, log the recurrence. Then run
+`rb context --anchor ensure_clean_worktree` and look for the reminder in
+`living_knowledge.pitfalls`. The agent can weigh the advice against the source.
+
 ## Diagnostics
 
 ```bash

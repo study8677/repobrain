@@ -1,21 +1,20 @@
 # Contributing
 
-Thanks for improving RepoBrain. The project direction is a repository
-knowledge engine first; plugins, MCP, and templates are delivery paths around
-that core.
+RepoBrain helps coding agents find source evidence and learn from past mistakes.
+Plugins, MCP and editor templates share the same knowledge engine.
 
 ## Before You Start
 
-1. Read `README.md` and `VERSIONING.md`.
+1. Read the [architecture map](ARCHITECTURE.md) and [development rules](AGENTS.md).
 2. For behavior changes, add or update focused tests.
 3. Keep docs aligned when you change install flows, environment variables,
    supported Python versions, or plugin commands.
 
 ## Scope Policy
 
-RepoBrain is a **project-level living rules, architectural decisions, and
-anti-recurrence pitfall knowledge layer** (项目级活规则、架构决策与防复发踩坑知识层).
-It is NOT a full-language static analysis compiler or LSP.
+Keep project rules, decisions and pitfalls tied to source evidence. Pitfalls
+are advisory. They must never block edits, commits or merges. Full compiler
+and language server features are outside the scope of this project.
 
 - Long-tail hand-written regex patches for single-framework or niche syntax
   variants (in `context_extraction.py` and hand-written regex adapters) are
@@ -28,19 +27,20 @@ It is NOT a full-language static analysis compiler or LSP.
 ```bash
 python3 -m venv venv
 source venv/bin/activate
-pip install -e ./cli -e './engine[dev]'
+python -m pip install -e ./cli -e './engine[dev]' ruff
 ```
 
 ## Checks
 
-Run the checks that match your change:
+Run these checks from the repository root.
 
 ```bash
+pytest engine/tests/ cli/tests/
+ruff check engine/ cli/ scripts/
 python scripts/check_repo_contract.py
-pytest engine/tests cli/tests
 ```
 
-For Docker changes:
+Docker changes also need both images and the Compose configuration checked.
 
 ```bash
 docker compose config --quiet
@@ -50,9 +50,8 @@ docker build -f Dockerfile.sandbox -t repobrain-sandbox-local .
 
 ## Versioning
 
-Engine, CLI, and plugin versions may advance independently. Plugin metadata must
-stay aligned across Claude Code, Claude marketplace, and Codex manifests. See
-`VERSIONING.md` before changing versions.
+The engine and plugin manifests share a version. The CLI advances independently.
+See [VERSIONING.md](VERSIONING.md) before changing versions.
 
 ## Pull Requests
 

@@ -14,15 +14,25 @@ Get the RepoBrain repository knowledge engine running in minutes.
 ```bash
 python3 -m venv venv
 source venv/bin/activate
-pip install -e ./cli -e './engine[dev]'
+python -m pip install -e ./cli -e './engine[dev]' ruff
+```
+
+Find the function that checks for uncommitted edits in RepoBrain. This works without a model or an index.
+
+```bash
+rb context --anchor ensure_clean_worktree
 ```
 
 ### 2. Build the Knowledge Base
+
+For model-backed answers, [configure a backend](../../INSTALL.md) first. Refresh from a clean Git checkout with at least one commit.
+
 ```bash
-rb-refresh
+rb-refresh --workspace .
 ```
 
-`rb-refresh` automatically builds, updates, resumes a matching interrupted task, or skips an already-current base. `--workspace` is the project folder and defaults to the current directory. A clean Git worktree is required.
+`rb-refresh` builds or updates the index, resumes a matching interrupted task,
+or skips work when the index is current. `--workspace` defaults to the current directory.
 
 To force a deliberate complete rebuild from scratch, run `rb-refresh --full` separately instead.
 
@@ -41,7 +51,7 @@ agent, and returns grounded answers with file evidence.
 
 ### Build & Run
 ```bash
-docker-compose up --build
+docker compose up --build
 ```
 
 This builds the image from the current checkout and starts the knowledge-hub MCP
@@ -66,9 +76,8 @@ OPENAI_API_KEY=your-key
 OPENAI_MODEL=your-model
 
 # MCP Configuration
-MCP_ENABLED=true
-# Required before rb-ask auto-connects external MCP servers
-RB_ALLOW_MCP=true
+MCP_ENABLED=false
+RB_ALLOW_MCP=false
 
 # Retrieval graph: off, compact, or full
 RB_RETRIEVAL_MODE=compact
@@ -93,35 +102,15 @@ isolation boundary. `SANDBOX_TYPE=microsandbox` is opt-in. An unsupported
 start a sandbox, the execution fails with exit code 1; the code is not run
 locally instead.
 
-### Memory Management
-The agent automatically manages memory via markdown files:
-- `memory/agent_memory.md` (raw entries)
-- `memory/agent_summary.md` (compressed summary)
+The project keeps its index and notes in `.repobrain/`. Use `rb refresh --status` to check the active index.
 
-To reset:
-
-```bash
-rm -f memory/agent_memory.md memory/agent_summary.md
-rb-refresh --workspace .
-```
-
-## 📁 Project Structure Reference
-
-```
-├── cli/                         # Lightweight rb CLI and templates
-├── engine/repobrain_engine/    # Knowledge engine, hub, MCP server, sandbox
-├── artifacts/                   # Plans, reports, and benchmark outputs
-├── memory/                      # Markdown interaction memory
-└── .repobrain/                # Generated knowledge base in target repos
-```
-
-See the [documentation overview](README.md) for project structure.
+See [Architecture](../../ARCHITECTURE.md) for the directory map, module ownership and test commands.
 
 ## 🧪 Running Tests
 
 ```bash
 # Run all tests
-pytest engine/tests cli/tests
+pytest engine/tests/ cli/tests/
 
 # Run a specific engine test
 pytest engine/tests/test_hub_pipeline.py -v
@@ -134,28 +123,6 @@ pytest engine/tests/test_hub_pipeline.py -v
 # Check if the engine CLI is installed
 rb-ask --help
 rb doctor --workspace .
-
-# Verify OpenAI-compatible configuration
-echo $OPENAI_BASE_URL
-echo $OPENAI_API_KEY
-```
-
-### Tools not loading
-```bash
-# Verify engine tools have valid Python files
-ls -la engine/repobrain_engine/tools/
-
-# Check for syntax errors
-python -m py_compile engine/repobrain_engine/tools/*.py
-```
-
-### Memory issues
-```bash
-# Check memory file
-cat memory/agent_memory.md
-
-# Clear memory
-rm -f memory/agent_memory.md memory/agent_summary.md
 ```
 
 ## 🔌 MCP Integration

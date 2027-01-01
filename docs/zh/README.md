@@ -22,8 +22,8 @@
 
 ## 🌟 亮点特性
 
-### 🧠 无限记忆引擎
-递归摘要自动压缩历史上下文，缓解上下文窗口限制。
+### 本地代码查询
+用 `rb context` 查询当前源码和相关记录，核对文件位置与行号。
 
 ### 🛠️ 通用工具协议
 遵循通用 ReAct 模式；在 `engine/repobrain_engine/tools/` 放入 Python 函数即被自动注册为工具。
@@ -53,32 +53,7 @@
 
 ## 📊 项目结构
 
-```
-.
-├── cli/                         # rb CLI、IDE 模板、离线工具
-├── engine/repobrain_engine/    # 知识引擎、hub、MCP 服务器、sandbox
-│   ├── hub/                     # 知识中枢
-│   │   ├── scanner.py           #   模块扫描器
-│   │   ├── refresh_pipeline.py  #   知识生成管道
-│   │   ├── ask_pipeline.py      #   问答管道
-│   │   ├── agents.py            #   Refresh/Ask Swarm agents
-│   │   ├── incremental.py       #   自动增量刷新
-│   │   ├── host_runner.py       #   本地 CLI 后端（无 API key）
-│   │   ├── mcp_server.py        #   rb-mcp 服务端
-│   │   ├── storage.py           #   知识库存储（current.json）
-│   │   └── language_adapters/   #   多语言适配器
-│   ├── tools/                   # 工具实现
-│   ├── sandbox/                 # local / microsandbox 代码执行
-│   ├── skills/                  # 技能（research、knowledge-layer 等）
-│   ├── memory.py                # Markdown 记忆管理
-│   └── mcp_client.py            # MCP 集成
-├── commands/                    # 共享的 slash 命令定义
-├── skills/                      # 面向插件的技能
-├── docs/                        # 多语言文档
-├── artifacts/                   # 计划、报告、基准测试输出
-├── memory/                      # Markdown 交互记忆
-└── .repobrain/                 # 在目标仓库中生成的知识库
-```
+参见[架构速览](../../ARCHITECTURE.md)，了解目录布局、各模块职责和测试命令。
 
 ## 🎓 按角色阅读
 
@@ -128,7 +103,7 @@ A: 使用 Docker，参考 [快速开始](QUICK_START.md) Docker 部分。
 A: 支持，使用 Swarm 系统，见 [多 Agent Swarm](SWARM_PROTOCOL.md)。
 
 **Q: 如何添加知识/上下文？**
-A: 在 `.context/` 创建文件会被自动加载，详见 [零配置特性](ZERO_CONFIG.md)。
+A: 用 `rb context` 查找本地证据。还可以保存[踩坑记录](USAGE.md#踩坑记录示例)，供下次修改时参考。
 
 **Q: 什么是知识中枢？**
 A: 知识中枢（`rb-ask`、`rb-refresh`、`rb report`、`rb log-decision`）在 `.repobrain/` 中维护项目上下文，让所有 AI IDE 更智能。详见主 [README](../../README.md)。
