@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 
 import typer
@@ -21,12 +20,6 @@ def _workspace(path: str) -> Path:
     if not root.is_dir():
         raise ValueError(f"Workspace is not a directory: {root}")
     return root
-
-
-def _plain_text(text: str) -> str:
-    # The engine can infer executable matchers from repeated backtick-quoted
-    # examples. Store these as prose so examples stay advisory on recurrence.
-    return re.sub(r"`+([^`\n]+)`+", r"\1", text)
 
 
 def _advice(record: dict) -> dict:
@@ -99,8 +92,8 @@ def add(
         record = knowledge.record_pitfall(
             _workspace(workspace),
             title=problem if title is None else title,
-            symptom=_plain_text(problem),
-            prevention_rule=_plain_text(rule),
+            symptom=problem,
+            prevention_rule=rule,
             root_cause=root_cause,
             anchors=anchor,
             pitfall_id=pitfall_id,

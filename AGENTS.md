@@ -17,12 +17,13 @@ before acting on a reminder.
 | `rb refresh` | Index a clean Git commit. Use `--scan-only` for a first build without a model. |
 | `rb context` | Find local evidence before editing. Try `rb context --anchor ensure_clean_worktree`. |
 | `rb ask` | Ask the configured model for an explanation with source references. |
-| `rb pitfall` | Save a short lesson tied to production code. CLI 2.3.0 uses `rb log-pitfall` for this Plan A command. |
+| `rb pitfall` | Use `add` to save a lesson tied to production code, `list` to review it or `extract` to preview lessons from Git fixes. |
 | `rb doctor` | Check engine installation, backend selection and knowledge health locally. |
 
 ## Choose the owning module
 
-- **CLI** — `cli/src/rb_cli/cli.py` handles flags, dispatch and output.
+- **CLI** — `cli/src/rb_cli/cli.py` registers commands. The adjacent `commands/`
+  package handles flags, engine calls and output.
   Edit `cli/src/rb_cli/templates/` and `host_adapters.py` for generated host
   instructions. Root agent files govern this checkout. Test in `cli/tests/`.
 - **Engine** — `engine/repobrain_engine/_cli_entry.py` handles engine commands.

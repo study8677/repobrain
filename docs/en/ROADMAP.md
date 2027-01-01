@@ -105,7 +105,7 @@ one IDE.
 
 **Productized Achievements:**
 - Safety boundaries and model selection controls
-- Observability through `rb report`, status tracking, and structured logs
+- Observability through `rb refresh --status`, `rb doctor` and structured logs
 - Deployment polish: host-runner backend, incremental refresh, stable CLI
 
 The core phase is complete. Below are **future extension ideas** (not currently in-progress) that would build on this foundation:
@@ -251,7 +251,7 @@ Ready to code? Pick a product-hardening component:
 - `rb-refresh` — scans project and generates `.repobrain/conventions.md` via LLM
 - `rb-context` — returns scoped local evidence as JSON without invoking a model or refreshing a checkout (see [AGENT_CONTEXT.md](AGENT_CONTEXT.md))
 - `rb-ask` — answers project questions using reviewer agent
-- `rb report` / `rb log-decision` — local memory and decision logging
+- `rb pitfall` — local lessons and reminders
 - OpenAI Agent SDK integration with LiteLLM for model flexibility
 
 ## 📈 Development Timeline

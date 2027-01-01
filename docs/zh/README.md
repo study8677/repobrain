@@ -106,7 +106,7 @@ A: 支持，使用 Swarm 系统，见 [多 Agent Swarm](SWARM_PROTOCOL.md)。
 A: 用 `rb context` 查找本地证据。还可以保存[踩坑记录](USAGE.md#踩坑记录示例)，供下次修改时参考。
 
 **Q: 什么是知识中枢？**
-A: 知识中枢（`rb-ask`、`rb-refresh`、`rb report`、`rb log-decision`）在 `.repobrain/` 中维护项目上下文，让所有 AI IDE 更智能。详见主 [README](../../README.md)。
+A: 知识中枢（`rb ask`、`rb refresh`、`rb context`、`rb pitfall`）在 `.repobrain/` 中维护项目上下文，让所有 AI IDE 更智能。详见主 [README](../../README.md)。
 
 **Q: 模块检测支持哪些语言？**
 A: Python、TypeScript/JavaScript、Go、Rust、Java、Kotlin、Swift、C/C++、C#。扫描器使用统一的扩展名列表跨语言检测模块。

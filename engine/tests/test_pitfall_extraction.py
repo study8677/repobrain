@@ -60,6 +60,18 @@ def test_staged_and_working_drafts_anchor_the_selected_snapshot(correction):
     assert not (correction / ".repobrain").exists()
 
 
+@pytest.mark.parametrize("prefix", ["nearest = round", "nearest: Callable = round"])
+def test_only_live_aliases_disqualify_a_partial_correction(tmp_path, commit_workspace, prefix):
+    source = tmp_path / "pay.py"
+    atomic_write_text(source, "total = round(value)\n")
+    commit_workspace(tmp_path)
+    atomic_write_text(source, f"total = exact(value)\n{prefix}\nnearest(value)\n")
+    with pytest.raises(ValueError, match="No concrete production correction"):
+        log_mistake(tmp_path, from_diff="working", dry_run=True)
+    atomic_write_text(source, f"total = exact(value)\n# {prefix}\n")
+    assert log_mistake(tmp_path, from_diff="working", dry_run=True)["draft"]["kind"] == "call"
+
+
 def test_reimport_returns_advice_without_rewriting_legacy_review_data(correction):
     path = correction / ".repobrain" / DRAFTS_FILENAME
     draft = log_mistake(correction, from_diff="staged")["draft"]

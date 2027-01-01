@@ -26,15 +26,17 @@ rb pitfall ────────────► .repobrain/pitfalls.jsonl   �
                                                      └─ rb ask → answer + sources
 ```
 
-`rb pitfall` is the Plan A name. CLI 2.3.0 uses [`rb log-pitfall`](docs/en/USAGE.md#pitfall-example)
-and shows reminders for recurring issues. `rb init` installs optional editor
-instructions. `rb doctor` checks the installation and project state.
+`rb pitfall` has three subcommands. `add` records an observation and `list`
+shows it immediately. `extract` previews lessons from Git history and can save
+drafts separately for review. `rb context` surfaces relevant, fresh reminders
+after a second observation. `rb init` installs optional editor instructions.
+`rb doctor` checks the installation and project state.
 
 ## Where to edit
 
 | Path | Responsibility |
 | --- | --- |
-| [cli/src/rb_cli/](cli/src/rb_cli/) | `cli.py` owns Typer arguments, output and dispatch. `host_adapters.py` and `templates/` manage files installed by `rb init`. |
+| [cli/src/rb_cli/](cli/src/rb_cli/) | `cli.py` registers commands. `commands/` handles arguments, output and engine calls. `host_adapters.py` and `templates/` manage files installed by `rb init`. |
 | [engine/repobrain_engine/](engine/repobrain_engine/) | `_cli_entry.py` exposes `rb-refresh`, `rb-context` and `rb-ask`. `config.py` loads settings. |
 | [engine/repobrain_engine/hub/](engine/repobrain_engine/hub/) | Owns scanning, retrieval, model calls, persistence and the MCP server. Keep this logic shared across hosts. |
 | [cli/tests/](cli/tests/) · [engine/tests/](engine/tests/) | Test command behavior in the CLI suite and knowledge or MCP behavior in the engine suite. |

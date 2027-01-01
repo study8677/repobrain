@@ -35,9 +35,8 @@ rb context --anchor ensure_clean_worktree
 | `rb pitfall` | 记下问题现象、预防建议和相关代码，供下次修改时参考。 |
 | `rb doctor` | 在本地检查安装情况、模型配置和知识库状态。 |
 
-**版本提示**　`rb pitfall` 是计划采用的命令名。CLI 2.3.0 使用
-[`rb log-pitfall`](docs/zh/USAGE.md#踩坑记录示例)，在同一问题再次发生后显示提醒。
-运行 `rb --help` 可查看已安装版本支持的命令。
+用 `rb pitfall add` 记录经验，`rb pitfall list` 查看已有记录，
+`rb pitfall extract` 从 Git 历史中提取建议并预览。参见[踩坑记录示例](docs/zh/USAGE.md#踩坑记录示例)。
 
 ## 从一次提问到一条提醒
 

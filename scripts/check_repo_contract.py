@@ -9,6 +9,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+CLI_COMMANDS = ("init", "refresh", "context", "ask", "pitfall", "doctor")
 QUICK_START_PATHS = (
     "docs/en/QUICK_START.md",
     "docs/zh/QUICK_START.md",
@@ -25,10 +26,7 @@ ENGINE_RELEASE_PATHS = (
     ".claude-plugin",
     ".codex-plugin",
 )
-CLI_RELEASE_PATHS = (
-    "cli/src",
-    "cli/pyproject.toml",
-)
+CLI_RELEASE_PATHS = ("cli/src", "cli/pyproject.toml")
 
 
 def fail(message: str) -> None:
@@ -225,9 +223,11 @@ def check_positioning_contract() -> None:
     require_contains("ARCHITECTURE.md", "portable, evidence-grounded knowledge layer")
     if len(read_text("ARCHITECTURE.md").splitlines()) >= 180:
         fail("ARCHITECTURE.md must stay under 180 lines")
-    for path in ("README.md", "README_CN.md", "AGENTS.md", "CLAUDE.md"):
-        require_contains(path, "ARCHITECTURE.md")
-        for command in ("init", "refresh", "context", "ask", "pitfall", "doctor"):
+    for path in ("README.md", "README_CN.md", "AGENTS.md", "CLAUDE.md", "ARCHITECTURE.md"):
+        if path != "ARCHITECTURE.md":
+            require_contains(path, "ARCHITECTURE.md")
+        require_absent(path, r"\brb (log-pitfall|check-guardrails|install-hooks|version)\b")
+        for command in CLI_COMMANDS:
             require_contains(path, f"`rb {command}`")
     require_contains("VERSIONING.md", "Plugin metadata must stay aligned")
 
@@ -304,7 +304,10 @@ def check_workflows() -> None:
     require_contains(
         ".github/workflows/test.yml", "python scripts/check_clean_install.py"
     )
-    require_contains(".github/workflows/test.yml", "rb doctor --help")
+    for command in CLI_COMMANDS:
+        require_contains(".github/workflows/test.yml", f"rb {command} --help")
+    require_contains(".github/workflows/test.yml", "rb --version")
+    require_absent(".github/workflows/test.yml", r"\brb version\b")
     require_contains(
         ".github/workflows/test.yml",
         'python-version: ["3.10", "3.11", "3.12"]',

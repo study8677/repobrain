@@ -36,9 +36,9 @@ or prior index. In your own Git repo, use a function name or route from your cod
 | `rb pitfall` | Record a symptom, a prevention tip and the affected code for next time. |
 | `rb doctor` | Check the installation, model configuration and knowledge health locally. |
 
-**Version note.** `rb pitfall` is the planned command name. CLI 2.3.0 uses
-[`rb log-pitfall`](docs/en/USAGE.md#pitfall-example) and surfaces a reminder
-when the same issue recurs. Check `rb --help` for your installed commands.
+Use `rb pitfall add` to record a lesson, `rb pitfall list` to review saved
+lessons and `rb pitfall extract` to preview suggestions from Git history.
+See the [pitfall example](docs/en/USAGE.md#pitfall-example).
 
 ## From a question to a reusable tip
 

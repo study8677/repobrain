@@ -13,12 +13,12 @@ block an edit, commit, merge or CI run. Report real runtime failures explicitly.
 - `rb refresh` indexes a clean Git commit. Use `--scan-only` for a model-free build.
 - `rb context` returns local source evidence. Try `rb context --anchor ensure_clean_worktree`.
 - `rb ask` uses the configured model for answers with source references.
-- `rb pitfall` records a lesson. CLI 2.3.0 uses `rb log-pitfall` for this Plan A command.
+- `rb pitfall` manages advisory lessons. Use `add`, `list` or `extract`.
 - `rb doctor` checks local installation, configuration and knowledge health.
 
 ## Edit and verify
 
-- **CLI** — `cli/src/rb_cli/cli.py` for command handling, `templates/` and
+- **CLI** — `cli/src/rb_cli/cli.py` for registration, `commands/` for command handling, `templates/` and
   `host_adapters.py` in the same package for IDE instructions.
 - **Engine** — `engine/repobrain_engine/hub/` for `refresh_pipeline.py`,
   `context_pipeline.py`, `ask_pipeline.py` and `living_knowledge.py`.

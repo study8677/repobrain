@@ -108,7 +108,7 @@ R: ¡Sí! Usa el sistema de swarm. Ver [Protocolo de Swarm](SWARM_PROTOCOL.md).
 R: Usa `rb context` para encontrar referencias en el código local. Consulta la [guía de uso](USAGE.md) para guardar notas del proyecto.
 
 **P: ¿Qué es el Knowledge Hub?**
-R: El Knowledge Hub (`rb-ask`, `rb-refresh`, `rb report`, `rb log-decision`) mantiene contexto del proyecto en `.repobrain/`, haciendo todos los IDEs de IA más inteligentes. Ver el [README](../../README.md) principal.
+R: El Knowledge Hub (`rb ask`, `rb refresh`, `rb context`, `rb pitfall`) mantiene contexto del proyecto en `.repobrain/`, haciendo todos los IDEs de IA más inteligentes. Ver el [README](../../README.md) principal.
 
 **P: ¿Qué lenguajes soporta la detección de módulos?**
 R: Python, TypeScript/JavaScript, Go, Rust, Java, Kotlin, Swift, C/C++ y C#. El escáner usa una lista unificada de extensiones para detectar módulos en todos los lenguajes soportados.

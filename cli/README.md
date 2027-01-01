@@ -40,8 +40,8 @@ use `--project shop.json` on refresh, context or ask. Add `--repo MEMBER` to
 select a member. Only send evidence to a model you trust.
 
 `rb pitfall add` accepts a production file or file and line as an anchor.
-Use `--dry-run` to preview. Code examples in the problem and rule are saved
-as plain text. Repeated reports update the observation count. Use `--id` to
+Use `--dry-run` to preview. Backticks in code examples are preserved.
+Repeated reports update the observation count. Use `--id` to
 identify an existing lesson. `rb pitfall list` includes one-off observations.
 
 `rb pitfall extract` previews corrections from recent non-merge commits.

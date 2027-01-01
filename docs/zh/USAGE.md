@@ -128,33 +128,25 @@ rb init /path/to/project --force
 
 斜杠命令 `rb-init` 的用途不同：调用 `agent-repo-init` skill，基于 RepoBrain 模板创建新仓库。它不是更新现有项目知识库的前置步骤。模板流程见 [零配置特性](ZERO_CONFIG.md)。
 
-也可以不调用模型，直接记录发现和决策：
-
-```bash
-rb report "认证模块需要重构"
-rb log-decision "使用 PostgreSQL" "团队有相关运维经验"
-```
-
-发现写入 `.repobrain/memory/reports.md`，决策写入 `.repobrain/decisions/log.md`。两条命令都支持 `--workspace /path/to/project`。
-
-> **清理提示：** `rb clean` 仅删除 `artifacts/logs/` 中的临时文件；会保留 `.repobrain/memory/`（包括 `reports.md`）和 `.repobrain/decisions/`。默认会先请求确认；`--force` 会跳过确认。运行前请先检查或备份需要保留的本地文件。
+用 `rb doctor --clean` 清理 `artifacts/logs/` 下的临时文件，项目记录会保留。
+默认会先请求确认，添加 `--force` 可跳过确认。
 
 ## 踩坑记录示例
 
-一条有用的提醒要说明问题现象、处理方法，并标出对应的业务源码。如果
-`rb --help` 列出了 `log-pitfall`，可以在 RepoBrain 源码根目录预览这条记录。
+一条有用的提醒要说明问题现象、处理方法，并标出对应的业务源码。在 RepoBrain 源码根目录预览这条记录。
 
 ```bash
-rb log-pitfall --title "编辑期间刷新知识库" \
+rb pitfall add --title "编辑期间刷新知识库" \
   --symptom "工作区有未提交的改动，刷新失败" \
   --rule "提交前先用 rb context 查看当前改动。" \
   --anchor engine/repobrain_engine/hub/generation_snapshot.py --dry-run
 ```
 
 核对源码位置和文字后，去掉 `--dry-run` 即可将记录保存到
-`.repobrain/pitfalls.jsonl`。CLI 2.3.0 会先保存首次记录。如果同一问题再次发生，
-再记录一次。此时运行 `rb context --anchor ensure_clean_worktree`，就能在
-`living_knowledge.pitfalls` 中看到这条提醒，供下次修改时参考。
+`.repobrain/pitfalls.jsonl`。运行 `rb pitfall list` 即可查看。如果同一问题再次发生，
+再记录一次。运行 `rb context --file engine/repobrain_engine/hub/generation_snapshot.py`，
+就能在 `living_knowledge.pitfalls` 中看到提醒。采纳前请核对源码。
+用 `rb pitfall extract` 可预览最近的修复中值得记录的经验。
 
 ## 排查问题
 

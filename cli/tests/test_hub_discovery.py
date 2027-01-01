@@ -1,5 +1,6 @@
 """Tests for CLI discovery logic for engine-backed commands."""
 
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -23,6 +24,19 @@ def test_run_hub_prefers_console_script(tmp_path, command):
     run.assert_called_once_with(
         [executable, "arg", "--workspace", str(tmp_path)], check=False
     )
+
+
+@pytest.mark.parametrize("command", ["ask", "refresh", "context"])
+def test_absolute_rb_finds_sibling_engine_commands(tmp_path, command):
+    scripts = Path(sys.executable).parent
+    executable = str(scripts / f"rb-{command}")
+    with (
+        patch("shutil.which", side_effect=[None, executable]) as which,
+        patch("subprocess.run", return_value=MagicMock(returncode=0)) as run,
+    ):
+        assert common.run_hub(tmp_path, command) == 0
+    which.assert_called_with(f"rb-{command}", path=str(scripts))
+    run.assert_called_once_with([executable, "--workspace", str(tmp_path)], check=False)
 
 
 def test_run_hub_uses_source_checkout(tmp_path, monkeypatch):
@@ -96,7 +110,7 @@ def test_ask_passes_the_question_to_the_engine_unchanged(
         _cli_entry, "_emit_ask_json", lambda *args, **kwargs: print("json")
     )
     monkeypatch.setattr(
-        common.shutil, "which", lambda name: "/bin/rb-ask" if installed else None
+        common.shutil, "which", lambda name, **kwargs: "/bin/rb-ask" if installed else None
     )
     # Without the executable, run_hub looks for the engine next to the CLI. An
     # installed CLI has none there, so give the test its own checkout.

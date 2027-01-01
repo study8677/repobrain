@@ -48,8 +48,8 @@ def run_hub(workspace: Path, command: str, *args: str) -> int:
     engine_args[options_end:options_end] = ["--workspace", str(workspace)]
 
     script_path = shutil.which(script_name)
-    if command == "context" and not script_path:
-        # Codex can invoke rb by absolute path with the venv absent from PATH.
+    if not script_path:
+        # Hosts can invoke rb by absolute path with its virtualenv absent from PATH.
         script_path = shutil.which(script_name, path=str(Path(sys.executable).parent))
     if script_path:
         cmd = [script_path, *engine_args]

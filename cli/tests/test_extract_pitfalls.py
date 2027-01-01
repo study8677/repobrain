@@ -66,6 +66,8 @@ def test_git_drafts_are_deterministic_and_scoped_to_current_production_files(tmp
     assert result["drafts"][1]["changes"] == [{"file": good, "added": 1, "removed": 1}]
     for draft in result["drafts"]:
         assert draft["status"] == "candidate_draft" and draft["symptom"] and draft["prevention_rule"]
+        assert draft["enforcement"] == "advisory_only"
+        assert not any(key.startswith("candidate_") for key in draft)
         assert draft["prevention_rule"].startswith("Never use ")
         assert draft["confidence"] == draft["specificity"] + (10 if "revert" in draft["signals"] else 0)
         assert draft["commit"][:12] in draft["prevention_rule"]
@@ -137,9 +139,9 @@ def test_paired_regression_without_fix_subject_and_revert_trailer(tmp_path, repo
                   {"b.py": "yaml.safe_load(data)"})
     first, second = invoke(tmp_path)["drafts"]
     assert first["commit"] == revert and first["signals"] == ["revert"]
-    assert first["candidate_forbidden_call"] == "yaml.load"
+    assert first["symptom"] == "Used `yaml.load(...)` instead of `yaml.safe_load(data)`."
     assert second["commit"] == paired and second["signals"] == ["paired_test"]
-    assert second["candidate_forbidden_call"] == "round"
+    assert second["symptom"] == "Used `round(...)` instead of `ratio_cents(x)`."
     assert second["scope"] == ["a.py"]
     assert first["confidence"] > first["specificity"] and second["confidence"] > second["specificity"]
 
@@ -164,7 +166,8 @@ def test_real_git_revert_uses_reverse_patch(tmp_path, repo):
     git(tmp_path, "-c", "commit.gpgSign=false", "revert", "--no-edit", "HEAD")
     draft, = invoke(tmp_path)["drafts"]
     assert draft["signals"] == ["revert"]
-    assert draft["candidate_forbidden_call"] == "yaml.load"
+    assert draft["kind"] == "call" and "`yaml.load(...)`" in draft["symptom"]
+    assert draft["enforcement"] == "advisory_only"
     assert draft["commit"] == git(tmp_path, "rev-parse", "HEAD")
     assert "use `yaml.safe_load(data)` instead" in draft["prevention_rule"]
 
@@ -176,7 +179,7 @@ def test_secret_in_production_change_does_not_enter_draft(tmp_path, repo):
     assert not (tmp_path / ".repobrain").exists()
 
 
-def test_alias_remaining_in_fix_disqualifies_call_ban(tmp_path, repo):
+def test_alias_remaining_in_fix_disqualifies_file_wide_advice(tmp_path, repo):
     repo("init", {"billing.py": "nearest = round\nnearest(y)\nround(x)\n"})
     repo("fix: only one call", {"billing.py": "nearest = round\nnearest(y)\nratio_cents(x)\n"})
     assert not invoke(tmp_path)["drafts"]

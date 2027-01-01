@@ -107,7 +107,7 @@ A: Yes! Use the swarm system. See [Multi-Agent Swarm](SWARM_PROTOCOL.md).
 A: Start with `rb context` for local evidence. Save a [pitfall](USAGE.md#pitfall-example) to help the next person working on that code.
 
 **Q: What is the Knowledge Hub?**
-A: The Knowledge Hub (`rb-ask`, `rb-refresh`, `rb report`, `rb log-decision`) maintains project context in `.repobrain/`, making all AI IDEs smarter. See the main [README](../../README.md).
+A: The Knowledge Hub (`rb ask`, `rb refresh`, `rb context`, `rb pitfall`) maintains project context in `.repobrain/`, making all AI IDEs smarter. See the main [README](../../README.md).
 
 **Q: What languages does module detection support?**
 A: Python, TypeScript/JavaScript, Go, Rust, Java, Kotlin, Swift, C/C++, and C#. The scanner uses a unified extension list to detect modules across all supported languages.

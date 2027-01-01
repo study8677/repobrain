@@ -138,7 +138,8 @@ def test_recurring_code_examples_stay_advisory_in_context(tmp_path, monkeypatch)
     assert payload["schema"] == "context.v2" and len(result.stdout.strip()) <= 6000
     (lesson,) = payload["living_knowledge"]["pitfalls"]
     assert lesson["id"] == "duplicate" and not lesson.get("guardrail")
-    assert "pay()" in lesson["prevention_rule"]
+    assert lesson["prevention_rule"] == "Avoid `pay()` on retry"
+    assert not (tmp_path / ".repobrain/guardrails.json").exists()
 
 
 def test_ask_receives_relevant_advice_without_changing_question(tmp_path, monkeypatch):

@@ -1,6 +1,7 @@
 """Extract review-only candidates from corrective Git hunks."""
 from __future__ import annotations
 
+import ast
 import re
 from collections.abc import Iterator
 from hashlib import sha256
@@ -140,6 +141,27 @@ def _summary(text: str) -> str:
     return " ".join("".join(c if c.isprintable() else " " for c in safe).split())[:240]
 
 
+def _still_present(name: str, text: str, candidate: Mistake) -> bool:
+    """Avoid suggesting a file-wide replacement when Python still aliases the call."""
+    if re.search(candidate.regex, text):
+        return True
+    if not name.endswith(".py") or not candidate.bad.endswith("(...)"):
+        return False
+    target = candidate.bad.removesuffix("(...)")
+    if target not in text:
+        return False
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError):
+        return True  # Cannot establish that the remaining reference is unrelated.
+    return any(
+        isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr))
+        and isinstance(node.value, (ast.Name, ast.Attribute))
+        and ast.unparse(node.value) == target
+        for node in ast.walk(tree)
+    )
+
+
 def _draft(root: Path, raw: str, *, commit: str | None = None, message: str = "",
            source: str = "", failure: str = "") -> dict[str, Any] | None:
     signals = _signals(message)
@@ -181,7 +203,7 @@ def _draft(root: Path, raw: str, *, commit: str | None = None, message: str = ""
                 if not source:
                     snapshots.append((root / name).read_bytes())
                 texts = [snapshot.decode("utf-8", errors="replace") for snapshot in snapshots]
-            if any(re.search(candidate.regex, text) for text in texts):
+            if any(_still_present(name, text, candidate) for text in texts):
                 continue
             if best and candidate.specificity == best.specificity:
                 if (name, candidate.regex) != (primary, best.regex):
