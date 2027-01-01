@@ -12,6 +12,7 @@ from typing import Any
 from ..storage import atomic_write_text, control_root
 from .anchors import _validate_stored_anchor
 from .files import (
+    _check_cancellation,
     _checked_content,
     _read_control_bytes,
     _read_snapshot,
@@ -37,6 +38,7 @@ from .models import (
     _utc_now,
     _validate_id,
     _validate_scope,
+    _validate_text_encoding,
     normalize_expires_at,
 )
 
@@ -204,6 +206,7 @@ def _read_store(
             payload = json.loads(line.decode("utf-8"), parse_constant=_invalid_constant)
             if not isinstance(payload, dict):
                 raise LivingKnowledgeError(f"{where}: record must be a JSON object.")
+            _validate_text_encoding(payload, where)
             version = _schema(store, payload, where)
             # Older writers attached executable metadata. Keep the lesson and
             # back up the original JSONL before stripping that metadata on disk.
@@ -302,5 +305,6 @@ def _save_records(root: Path, store: _Store, *, dry_run: bool = False) -> None:
         if store.upgrades:
             _safe_control_path(root, "backups", directory=True)
         return
+    _check_cancellation(committing=True)
     _backup_legacy(root, [store])
     atomic_write_text(_safe_control_path(root, name), content, newline="")

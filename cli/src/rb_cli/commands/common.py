@@ -39,6 +39,27 @@ def cli_error(message: str, *, json_output: bool, exit_code: int = 1) -> NoRetur
     raise typer.Exit(code=exit_code)
 
 
+class ValidatedCommand(typer.core.TyperCommand):
+    """Validate explicit values before path conversion or engine dispatch."""
+
+    def invoke(self, ctx: typer.Context) -> object:
+        as_json = bool(ctx.params.get("json_output") or self.name == "context" or ctx.params.get("status"))
+        for name, value in ctx.params.items():
+            if ctx.get_parameter_source(name).name != "COMMANDLINE":
+                continue
+            items = value if isinstance(value, (list, tuple)) else [value]
+            if any(isinstance(item, str) and not item.strip() for item in items):
+                label = name.replace("_", " ").capitalize()
+                cli_error(f"{label} cannot be empty or whitespace-only.", json_output=as_json, exit_code=2)
+        try:
+            return super().invoke(ctx)
+        except typer.Exit:
+            raise
+        except (OSError, RuntimeError, ValueError) as exc:
+            # Path.expanduser() and symlink loops can also raise RuntimeError.
+            cli_error(str(exc), json_output=as_json, exit_code=1)
+
+
 def run_hub(workspace: Path, command: str, *args: str) -> int:
     """Preserve the engine's output and status, including partial context results."""
     script_name = _ENGINE_SCRIPTS[command]

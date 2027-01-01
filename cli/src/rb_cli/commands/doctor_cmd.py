@@ -18,6 +18,7 @@ from rb_cli.doctor_provider import (
     configuration_source,
     load_workspace_env,
     provider_routes,
+    validate_engine_settings,
 )
 
 _CONFIG_HINT = (
@@ -147,12 +148,18 @@ def doctor_cmd(
     if force and not clean:
         raise typer.BadParameter("--force requires --clean.")
     workspace_path = Path(workspace).expanduser().resolve()
+    if not workspace_path.is_dir():
+        raise ValueError(f"Workspace is not a directory: {workspace_path}")
     engine_ok, engine_detail = _engine_is_available()
     typer.echo(f"{'✓' if engine_ok else '✗'} Engine install: {engine_detail}")
     failed = not engine_ok
 
     try:
         env_exists, values, user_applied = load_workspace_env(workspace_path)
+        if find_spec("repobrain_engine") is not None:
+            validate_engine_settings(workspace_path)
+        else:
+            typer.echo("⚠ Engine module unavailable. Only provider fields can be checked.")
         routes = provider_routes(values)
         source = configuration_source(env_exists, values, user_applied)
         if routes.problem:
@@ -191,6 +198,9 @@ def doctor_cmd(
         typer.echo(f"{prefix} Provider reachability: {detail}")
     except (OSError, UnicodeError) as exc:
         typer.echo(f"✗ .env config: unreadable ({type(exc).__name__})")
+        failed = True
+    except ValueError as exc:
+        typer.echo(f"✗ Engine config: {redact_error(str(exc))}")
         failed = True
 
     try:

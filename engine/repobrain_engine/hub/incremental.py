@@ -9,8 +9,11 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import subprocess
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import nullcontext
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -63,10 +66,13 @@ from repobrain_engine.hub.storage import (
     write_run_record,
 )
 
-from ._utils import redact_secrets
+from ._git_blobs import BATCH_BYTES, BATCH_FILES, git_blobs
+from ._semantic_cache import WorkspaceSnapshot, current_cache, semantic_scope
+from ._utils import is_source_text, redact_secrets
 from .refresh_execution import group_concurrency
 from .refresh_lifecycle import (
     generation_config,
+    load_incremental_recovery,
     publish_candidate,
     read_json_object,
     save_recovery,
@@ -112,14 +118,29 @@ def build_workspace_snapshot(
     previous: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Build the committed-source snapshot used by later incremental refreshes."""
+    # Use committed blob identity for reuse, then verify the actual checkout
+    # content before accepting any cached adapter result.
+    file_hashes = _committed_blob_hashes(workspace, head_sha)
+    active = current_cache.get()
+    scope = nullcontext(active) if active and active.root == workspace else semantic_scope(workspace)
+    with scope as cache:
+        if (isinstance(previous, WorkspaceSnapshot)
+                and previous.get("schema_version") == SNAPSHOT_SCHEMA_VERSION
+                and previous.get("grouping_version") == GROUPING_VERSION):
+            previous.reuse(cache, file_hashes)
+        snapshot = WorkspaceSnapshot(_snapshot_data(workspace, head_sha, previous, file_hashes))
+        snapshot.files = {path: record for path, record in cache.files.items() if path in file_hashes}
+        return snapshot
+
+
+def _snapshot_data(
+    workspace: Path, head_sha: str, previous: Mapping[str, object] | None, file_hashes: dict[str, str],
+) -> dict[str, object]:
     from .context_index import build_context_index
 
     inventory = _group_inventory(workspace, previous)
     groups = dict(inventory["groups"])
-    # Git blob ids cover every committed file (including docs/config/data) and
-    # are content-addressed. Group hashes below retain SHA-256 source hashes for
-    # Agent cache identity.
-    file_hashes = _committed_blob_hashes(workspace, head_sha)
+    # Group hashes retain SHA-256 source hashes for Agent cache identity.
     group_hashes: dict[str, str] = {}
     for group_id, group in inventory["_group_objects"].items():
         hashed_lines: list[str] = []
@@ -130,7 +151,7 @@ def build_workspace_snapshot(
                 # A shared source may be summarized into several groups. Its
                 # original bytes also anchor the inherited facts of those groups.
                 path = workspace / rel_path.removeprefix("[summary] ")
-                content = path.read_text(encoding="utf-8", errors="replace")
+                content = path.read_bytes().decode("utf-8")
             hashed_lines.append(f"{rel_path}\0{_content_hash(content)}")
         group_hashes[group_id] = _content_hash("\n".join(sorted(hashed_lines)))
     merkle_root = _content_hash(
@@ -153,11 +174,6 @@ def build_workspace_snapshot(
         "edge_types": inventory["edge_types"],
         "token_to_groups": inventory["token_to_groups"],
     }
-
-
-def _git_blob(workspace: Path, revision: str, path: str) -> str | None:
-    result = _run_git(workspace, ["show", f"{revision}:{path}"])
-    return result.stdout if result.returncode == 0 else None
 
 
 def _semantic_summary(workspace: Path, rel_path: str, content: str | None) -> tuple[list[str], str, list[str]]:
@@ -191,64 +207,138 @@ def _semantic_noop_hint(old: str | None, new: str | None, old_sig: str, new_sig:
     return normalized(old) == normalized(new)
 
 
-def build_change_set(workspace: Path, baseline_head: str, target_head: str) -> list[ChangeRecord]:
-    """Build rename-aware, semantic change records for two committed trees."""
+@dataclass(frozen=True)
+class _Change:
+    kind: str
+    old_path: str | None
+    path: str
+    before: str | None
+    after: str | None
+
+
+def _diff_entries(workspace: Path, baseline: str, target: str) -> list[_Change]:
+    # Use full object IDs, so even names containing newlines never enter the
+    # line-oriented cat-file protocol. A gitlink names a commit, not a blob.
     result = _run_git(
         workspace,
-        [
-            "diff",
-            "--name-status",
-            "-z",
-            "-M",
-            baseline_head,
-            target_head,
-            "--",
-            ".",
-            ":(exclude).repobrain",
-            ":(exclude).repobrain/**",
-        ],
-        text=False,
+        ["diff", "--raw", "--no-abbrev", "-z", "-M", baseline, target,
+         "--", ".", ":(exclude).repobrain", ":(exclude).repobrain/**"],
+        text=False, timeout=15,
     )
-    if result.returncode != 0:
-        stderr = os.fsdecode(result.stderr or b"").strip()
-        raise IncrementalRefreshError(stderr or "Unable to compare baseline commit to HEAD.")
-    fields = [os.fsdecode(part) for part in result.stdout.split(b"\0") if part]
-    records: list[tuple[str, str | None, str]] = []
-    index = 0
-    while index < len(fields):
-        status = fields[index]
-        index += 1
-        code = status[0]
-        if code in {"R", "C"}:
-            if index + 1 >= len(fields):
-                raise IncrementalRefreshError("Malformed rename record from git diff.")
-            old_path, new_path = fields[index], fields[index + 1]
-            index += 2
-            records.append(("renamed", old_path, new_path))
-        else:
-            if index >= len(fields):
-                raise IncrementalRefreshError("Malformed path record from git diff.")
-            path = fields[index]
-            index += 1
-            kind = {"A": "added", "D": "deleted", "M": "modified"}.get(code, "modified")
-            records.append((kind, None, path))
+    if result.returncode:
+        detail = os.fsdecode(result.stderr or b"").strip()
+        raise IncrementalRefreshError(redact_secrets(detail) or "Unable to compare baseline commit to HEAD.")
+    fields = iter(os.fsdecode(part) for part in result.stdout.split(b"\0") if part)
+    entries = []
+    try:
+        for metadata in fields:
+            old_mode, new_mode, before, after, status = metadata.removeprefix(":").split()
+            code = status[0]
+            old_path = next(fields) if code in {"R", "C"} else None
+            path = next(fields)
+            kind = "renamed" if old_path else {"A": "added", "D": "deleted"}.get(code, "modified")
+            entries.append(_Change(
+                kind, old_path, path,
+                None if old_mode in {"000000", "160000"} else before,
+                None if new_mode in {"000000", "160000"} else after,
+            ))
+    except (StopIteration, ValueError) as exc:
+        raise IncrementalRefreshError("Malformed path record from git diff.") from exc
+    return entries
 
+
+def _patches(workspace: Path, baseline: str, target: str, entries: list[_Change]) -> dict[_Change, str]:
+    if not entries:
+        return {}
+    # Rename pairs are diffed alone. Other entries are already classified, so
+    # Git must not pair an unrelated deletion and addition within a sub-batch.
+    paths = [f":(literal){p}" for entry in entries for p in (entry.old_path, entry.path) if p]
+    options = ["-M"] if len(entries) == 1 else ["--no-renames", "--numstat", "-z", "-p"]
+    result = _run_git(
+        workspace,
+        ["diff", "--no-ext-diff", "--unified=3", *options, baseline, target, "--", *paths],
+        text=False, timeout=15,
+    )
+    if result.returncode:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise IncrementalRefreshError(redact_secrets(detail) or "Unable to read Git diff.")
+    parts = [result.stdout]
+    if len(entries) > 1:
+        # Verify patch order using raw names, never quoted diff headers. Split
+        # before universal-newline translation: a CR inside a hunk is data.
+        stats, _, data = result.stdout.partition(b"\0\0")
+        names = [os.fsdecode(row.split(b"\t", 2)[-1]) for row in stats.split(b"\0")]
+        parts = re.split(rb"(?<=\n)(?=diff --git )", data)
+        if names != [entry.path for entry in entries] or len(parts) != len(entries):
+            # A type change can emit two patches and textconv can suppress one.
+            return {entry: _patches(workspace, baseline, target, [entry])[entry] for entry in entries}
+    return {
+        entry: part.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        for entry, part in zip(entries, parts, strict=True)
+    }
+
+
+def _object_ids(entries: list[_Change]) -> list[str]:
+    return list(dict.fromkeys(oid for entry in entries for oid in (entry.before, entry.after) if oid))
+
+
+def _change_batches(workspace: Path, entries: list[_Change]) -> Iterator[list[_Change]]:
+    for start in range(0, len(entries), BATCH_FILES):
+        window = entries[start:start + BATCH_FILES]
+        sizes = git_blobs(workspace, _object_ids(window), sizes=True)
+        batch = []
+        total = path_bytes = 0
+        for entry in window:
+            size = sum(sizes[oid] for oid in (entry.before, entry.after) if oid)
+            width = len(os.fsencode(entry.path)) + 12
+            # Also bound the literal pathspecs for Windows command lines.
+            if batch and (total + size > BATCH_BYTES or path_bytes + width > 16000):
+                yield batch
+                batch = []
+                total = path_bytes = 0
+            batch.append(entry)
+            total += size
+            path_bytes += width
+        if batch:
+            yield batch
+
+
+def _changed_sources(
+    workspace: Path, baseline: str, target: str,
+) -> Iterator[tuple[_Change, str | None, str | None, str]]:
+    def source(oid: str | None) -> str | None:
+        if oid is None:
+            return None
+        data = blobs[oid]
+        return data.decode("utf-8") if is_source_text((data,)) else None
+
+    try:
+        entries = _diff_entries(workspace, baseline, target)
+        # A file replaced by a directory selects that subtree in a literal diff.
+        parents = {p.as_posix() for entry in entries for name in (entry.old_path, entry.path)
+                   if name for p in Path(name).parents}
+        for batch in _change_batches(workspace, entries):
+            blobs = git_blobs(workspace, _object_ids(batch))
+            ordinary = [entry for entry in batch if not entry.old_path and entry.path not in parents]
+            patches = _patches(workspace, baseline, target, ordinary)
+            for entry in batch:
+                if entry not in patches:
+                    patches.update(_patches(workspace, baseline, target, [entry]))
+                yield entry, source(entry.before), source(entry.after), patches[entry]
+    except subprocess.TimeoutExpired as exc:
+        raise IncrementalRefreshError("git diff timed out while reading changes.") from exc
+    except ValueError as exc:
+        raise IncrementalRefreshError(str(exc)) from exc
+
+
+def build_change_set(workspace: Path, baseline_head: str, target_head: str) -> list[ChangeRecord]:
+    """Build rename-aware, semantic change records for two committed trees."""
     changes: list[ChangeRecord] = []
-    for change_type, old_path, path in records:
-        before_path = old_path or path
-        old_content = None if change_type == "added" else _git_blob(workspace, baseline_head, before_path)
-        new_content = None if change_type == "deleted" else _git_blob(workspace, target_head, path)
-        old_symbols, old_sig, old_imports = _semantic_summary(workspace, before_path, old_content)
+    for entry, old_content, new_content, patch in _changed_sources(workspace, baseline_head, target_head):
+        change_type, old_path, path = entry.kind, entry.old_path, entry.path
+        old_symbols, old_sig, old_imports = _semantic_summary(workspace, old_path or path, old_content)
         new_symbols, new_sig, new_imports = _semantic_summary(workspace, path, new_content)
-        # Paths come from Git and may contain glob characters, such as [id] in route files.
-        patch_result = _run_git(
-            workspace,
-            ["diff", "--no-ext-diff", "--unified=3", "-M", baseline_head, target_head, "--",
-             f":(literal){before_path}", f":(literal){path}"],
-        )
-        if patch_result.returncode:
-            raise IncrementalRefreshError(redact_secrets(patch_result.stderr.strip()) or "Unable to read Git diff.")
-        patch = redact_secrets(patch_result.stdout)[:20_000]
+        patch = redact_secrets(patch)[:20_000]
         changes.append(
             ChangeRecord(
                 path=path,
@@ -311,10 +401,13 @@ async def _execute_incremental(
             root, status, "module_docs",
             success="success" if plan.affected_group_ids else "skipped",
         ):
+            plan.validate_decisions()
             await execute_affected_groups(workspace, snapshot, plan.affected_group_ids, model, status)
-            for key, group in snapshot["groups"].items():
-                if key in plan.affected_group_ids and status.groups.get(key) != "success":
+            for key in plan.affected_group_ids:
+                expected = "success" if key in snapshot["groups"] else "skipped"
+                if status.groups.get(key) != expected:
                     raise IncrementalRefreshError(f"Missing successful completion of group {key}.")
+            for group in snapshot["groups"].values():
                 # Unaffected groups retain their verified artifacts.
                 status.modules[group["module"]] = "success"
 
@@ -340,11 +433,13 @@ async def _resume_failed_generation(
 ) -> RefreshStatus:
     """Reuse only valid checkpoints from the matching incremental task."""
     group_concurrency()
-    plan = ImpactPlan.model_validate_json((generation_root / "impact_plan.json").read_text(encoding="utf-8"))
-    snapshot = _load_snapshot_from_root(generation_root)
     recovery = read_json_object(generation_root / "resume.json")
-    if snapshot is None or recovery is None or not isinstance(recovery.get("config"), dict):
-        raise IncrementalRefreshError("Resumable generation is missing its snapshot or recovery configuration.")
+    if recovery is None:
+        raise IncrementalRefreshError("Missing incremental recovery journal.")
+    try:
+        plan, snapshot = load_incremental_recovery(generation_root, recovery)
+    except (OSError, ValueError, TypeError) as exc:
+        raise IncrementalRefreshError("Inconsistent incremental recovery. Replan the refresh.") from exc
     if model is None:
         from repobrain_engine.config import get_settings
 

@@ -9,13 +9,14 @@ Provides:
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import re
 import sys
 import traceback
 from collections.abc import Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 
 from repobrain_engine._answer_format import WORKSPACE_CHANGE_SUFFIX
@@ -36,9 +37,17 @@ def _parse_args(
     Returns:
         Parsed argument namespace.
     """
-    if argv is None:
-        return parser.parse_args()
-    return parser.parse_args(list(argv))
+    args = parser.parse_args(None if argv is None else list(argv))
+    for name, value in vars(args).items():
+        items = value if isinstance(value, list) else [value]
+        if any(isinstance(item, str) and not item.strip() for item in items):
+            option = next(action for action in parser._actions if action.dest == name)
+            label = option.option_strings[0] if option.option_strings else name
+            message = f"{label} cannot be empty or whitespace-only."
+            if getattr(args, "json", False) or parser.prog == "rb-context" or getattr(args, "status", False):
+                _json_failure(ValueError(message))
+            parser.error(message)
+    return args
 
 
 def _run_ask_pipeline(
@@ -197,22 +206,31 @@ def _handle_unexpected_cli_exception(exc: Exception) -> None:
 
 
 @contextmanager
-def _workspace_command(workspace: Path, *, as_json: bool = False):
+def _workspace_command(value: str, *, diagnostics: io.StringIO | None = None):
     """Keep request-local redaction active while formatting any failure."""
     from repobrain_engine.config import use_workspace_settings
 
     with ExitStack() as scope:
         try:
+            try:
+                workspace = Path(value).expanduser().resolve()
+                if not workspace.is_dir():
+                    raise ValueError(f"Workspace is not a directory: {workspace}")
+            except (OSError, RuntimeError) as exc:
+                raise ValueError(f"Cannot resolve workspace: {exc}") from exc
             scope.enter_context(use_workspace_settings(workspace))
-            yield
+            yield workspace
         except KeyboardInterrupt:
             sys.exit(130)
         except Exception as exc:  # noqa: BLE001 - redact before leaving the workspace scope
-            if as_json:
+            if diagnostics is not None:
                 message = _one_line_message(exc)
                 if not isinstance(exc, ValueError):
                     message = f"{type(exc).__name__}: {message}"
-                print(json.dumps({"error": message}, ensure_ascii=False), file=sys.stderr)
+                error = {"error": message}
+                if diagnostics.tell():
+                    error["diagnostics"] = redact_secrets(diagnostics.getvalue().strip())
+                print(json.dumps(error, ensure_ascii=False), file=sys.stderr)
             elif isinstance(exc, ValueError):
                 print(f"Error: {_one_line_message(exc)}", file=sys.stderr)
             else:
@@ -245,7 +263,7 @@ def ask_main(argv: Sequence[str] | None = None) -> None:
     )
     parser.add_argument(
         "--profile",
-        default="",
+        default=None,
         metavar="NAME",
         help="Use a named host-runner profile for this call only. Profiles are "
         "read from ~/.config/repobrain/profiles.json (override the path with "
@@ -258,47 +276,55 @@ def ask_main(argv: Sequence[str] | None = None) -> None:
         if args.json:
             _json_failure(ValueError("--repo requires --project for explicit model answers"))
         parser.error("--repo requires --project for explicit model answers")
-    workspace = Path(args.workspace).expanduser().resolve()
-    with _workspace_command(workspace, as_json=args.json):
-        runner_settings = None
-        if args.profile:
-            from repobrain_engine.hub.runner_profiles import (
-                get_profile,
-                settings_with_profile,
-                validate_profile_settings,
-            )
-
-            profile = get_profile(args.profile)
-            runner_settings = settings_with_profile(profile)
-            validate_profile_settings(profile, runner_settings)
-        partial = None
-        if args.project:
-            from contextlib import nullcontext
-
-            from repobrain_engine.config import use_request_settings
-            from repobrain_engine.hub.task_context import project_answer
-
-            profile_scope = (
-                use_request_settings(runner_settings)
-                if runner_settings is not None
-                else nullcontext()
-            )
-            with profile_scope:
-                answer_text, partial = project_answer(
-                    workspace, args.question, args.project, args.repos
+    diagnostics = io.StringIO() if args.json else None
+    with _workspace_command(args.workspace, diagnostics=diagnostics) as workspace:
+        # Only the standalone CLI owns these streams. Buffer nested readers
+        # and provider retries so even a late failure has a single JSON error.
+        with ExitStack() as streams:
+            if diagnostics is not None:
+                streams.enter_context(redirect_stdout(diagnostics))
+                streams.enter_context(redirect_stderr(diagnostics))
+            runner_settings = None
+            if args.profile is not None:
+                from repobrain_engine.hub.runner_profiles import (
+                    get_profile,
+                    settings_with_profile,
+                    validate_profile_settings,
                 )
-        elif runner_settings is not None:
-            answer_text = _run_ask_pipeline(
-                workspace, args.question, runner_settings=runner_settings
-            )
-        else:
-            answer_text = _run_ask_pipeline(workspace, args.question)
-        if args.json:
+
+                profile = get_profile(args.profile)
+                runner_settings = settings_with_profile(profile)
+                validate_profile_settings(profile, runner_settings)
+            partial = None
+            if args.project is not None:
+                from contextlib import nullcontext
+
+                from repobrain_engine.config import use_request_settings
+                from repobrain_engine.hub.task_context import project_answer
+
+                profile_scope = (
+                    use_request_settings(runner_settings)
+                    if runner_settings is not None
+                    else nullcontext()
+                )
+                with profile_scope:
+                    answer_text, partial = project_answer(
+                        workspace, args.question, args.project, args.repos
+                    )
+            elif runner_settings is not None:
+                answer_text = _run_ask_pipeline(
+                    workspace, args.question, runner_settings=runner_settings
+                )
+            else:
+                answer_text = _run_ask_pipeline(workspace, args.question)
+        if diagnostics is not None:
             _emit_ask_json(workspace, args.question, answer_text, partial=partial)
+            if diagnostics.tell():
+                print(redact_secrets(diagnostics.getvalue()), file=sys.stderr, end="")
         else:
             print(answer_text)
-        if partial:
-            sys.exit(3)
+    if partial:
+        sys.exit(3)
 
 
 def _workspace_arg(values: list[str] | None) -> Path | list[Path]:
@@ -329,7 +355,7 @@ def context_main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="rb-context", description=context_main.__doc__)
     _scope_options(parser)
     parser.add_argument("question", nargs="?", help="Task description (uses context.v2 by default)")
-    parser.add_argument("--task", default="", help="Task text to tokenize when no exact anchors are given")
+    parser.add_argument("--task", help="Task text to tokenize when no exact anchors are given")
     parser.add_argument("--anchor", dest="anchors", action="append", help="Literal symbol, route, event or error (repeatable)")
     parser.add_argument("--file", dest="files", action="append", help="Seed file, repo:path for a project (repeatable)")
     parser.add_argument("--expand", action="append", help="Expand a current evidence ref (repeatable)")
@@ -340,13 +366,13 @@ def context_main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--budget", type=int, default=6000, help="Total JSON character budget (512–100000)")
     parser.add_argument("--json", action="store_true", help="JSON is the default and only format")
     args = _parse_args(parser, argv)
-    if args.question is not None and args.task:
+    if args.question is not None and args.task is not None:
         parser.error("Use a positional question or --task, not both.")
     schema = args.schema or ("context.v2" if args.question is not None else "context.v1")
     try:
         from repobrain_engine.hub.context_pipeline import query_context
         _report(query_context(
-            _workspace_arg(args.workspace), task=args.question or args.task, anchors=args.anchors, files=args.files,
+            _workspace_arg(args.workspace), task=args.question or args.task or "", anchors=args.anchors, files=args.files,
             project=args.project, repos=args.repos, expand=args.expand,
             impact=args.impact, budget=args.budget, schema=schema, cursor=args.cursor,
         ))
@@ -380,16 +406,16 @@ def refresh_main(argv: Sequence[str] | None = None) -> None:
     )
     args = _parse_args(parser, argv)
 
-    workspace = _workspace_arg(args.workspace)
     if args.status and (args.full or args.scan_only or args.facts or args.jobs is not None):
         parser.error("--status cannot be combined with --full, --scan-only, --facts or --jobs")
-    if (isinstance(workspace, list) or args.status or args.project is not None
+    if (len(args.workspace or []) > 1 or args.status or args.project is not None
             or args.repos or args.scan_only or args.facts or args.jobs is not None):
         from repobrain_engine.hub.project_pipeline import (
             project_status,
             refresh_project,
         )
         try:
+            workspace = _workspace_arg(args.workspace)
             if args.status:
                 _report(project_status(workspace, project=args.project, repos=args.repos))
             else:
@@ -402,7 +428,7 @@ def refresh_main(argv: Sequence[str] | None = None) -> None:
             sys.exit(130)
         except Exception as exc:  # noqa: BLE001 - emit a redacted CLI error for any backend
             _json_failure(exc)
-    with _workspace_command(workspace):
+    with _workspace_command(args.workspace[0] if args.workspace else ".") as workspace:
         status = _run_refresh_pipeline(
             workspace=workspace,
             full=args.full,
@@ -450,9 +476,9 @@ def _dispatch_main(argv: Sequence[str] | None, prog: str) -> None:
         choices=("ask", "context", "refresh", "mcp"),
         help="Engine command to run",
     )
-    parsed, remainder = parser.parse_known_args(
-        sys.argv[1:] if argv is None else list(argv)
-    )
+    tokens = sys.argv[1:] if argv is None else list(argv)
+    parsed = parser.parse_args(tokens[:1])
+    remainder = tokens[1:]
 
     if parsed.command == "ask":
         ask_main(remainder)

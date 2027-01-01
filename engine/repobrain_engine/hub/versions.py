@@ -11,6 +11,7 @@ from repobrain_engine.hub.refresh_lifecycle import load_baseline, read_json_obje
 from repobrain_engine.hub.storage import (
     GENERATION_SCHEMA_VERSION,
     control_root,
+    historical_generation,
     read_current_pointer,
 )
 
@@ -48,6 +49,8 @@ def _saved_pointers(workspace: Path) -> list[dict]:
     for root in sorted(generations.iterdir(), reverse=True):
         if not root.is_dir() or (active and root.name == active["generation"]):
             continue
+        if not historical_generation(root) or not (root / "status.json").is_file():
+            continue
         receipt = read_json_object(root / "published.json")
         if receipt is not None:
             if (
@@ -57,8 +60,6 @@ def _saved_pointers(workspace: Path) -> list[dict]:
                 pointers.append(receipt)
             continue
         if (root / "published.json").exists():
-            continue
-        if (root / "resume.json").exists():
             continue
         snapshot = read_json_object(root / "snapshot.json")
         if snapshot and snapshot.get("head_sha"):

@@ -186,9 +186,28 @@ def _squash(text: str) -> str:
     return " ".join(text.split())
 
 
+def _validate_text_encoding(value: object, where: str) -> None:
+    """JSON escapes can decode to strings that cannot be written as UTF-8."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise LivingKnowledgeError(f"{where}: invalid Unicode surrogate.") from None
+        if "\x00" in value:
+            raise LivingKnowledgeError(f"{where}: contains a NUL byte.")
+    elif isinstance(value, dict):
+        for name, item in value.items():
+            _validate_text_encoding(name, f"{where} field name")
+            _validate_text_encoding(item, f"{where}.{name}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _validate_text_encoding(item, f"{where}[{index}]")
+
+
 def _require_text(value: object, field: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{field} must be a non-empty string.")
+    _validate_text_encoding(value, field)
     return value.strip()
 
 

@@ -7,7 +7,9 @@ import os
 import stat
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
+from threading import Event
 from typing import TypeVar
 
 from .._utils import is_safe_path
@@ -112,6 +114,31 @@ def _store_lock(root: Path, *, read_only: bool = False) -> Iterator[bool]:
 _T = TypeVar("_T")
 
 
+_mutation_cancelled: ContextVar[Event | None] = ContextVar("mutation_cancelled", default=None)
+
+
+@contextmanager
+def cancellable_mutation(cancelled: Event) -> Iterator[None]:
+    """Share a cancellation signal with this request's worker thread."""
+    token = _mutation_cancelled.set(cancelled)
+    try:
+        yield
+    finally:
+        _mutation_cancelled.reset(token)
+
+
+def _check_cancellation(*, committing: bool = False) -> None:
+    cancelled = _mutation_cancelled.get()
+    if cancelled is None:
+        return
+    if cancelled.is_set():
+        raise LivingKnowledgeError("Request cancelled before the store update.")
+    if committing:
+        # This is the commit boundary. Finish all related writes, including
+        # mirrors and later stores in a multi-store rebaseline, as one unit.
+        _mutation_cancelled.set(None)
+
+
 def _read_snapshot(root: Path, read: Callable[[], _T]) -> _T:
     """Retry a lockless checkout snapshot if its first writer started during the read."""
     with _store_lock(root, read_only=True) as locked:
@@ -128,6 +155,7 @@ def _record_operation(root: Path, dry_run: bool, operation: Callable[[], _T]) ->
     if dry_run:
         return _read_snapshot(root, operation)
     with _store_lock(root):
+        _check_cancellation()
         return operation()
 
 
@@ -155,7 +183,11 @@ def _resolve_inside(root: Path, raw: object, *, what: str) -> tuple[Path, str]:
 
 
 def _checked_content(content: str, name: str) -> str:
-    if len(content.encode("utf-8")) > MAX_STORE_BYTES:
+    try:
+        size = len(content.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise LivingKnowledgeError(f"{name}: invalid Unicode surrogate.") from None
+    if size > MAX_STORE_BYTES:
         raise LivingKnowledgeError(f"{name} exceeds MAX_STORE_BYTES={MAX_STORE_BYTES}")
     if "\x00" in content:
         raise LivingKnowledgeError(f"{name} contains a NUL byte")

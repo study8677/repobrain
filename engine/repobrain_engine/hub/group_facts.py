@@ -70,7 +70,7 @@ def write_group_document(path: Path, content: str | Analysis) -> str:
         if not content.strip() or facts_enabled():
             raise ValueError("Expected validated module knowledge.")
         text = redact_secrets(content)
-        atomic_write_text(path, text)
+        atomic_write_text(path, text, newline="")
         return text
 
     from .fact_extraction import render_document
@@ -88,7 +88,7 @@ def write_group_document(path: Path, content: str | Analysis) -> str:
         "markdown_digest": _digest(text),
     }
     record["record_digest"] = _digest(json.dumps(record, sort_keys=True))
-    atomic_write_text(path, text)
+    atomic_write_text(path, text, newline="")
     atomic_write_json(path.with_suffix(".facts.json"), record)
     return text
 
@@ -102,7 +102,7 @@ def _read_group(path: Path) -> dict:
         raise ValueError("Incompatible group facts.")
     if record.pop("record_digest", None) != _digest(json.dumps(record, sort_keys=True)):
         raise ValueError("Group facts changed after analysis.")
-    if record.get("markdown_digest") != _digest(path.read_text(encoding="utf-8")):
+    if record.get("markdown_digest") != hashlib.sha256(path.read_bytes()).hexdigest():
         raise ValueError("Group document does not match its facts.")
     try:
         doc = GroupFactsDocument.model_validate(record.get("document"))

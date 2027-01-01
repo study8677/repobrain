@@ -25,38 +25,27 @@ def _insert_living_knowledge_top(out: dict, lk: dict[str, Any]) -> dict:
     return ordered
 
 
-def _fit_rule_entry(out: dict, lk: dict[str, Any], rule: dict[str, Any], max_total_size: int) -> bool:
-    """Pack a rules.md entry whole or cleanly truncated to stay within ``max_total_size``."""
-    lk["rules"].append(rule)
-    if _size(out) <= max_total_size:
-        return True
-    lk["rules"].pop()
+def _truncate_rule_entry(rule: dict[str, Any], available: int) -> dict[str, Any] | None:
+    """Find the longest allowed prefix of an oversized rules.md entry."""
     content = str(rule.get("content") or "")
     if not content:
-        return False
+        return None
     shell = {**rule, "content": "", "truncated": True}
-    lk["rules"].append(shell)
-    shell_size = _size(out)
-    lk["rules"].pop()
-    if shell_size + 16 > max_total_size:
-        return False
+    if _size(shell) + 16 > available:
+        return None
     lo, hi = 1, len(content)
     best = 0
     while lo <= hi:
         mid = (lo + hi) // 2
         candidate = {**rule, "content": content[:mid].rstrip(), "truncated": True}
-        lk["rules"].append(candidate)
-        fits = _size(out) <= max_total_size
-        lk["rules"].pop()
-        if fits:
+        if _size(candidate) <= available:
             best = mid
             lo = mid + 1
         else:
             hi = mid - 1
     if best < 16:
-        return False
-    lk["rules"].append({**rule, "content": content[:best].rstrip(), "truncated": True})
-    return True
+        return None
+    return {**rule, "content": content[:best].rstrip(), "truncated": True}
 
 
 def _compact_living_item(field: str, item: Any) -> Any | None:
@@ -90,28 +79,33 @@ def pack_reminders(out: dict, living: dict[str, Any], budget: int) -> dict:
         "omitted": sum(len(living.get(key, [])) for key in fields),
     }
     packed = _insert_living_knowledge_top(out, lk)
-    if _size(packed) > budget:
+    used = _size(packed)
+    if used > budget:
         return out
 
     def append(field: str, item: Any) -> None:
-        lk["omitted"] -= 1
-        lk[field].append(item)
-        if _size(packed) <= budget:
-            return
-        compact = _compact_living_item(field, item)
-        if compact is not None:
-            lk[field][-1] = compact
-            if _size(packed) <= budget:
+        nonlocal used
+        # Rules historically fit before decrementing omitted. Other reminders
+        # may use the digit saved immediately at boundaries such as 10 -> 9.
+        count = lk["omitted"]
+        delta = len(str(count - 1)) - len(str(count))
+        comma = int(bool(lk[field]))
+        available = budget - used - comma - (0 if field == "rules" else delta)
+        cost = _size(item)
+        if cost > available:
+            item = (
+                _truncate_rule_entry(item, available) if field == "rules"
+                else _compact_living_item(field, item)
+            )
+            if item is None or (cost := _size(item)) > available:
                 return
-        lk[field].pop()
-        lk["omitted"] += 1
+        lk[field].append(item)
+        lk["omitted"] = count - 1
+        used += comma + cost + delta
 
-    for field in ("warnings", "pitfalls", "decisions"):
+    for field in fields:
         for item in living.get(field, []):
             append(field, item)
-    for rule in living.get("rules", []):
-        if _fit_rule_entry(packed, lk, rule, budget):
-            lk["omitted"] -= 1
     return packed
 
 

@@ -186,3 +186,21 @@ def test_alias_remaining_in_fix_disqualifies_file_wide_advice(tmp_path, repo):
     # A later cleanup cannot retroactively make the first fix safe.
     atomic_write_text(tmp_path / "billing.py", "ratio_cents(x)\n")
     assert not invoke(tmp_path)["drafts"]
+
+
+@pytest.mark.parametrize("json_output", [True, False])
+def test_incomplete_duplicate_draft_is_reported_without_overwriting(tmp_path, repo, json_output):
+    repo("initial", {"pay.py": "round(x)"})
+    repo("fix: preserve precision", {"pay.py": "ratio_cents(x)"})
+    result = invoke(tmp_path, "--write-drafts")
+    path = tmp_path / result["draft_file"]
+    atomic_write_text(path, json.dumps({"id": result["drafts"][0]["id"]}))
+    before = path.read_bytes()
+    args = ["pitfall", "extract", "-w", str(tmp_path), "--write-drafts"]
+    if json_output:
+        args.append("--json")
+    response = CliRunner().invoke(app, args)
+    assert response.exit_code == 1
+    message = json.loads(response.output)["error"] if json_output else response.output
+    assert "pitfall_drafts.jsonl:1" in message and "source_kind" in message
+    assert path.read_bytes() == before

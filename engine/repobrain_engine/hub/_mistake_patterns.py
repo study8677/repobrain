@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import ast
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 
-from ._utils import redact_secrets
+from ._utils import batch_redactor
 
 
 @dataclass(frozen=True)
@@ -260,19 +261,23 @@ def _generic(removed: str, added: str) -> Mistake | None:
     return Mistake(x + "(...)", y + "(...)", _literal(bad), 80, "call")
 
 
-def analyze_replacement(removed: str, added: str) -> Mistake | None:
+def analyze_replacement(
+    removed: str, added: str, *, redact: Callable[[str], str] | None = None,
+) -> Mistake | None:
     """Abstain on ambiguous, unbounded, secret-bearing or non-discriminating edits."""
     removed, added = removed.strip(), added.strip()
     if not removed or not added or max(len(removed), len(added)) > 16384:
         return None
+    if redact is None:
+        redact = batch_redactor()
     for line in (removed, added):
-        if (line.startswith(("#", "//", "/*", "-- ")) or redact_secrets(line) != line
+        if (line.startswith(("#", "//", "/*", "-- ")) or redact(line) != line
                 or any(not c.isprintable() and c not in "\n\r\t" for c in line)):
             return None
     match = _analyze(removed, added)
     if not match or "\n" in match.bad or len(match.regex) > 1000:
         match = _generic(removed, added) or match
-    if (match and len(match.regex) <= 1000 and redact_secrets(match.regex) == match.regex
+    if (match and len(match.regex) <= 1000 and redact(match.regex) == match.regex
             and re.search(match.regex, removed) and not re.search(match.regex, added)):
         return match
     return None

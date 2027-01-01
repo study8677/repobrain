@@ -667,7 +667,8 @@ def create_ask_tools(workspace: Path) -> dict[str, Callable]:
         limit = min(max(1, limit), 20)
         try:
             result = run_git(
-                ["log", f"--max-count={limit}", "--format=%h %ai %s", "--", file_path],
+                ["log", f"--max-count={limit}", "--format=%h %ai %s", "--",
+                 f":(literal){target.relative_to(ws).as_posix()}"],
                 cwd=ws,
             )
             if result.returncode != 0 or not result.stdout.strip():
@@ -723,7 +724,7 @@ def create_git_tools(workspace: Path) -> dict[str, Callable]:
             target = (ws / path).resolve()
             if not is_safe_path(ws, target):
                 return f"Error: path '{path}' is outside the project."
-            args.extend(["--", path])
+            args.extend(["--", f":(literal){target.relative_to(ws).as_posix()}"])
 
         try:
             result = run_git(args, cwd=ws)

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import typer
 
-from rb_cli.commands.common import INSTALL_ENGINE_HINT, cli_error
+from rb_cli.commands.common import INSTALL_ENGINE_HINT, ValidatedCommand, cli_error
 
 app = typer.Typer(
     help="Add, list or extract advisory pitfalls. They never block edits or commits.",
@@ -50,7 +50,7 @@ def _advice(record: dict) -> dict:
     }
 
 
-@app.command("add")
+@app.command("add", cls=ValidatedCommand)
 def add(
     problem: str | None = typer.Argument(None, help="What went wrong."),
     rule: str = typer.Option(..., "--rule", "-r", help="How to prevent it next time."),
@@ -122,7 +122,7 @@ def add(
     typer.echo(f"  {lesson['prevention_rule']}")
 
 
-@app.command("list")
+@app.command("list", cls=ValidatedCommand)
 def list_pitfalls(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Project directory."),
     json_output: bool = typer.Option(
@@ -151,7 +151,7 @@ def list_pitfalls(
         typer.echo(f"  {lesson['prevention_rule']}")
 
 
-@app.command("extract")
+@app.command("extract", cls=ValidatedCommand)
 def extract(
     workspace: str = typer.Option(".", "--workspace", "-w", help="Git workspace root."),
     since: str | None = typer.Option(

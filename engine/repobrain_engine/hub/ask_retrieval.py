@@ -2,72 +2,56 @@
 from __future__ import annotations
 
 import json
-import os
 import re
+import unicodedata
 from collections.abc import Iterator
 from pathlib import Path
 
-from repobrain_engine.hub._constants import SKIP_DIRS
-from repobrain_engine.hub._utils import (
-    linked_directory,
-    read_source_bytes,
-    should_skip_dir,
+from repobrain_engine.hub.ask_call_sites import (
+    _CallSites,
+    _iter_python_files,
+    _iter_shell_sources,
+    _match_shell_function_def,
+    _read_shell_source,
+    _shell_lines,
+    _walk_workspace,
 )
 from repobrain_engine.hub.storage import knowledge_root
 from repobrain_engine.hub.working_context import current_working_context
-
-_MAX_SHELL_FILE_BYTES = 2 * 1024 * 1024
-_SHELL_SHEBANG = re.compile(
-    rb"^#![ \t]*/(?:[^\s/]+/)*(?:env[ \t]+(?:-S[ \t]+)?)?(?:sh|bash|dash|ksh|zsh)(?=[ \t]|\r?$)"
-)
-_SHELL_FUNCTION_DEF = re.compile(
-    r"^\s*(?:function\s+([A-Za-z_]\w*)(?:\s*\(\s*\))?|([A-Za-z_]\w*)\s*\(\s*\))\s*(\{(?=\s|$)|$)",
-    re.ASCII,
-)
-
-
-def _iter_python_files(workspace: Path) -> list[Path]:
-    """Collect python files under workspace with lightweight skip rules."""
-    skip_dirs = SKIP_DIRS | {"data", "logs"}
-    files: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(workspace):
-        dirnames[:] = sorted(
-            d for d in dirnames if d not in skip_dirs and not d.startswith(".")
-        )
-        for fname in sorted(filenames):
-            if fname.endswith(".py"):
-                files.append(Path(dirpath) / fname)
-    files.sort(key=lambda p: p.relative_to(workspace).as_posix())
-    return files
-
-
-def _iter_shell_sources(workspace: Path) -> Iterator[tuple[Path, bytes]]:
-    """Discover and read each script through the same bounded, regular-file handle."""
-    for dirpath, dirnames, filenames in os.walk(workspace, followlinks=False):
-        directory = Path(dirpath)
-        dirnames[:] = [
-            d for d in dirnames
-            if d not in {"data", "logs"} and not d.startswith(".")
-            and not should_skip_dir(d) and not linked_directory(directory / d)
-        ]
-        for fname in filenames:
-            if fname in {"Dockerfile", "Makefile"}:
-                continue
-            path = directory / fname
-            try:
-                data = read_source_bytes(
-                    workspace, path, _MAX_SHELL_FILE_BYTES,
-                    first_line_pattern=None if fname.endswith(".sh") else _SHELL_SHEBANG,
-                )
-            except (OSError, RuntimeError):
-                continue
-            if data is not None:
-                yield path, data
 
 
 def _iter_shell_files(workspace: Path) -> list[Path]:
     """Collect shell script paths for callers of the pipeline helpers."""
     return [path for path, _ in _iter_shell_sources(workspace)]
+
+
+def _has_candidate(source: str, targets: set[str], *, shell: bool) -> bool:
+    folded = source.lower()
+    if any(name in folded for name in targets):
+        return True
+    # Python normalizes identifiers before exposing the AST name.
+    if shell or source.isascii():
+        return False
+    normalized = unicodedata.normalize("NFKC", source).lower()
+    return any(name in normalized for name in targets)
+
+
+def _python_source_lines(source: str) -> list[str]:
+    """Split normalized source on physical Python line boundaries only."""
+    return source.removesuffix("\n").split("\n") if source else []
+
+
+def _candidates(
+    workspace: Path, files: list[Path], targets: set[str], *, shell: bool = False,
+) -> Iterator[tuple[Path, str, list[str]]]:
+    for path in files:
+        try:
+            source = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if not _has_candidate(source, targets, shell=shell):
+            continue
+        yield path, source, _python_source_lines(source)
 
 
 def _extract_identifiers(question: str) -> list[str]:
@@ -83,7 +67,9 @@ def _extract_identifiers(question: str) -> list[str]:
     return out
 
 
-def _find_function_defs(workspace: Path, identifiers: list[str]) -> list[dict[str, object]]:
+def _find_function_defs(
+    workspace: Path, identifiers: list[str], *, files: list[Path] | None = None, sites: _CallSites | None = None,
+) -> list[dict[str, object]]:
     """Find function definitions matching identifiers.
 
     Results are prioritized: matches in files whose stem contains an
@@ -91,7 +77,7 @@ def _find_function_defs(workspace: Path, identifiers: list[str]) -> list[dict[st
 
     .. deprecated::
         Legacy function using AST parsing. The new ask pipeline uses
-        LLM-based analysis via ``agents/*.md`` instead.
+        LLM-based analysis via ``agents/*.md``.
     """
     import ast as _ast  # lazy import for legacy path
 
@@ -99,12 +85,18 @@ def _find_function_defs(workspace: Path, identifiers: list[str]) -> list[dict[st
         return []
     targets = {x.lower() for x in identifiers}
     matches: list[dict[str, object]] = []
-    for fpath in _iter_python_files(workspace):
+    if files is None:
+        files = _iter_python_files(workspace)
+    for fpath, source, lines in _candidates(workspace, files, targets):
+        if "def" not in source and (sites is None or "(" not in source):
+            continue
         try:
-            source = fpath.read_text(encoding="utf-8", errors="replace")
             tree = _ast.parse(source)
-            lines = source.splitlines()
         except (OSError, SyntaxError, ValueError):
+            continue
+        if sites is not None:
+            sites.collect_ast(fpath.relative_to(workspace), lines, tree)
+        if "def" not in source:
             continue
 
         rel = str(fpath.relative_to(workspace))
@@ -139,109 +131,70 @@ def _find_function_defs(workspace: Path, identifiers: list[str]) -> list[dict[st
     return matches[:6]
 
 
-def _find_call_sites(workspace: Path, func_name: str, limit: int = 12) -> list[str]:
-    """Find call sites for a function name."""
+def _single_name_sites(workspace: Path, name: str, limit: int, *, shell: bool) -> list[str]:
+    """Use the same filters for standalone lookups and batched retrieval."""
+    if not name or limit <= 0:
+        return []
+    sites = _CallSites([name], limit, shell=shell, exact=True)
+    if shell:
+        for path, data in _iter_shell_sources(workspace):
+            raw_text = data.decode("utf-8", errors="replace")
+            if name not in raw_text:
+                continue
+            lines, masked = _shell_lines(data)
+            sites.collect(path.relative_to(workspace), lines, masked)
+            if len(sites.calls.get(name, ())) >= sites.limit:
+                break
+        return sites.calls.get(name, [])
+
     import ast as _ast
 
-    if not func_name or limit <= 0:
-        return []
-    calls: list[str] = []
-    for fpath in _iter_python_files(workspace):
+    for path in _iter_python_files(workspace):
         try:
-            rel = fpath.relative_to(workspace)
-            source = fpath.read_text(encoding="utf-8", errors="replace")
-            tree = _ast.parse(source)
-        except (OSError, SyntaxError, ValueError):
+            rel = path.relative_to(workspace)
+            source = path.read_text(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
             continue
-        lines = source.splitlines()
-        matched_lines: set[int] = set()
-        for node in _ast.walk(tree):
-            if not isinstance(node, _ast.Call):
-                continue
-            func = node.func
-            if isinstance(func, _ast.Name):
-                callee = func.id
-                lineno = int(getattr(func, "lineno", node.lineno))
-            elif isinstance(func, _ast.Attribute):
-                callee = func.attr
-                lineno = int(getattr(func, "end_lineno", None) or getattr(func, "lineno", node.lineno))
-            else:
-                continue
-            if callee == func_name and 1 <= lineno <= len(lines):
-                matched_lines.add(lineno)
-        for lineno in sorted(matched_lines):
-            calls.append(f"{rel}:{lineno}: {lines[lineno - 1].strip()}")
-            if len(calls) >= limit:
-                return calls
-    return calls
+        if name not in source and (source.isascii() or name not in unicodedata.normalize("NFKC", source)):
+            continue
+        try:
+            tree = _ast.parse(source)
+        except (SyntaxError, ValueError):
+            continue
+        sites.collect_ast(rel, _python_source_lines(source), tree)
+        if len(sites.calls.get(name, ())) >= sites.limit:
+            break
+    return sites.calls.get(name, [])
 
 
-_SHELL_TRIVIA = re.compile(
-    r"""(?<![^\s;&|()<>])\#[^\n]*|\\.|'[^']*(?:'|\Z)"""
-    r'''|\$'(?:\\[\s\S]|[^'\\])*(?:'|\Z)|"(?:\\[\s\S]|[^"\\])*(?:"|\Z)'''
-    r"|`(?:\\[\s\S]|[^`\\])*(?:`|\Z)"
-    r"""|(?<!<)<<(?P<tabs>-?)[ \t]*(?P<label>'[^'\n]+'|"[^"\n]+"|[a-zA-Z_][\w-]*)"""
-    r"(?=[ \t]*(?:[|;&#][^\n]*)?\n)"
-)
+def _find_call_sites(workspace: Path, func_name: str, limit: int = 12) -> list[str]:
+    """Find call sites for a function name."""
+    return _single_name_sites(workspace, func_name, limit, shell=False)
 
 
-def _mask_shell(source: str) -> str:
-    """Hide quoted text, comments and heredoc bodies while preserving line and column offsets."""
-    pieces = []
-    pos = 0
-    while match := _SHELL_TRIVIA.search(source, pos):
-        pieces.append(source[pos:match.start()])
-        pos = match.end()
-        if match["label"]:
-            label = match["label"].strip("'\"")
-            indent = r"\t*" if match["tabs"] else ""
-            body = source.index("\n", pos)
-            end = re.compile(rf"^{indent}{re.escape(label)}$", re.MULTILINE).search(source, body)
-            # Commands on a pipe after the delimiter are still code.
-            pieces.append(" " * len(match[0]))
-            pieces.append(_mask_shell(source[pos:body]))
-            pos = end.end() if end else len(source)
-            pieces.append(re.sub(r"[^\n]", " ", source[body:pos]))
-        else:
-            pieces.append(re.sub(r"[^\n]", " ", match[0]))
-    pieces.append(source[pos:])
-    return "".join(pieces)
-
-
-def _shell_lines(data: bytes) -> tuple[list[str], list[str]]:
-    """Keep display text aligned with shell code, including for extensionless scripts."""
-    source = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
-    masked = _mask_shell(source)
-    return source.removesuffix("\n").split("\n"), masked.removesuffix("\n").split("\n")
-
-
-def _match_shell_function_def(lines: list[str], index: int) -> tuple[str, int, int] | None:
-    """Return the name, opening-brace line and first body column in masked source."""
-    header = _SHELL_FUNCTION_DEF.match(lines[index])
-    if not header:
-        return None
-    name = header[1] or header[2]
-    if header[3]:
-        return name, index, header.end()
-    for body in range(index + 1, len(lines)):
-        if not lines[body].strip():
-            continue  # Blank line or masked comment.
-        brace = re.match(r"\s*\{(?=\s|$)", lines[body])
-        if brace:
-            return name, body, brace.end()
-        break
-    return None
-
-
-def _find_shell_function_defs(workspace: Path, identifiers: list[str]) -> list[dict[str, object]]:
+def _find_shell_function_defs(
+    workspace: Path,
+    identifiers: list[str],
+    *,
+    sources: list[tuple[Path, bytes]] | None = None,
+    sites: _CallSites | None = None,
+) -> list[dict[str, object]]:
     """Find shell function definitions matching identifiers."""
     if not identifiers:
         return []
     targets = {x.lower() for x in identifiers}
     matches: list[dict[str, object]] = []
+    shell_sources = _iter_shell_sources(workspace) if sources is None else sources
 
-    for fpath, data in _iter_shell_sources(workspace):
+    for fpath, data in shell_sources:
+        raw_text = data.decode("utf-8", errors="replace")
+        if not _has_candidate(raw_text, targets, shell=True):
+            continue
         lines, masked = _shell_lines(data)
+        if sites is not None:
+            sites.collect(fpath.relative_to(workspace), lines, masked)
+        if len(matches) >= 6:
+            continue
         i = 0
         while i < len(lines):
             definition = _match_shell_function_def(masked, i)
@@ -268,37 +221,15 @@ def _find_shell_function_defs(workspace: Path, identifiers: list[str]) -> list[d
             )
             i = end
             if len(matches) >= 6:
-                return matches
+                if sites is None:
+                    return matches
+                break
     return matches
 
 
 def _find_shell_call_sites(workspace: Path, func_name: str, limit: int = 12) -> list[str]:
     """Find shell call sites for a function name."""
-    # Match a command word, allowing control keywords and environment assignments
-    # before it. A name used as an argument or assignment value is not a call.
-    call_pattern = re.compile(
-        r"(?:^|[;&|(])\s*(?:(?:if|then|elif|else|while|until|do|time|!|\{)\s+)*"
-        r"(?:[A-Za-z_]\w*=[^\s;&|()]*\s+)*"
-        rf"{re.escape(func_name)}(?=$|[\s;&|)<>])",
-        re.ASCII,
-    )
-    calls: list[str] = []
-    for fpath, data in _iter_shell_sources(workspace):
-        lines, masked = _shell_lines(data)
-        rel = fpath.relative_to(workspace)
-        i = 0
-        while i < len(masked):
-            start = 0
-            definition = _match_shell_function_def(masked, i)
-            if definition:
-                # Skip only the declaration. Its body can include a recursive call.
-                _, i, start = definition
-            if call_pattern.search(masked[i][start:]):
-                calls.append(f"{rel}:{i + 1}: {lines[i].strip()}")
-                if len(calls) >= limit:
-                    return calls
-            i += 1
-    return calls
+    return _single_name_sites(workspace, func_name, limit, shell=True)
 
 
 def _extract_blueprints_from_app(workspace: Path) -> list[str]:
@@ -346,8 +277,18 @@ def _build_retrieval_semantic_answer(workspace: Path, question: str) -> str | No
     if not identifiers:
         return None
 
-    py_defs = _find_function_defs(workspace, identifiers)
-    sh_defs = _find_shell_function_defs(workspace, identifiers)
+    py_files: list[Path] = []
+    sh_sources: list[tuple[Path, bytes]] = []
+    for path in _walk_workspace(workspace):
+        if path.name.endswith(".py"):
+            py_files.append(path)
+        data = _read_shell_source(workspace, path)
+        if data is not None:
+            sh_sources.append((path, data))
+    py_sites = _CallSites(identifiers, limit=8)
+    sh_sites = _CallSites(identifiers, limit=8, shell=True)
+    py_defs = _find_function_defs(workspace, identifiers, files=py_files, sites=py_sites)
+    sh_defs = _find_shell_function_defs(workspace, identifiers, sources=sh_sources, sites=sh_sites)
     if not py_defs and not sh_defs:
         return None
 
@@ -367,7 +308,7 @@ def _build_retrieval_semantic_answer(workspace: Path, question: str) -> str | No
             lines.append("```python")
             lines.append(snippet)
             lines.append("```")
-        calls = _find_call_sites(workspace, name, limit=8)
+        calls = py_sites.calls.get(name)
         if calls:
             lines.append("  相关调用:")
             lines.extend([f"  - {c}" for c in calls])
@@ -382,7 +323,7 @@ def _build_retrieval_semantic_answer(workspace: Path, question: str) -> str | No
             lines.append("```bash")
             lines.append(snippet)
             lines.append("```")
-        calls = _find_shell_call_sites(workspace, name, limit=8)
+        calls = sh_sites.calls.get(name)
         if calls:
             lines.append("  相关调用:")
             lines.extend([f"  - {c}" for c in calls])

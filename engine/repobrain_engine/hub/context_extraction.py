@@ -15,7 +15,8 @@ from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from repobrain_engine.hub._utils import redact_secrets
+from repobrain_engine.hub._semantic_cache import current_cache, digest, function_spans
+from repobrain_engine.hub._utils import batch_redactor
 from repobrain_engine.hub.context_axios import axios_prefixes
 
 _EXTS = {
@@ -252,24 +253,21 @@ def _args(tokens: list[str], pairs: dict[int, int], start: int) -> list[list[str
 
 
 def _functions(
-    text: str, python: bool, tokens: list[str], lines: list[int], pairs: dict[int, int]
+    text: str, path: str, tokens: list[str], lines: list[int], pairs: dict[int, int]
 ) -> dict[int, tuple[str, int]]:
     """Name the enclosing handler, including its decorators where possible."""
     spans = []
-    if python:
-        try:
-            tree = ast.parse(text)
-        except (SyntaxError, ValueError):
-            # A mid-edit file still has literal call sites, but no reliable owner.
-            return {}
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                start = min(
-                    (d.lineno for d in node.decorator_list), default=node.lineno
-                )
-                spans.append(
-                    (start, node.end_lineno or node.lineno, node.name, node.lineno)
-                )
+    if Path(path).suffix.lower() == ".py":
+        cache = current_cache.get()
+        prior = cache.spans.get(path) if cache is not None else None
+        if prior is not None and prior[0] == digest(text):
+            spans = prior[1]
+        else:
+            try:
+                spans = function_spans(ast.parse(text))
+            except (SyntaxError, ValueError):
+                # A mid-edit file still has literal call sites, but no reliable owner.
+                return {}
     else:
         for i, close in pairs.items():
             if tokens[i] != "(" or i == 0:
@@ -848,6 +846,7 @@ def extract_relations(path: str, text: str) -> list[dict]:
         return tokens[pos] if pos >= 0 and tokens[pos].isidentifier() else ""
 
     owners = None
+    redact = None
     prefixes = {}
     class_prefix, class_end = "", -1
     clients = axios_prefixes(tokens, lines, pairs) if ext in _JS_EXTS and "baseURL" in tokens else {}
@@ -869,7 +868,7 @@ def extract_relations(path: str, text: str) -> list[dict]:
             target = assignment_target(root - 1)
             if target:
                 if owners is None:
-                    owners = _functions(text, ext == ".py", tokens, lines, pairs)
+                    owners = _functions(text, path, tokens, lines, pairs)
                 stubs[owners.get(lines[i]), target] = service
         rpc_stub = None
         if stubs and receiver:
@@ -943,7 +942,9 @@ def extract_relations(path: str, text: str) -> list[dict]:
                 scope = next(iter(fields.values()))
             else:
                 scope = ", ".join(f"{k}={v}" for k, v in fields.items() if v)
-        if redact_secrets(key) != key or redact_secrets(scope) != scope:
+        if redact is None:
+            redact = batch_redactor()
+        if redact(key) != key or redact(scope) != scope:
             continue
         record = {"kind": kind, "role": role, "key": key, "line": lines[i], "end": lines[close]}
         record.update(fields)
@@ -987,7 +988,7 @@ def extract_relations(path: str, text: str) -> list[dict]:
         pending.append(record)
     if pending:
         if owners is None:
-            owners = _functions(text, ext == ".py", tokens, lines, pairs)
+            owners = _functions(text, path, tokens, lines, pairs)
         _attach_owners(pending, owners, inline)
     if js_handlers:
         # Owners are line numbers. Do not combine registrations on the same

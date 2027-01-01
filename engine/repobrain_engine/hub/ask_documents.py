@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 from ._utils import redact_secrets
 from .ask_context import _host_routing_map, _iter_agent_docs
-from .storage import knowledge_root
+from .storage import GENERATIONS_DIRNAME, knowledge_root
 
 if TYPE_CHECKING:
     from repobrain_engine.config import Settings
@@ -48,6 +48,8 @@ class DocumentInventory:
     @classmethod
     def collect(cls, workspace: Path) -> DocumentInventory:
         root = knowledge_root(workspace)
+        if root.parent.name == GENERATIONS_DIRNAME and not root.is_dir():
+            raise FileNotFoundError(f"Selected knowledge generation disappeared: {root.name}")
         paths = dict(_iter_agent_docs(root / "agents"))
         return cls(root, paths, redact_secrets(_host_routing_map(root, paths)))
 

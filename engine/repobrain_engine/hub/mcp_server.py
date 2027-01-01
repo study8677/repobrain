@@ -8,13 +8,20 @@ from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from threading import Event
+from typing import Annotated, Any, Literal
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
+from pydantic import Field, ValidationError
 
 from repobrain_engine.config import use_workspace_settings
 from repobrain_engine.hub._utils import redact_secrets as _redact_secrets
+from repobrain_engine.hub.context_pipeline import MAX_BUDGET, MIN_BUDGET
+
+from .mcp_workspace import _resolve_workspace, _usable, _workspace_for_request
+
+_ROOTS_TIMEOUT_SECONDS = 5.0
 
 
 class RepoBrainMCP(FastMCP):
@@ -27,16 +34,23 @@ class RepoBrainMCP(FastMCP):
         return tools
 
     async def call_tool(self, name: str, arguments: dict):
-        for tool in await super().list_tools():
-            if tool.name != name:
-                continue
-            unexpected = set(arguments) - set(tool.inputSchema["properties"])
+        tool = self._tool_manager.get_tool(name)
+        if tool is not None:
+            unexpected = set(arguments) - set(tool.parameters["properties"])
             if unexpected:
                 label = "refresh" if name == "refresh_project" else name
                 raise ValueError(
                     f"Unsupported {label} argument(s): " + ", ".join(sorted(unexpected))
                 )
-            break
+            # FastMCP pre-parses JSON strings and coerces scalar types. Check
+            # the original wire values against its schema model first.
+            try:
+                tool.fn_metadata.arg_model.model_validate(arguments, strict=True)
+            except ValidationError as exc:
+                error = exc.errors(include_input=False)[0]
+                field = ".".join(map(str, error["loc"]))
+                invalid = ValueError(f"Invalid {name} argument {field}: {error['msg']}")
+                raise ValueError(_format_tool_error(name, invalid)) from None
         return await super().call_tool(name, arguments)
 
 
@@ -82,6 +96,13 @@ def _log_mcp_event(message: str) -> Path:
     return log_path
 
 
+def _diagnostic(message: str) -> str:
+    try:
+        return f"Diagnostic log: {_log_mcp_event(message)}"
+    except (OSError, RuntimeError, ValueError) as exc:
+        return f"Could not write diagnostic log: {_redact_secrets(exc)}"
+
+
 @contextmanager
 def _tool_errors(tool_name: str):
     """Keep private diagnostics out of MCP responses, including unexpected errors."""
@@ -94,97 +115,32 @@ def _tool_errors(tool_name: str):
 def _format_tool_error(tool_name: str, exc: Exception) -> str:
     """Return a user-actionable MCP tool error."""
     message = _redact_secrets(str(exc) or exc.__class__.__name__)
-    log_path = _log_mcp_event(f"{tool_name} failed: {exc.__class__.__name__}: {message}")
-
+    diagnostic = _diagnostic(f"{tool_name} failed: {exc.__class__.__name__}: {message}")
     if message.startswith("No LLM configured"):
-        return (
+        primary = (
             "Error: No LLM configured for this project. Run "
             "`/repobrain:rb-setup` (Claude Code) or `/rb-setup` (Codex CLI), "
             "restart the host once so rb-mcp reloads the project environment, "
             "then rerun this command."
         )
-    if "Project initialization failed" in message:
-        return f"Error: {message}"
-    return (
-        f"Error: {tool_name} failed: {message}\n"
-        f"Diagnostic log: {log_path}"
-    )
+    elif "Project initialization failed" in message:
+        primary = f"Error: {message}"
+    else:
+        primary = f"Error: {tool_name} failed: {message}"
+    return f"{primary}\n{diagnostic}"
 
 
-def _usable(value: str | None) -> bool:
-    """Ignore empty inputs and unexpanded host placeholders."""
-    return bool(value and value.strip() and "${" not in value)
+async def _run_mutation(operation: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """Cancelling an await does not stop an already running thread."""
+    from .pitfalls.files import cancellable_mutation
 
-
-def _resolve_workspace(workspace: str | None) -> Path:
-    """Resolve workspace path from argument, env, or upward-scan from cwd.
-
-    Resolution order:
-      1. --workspace argument (if usable)
-      2. WORKSPACE_PATH env var (if usable)
-      3. Walk up from cwd looking for a `.env` or `.git` marker — the
-         common signature of a project root. This rescues cases where an
-         MCP host doesn't substitute variables and spawns the server from
-         a non-project cwd (cache dir, /, etc.).
-      4. cwd as last resort.
-
-    Treats values containing un-expanded `${...}` placeholders as missing.
-    """
-    if _usable(workspace):
-        resolved = Path(workspace).expanduser().resolve()
-        print(f"[rb-mcp] workspace from --arg: {resolved}", file=sys.stderr)
-        return resolved
-    env = os.environ.get("WORKSPACE_PATH", "")
-    if _usable(env):
-        resolved = Path(env).expanduser().resolve()
-        print(f"[rb-mcp] workspace from WORKSPACE_PATH env: {resolved}", file=sys.stderr)
-        return resolved
-
-    cwd = Path.cwd().resolve()
-    for d in [cwd, *cwd.parents]:
-        if (d / ".env").is_file() or (d / ".git").exists():
-            print(
-                f"[rb-mcp] workspace auto-detected by scanning up from cwd ({cwd}): {d}",
-                file=sys.stderr,
-            )
-            return d
-    print(f"[rb-mcp] workspace fallback to cwd (no .env/.git found upward): {cwd}", file=sys.stderr)
-    return cwd
-
-
-def _root_uri_to_path(uri: str) -> Path | None:
-    """Accept local, absolute file URIs, including Windows drive letters."""
-    from urllib.parse import urlparse
-    from urllib.request import url2pathname
-
-    parsed = urlparse(uri)
-    if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
-        return None
-    path = Path(url2pathname(parsed.path))
-    return path.resolve() if path.is_absolute() else None
-
-
-async def _workspace_for_request(fallback: Path, ctx: Context | None) -> Path:
-    """Only auto-detected workspaces consult client roots. Never cache a session root."""
-    if ctx is None:
-        return fallback
-    session = ctx.request_context.session
-    params = session.client_params
-    if params is None or params.capabilities.roots is None:
-        return fallback
-    result = await session.list_roots()
-    if not result.roots:
-        return fallback
-    roots = {_root_uri_to_path(str(root.uri)) for root in result.roots}
-    if len(roots) != 1:
-        raise ValueError(
-            "Ambiguous MCP roots. Start rb-mcp with --workspace for one repository "
-            "or --project for a repository manifest."
-        )
-    root = roots.pop()
-    if root is None or not root.is_dir():
-        raise ValueError("MCP root must be an existing local directory. Specify --workspace.")
-    return root
+    cancelled = Event()
+    with cancellable_mutation(cancelled):
+        try:
+            return await asyncio.to_thread(operation)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
 
 
 def serve(workspace: Path, *, discover_roots: bool = False, project: str | None = None) -> None:
@@ -207,7 +163,7 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
         if project is not None or not discover_roots:
             return workspace
         with _tool_errors("roots/list"):
-            return await _workspace_for_request(workspace, ctx)
+            return await _workspace_for_request(workspace, ctx, _ROOTS_TIMEOUT_SECONDS)
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
     async def get_context(
@@ -218,8 +174,8 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
         repos: list[str] | None = None,
         expand: list[str] | None = None,
         impact: bool = False,
-        budget: int = 6000,
-        schema: str = "context.v1",
+        budget: Annotated[int, Field(strict=True, ge=MIN_BUDGET, le=MAX_BUDGET)] = 6000,
+        schema: Literal["context.v1", "context.v2"] = "context.v1",
         cursor: str | None = None,
     ) -> dict[str, Any]:
         """Retrieve source evidence locally without calling a model or refreshing.
@@ -316,7 +272,7 @@ def serve(workspace: Path, *, discover_roots: bool = False, project: str | None 
         target = await resolve(ctx)
         with ExitStack() as scope, _tool_errors(name):
             scope.enter_context(use_workspace_settings(target))
-            return await asyncio.to_thread(operation, target, **kwargs)
+            return await _run_mutation(lambda: operation(target, **kwargs))
 
     if project is None:
         from .pitfalls.mcp import register_knowledge_tools
@@ -338,7 +294,6 @@ def main() -> None:
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument(
         "--project",
-        type=Path,
         help=(
             "Server-managed repository manifest. Its directory becomes the "
             "workspace and only get_context is available."
@@ -365,12 +320,16 @@ def main() -> None:
 
     try:
         if args.project is not None:
-            manifest = args.project.expanduser().resolve()
+            if not args.project.strip():
+                raise ValueError("--project cannot be blank.")
+            manifest = Path(args.project).expanduser().resolve()
             if not manifest.is_file():
                 raise ValueError(f"project manifest is not a file: {manifest}")
             serve(manifest.parent, project=str(manifest))
             return
 
+        if args.workspace is not None and not args.workspace.strip():
+            raise ValueError("--workspace cannot be blank.")
         workspace = _resolve_workspace(args.workspace)
         if not workspace.is_dir():
             raise RuntimeError(f"workspace is not a directory: {workspace}")
@@ -378,9 +337,8 @@ def main() -> None:
         serve(workspace, discover_roots=not pinned)
     except Exception as exc:  # noqa: BLE001
         message = _redact_secrets(str(exc) or exc.__class__.__name__)
-        log_path = _log_mcp_event(f"fatal startup error: {exc.__class__.__name__}: {message}")
         print(f"Error: rb-mcp failed to start: {message}", file=sys.stderr)
-        print(f"Diagnostic log: {log_path}", file=sys.stderr)
+        print(_diagnostic(f"fatal startup error: {exc.__class__.__name__}: {message}"), file=sys.stderr)
         sys.exit(1)
 
 

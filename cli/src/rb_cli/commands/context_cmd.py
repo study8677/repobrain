@@ -21,8 +21,8 @@ def context_cmd(
     repo: list[str] | None = typer.Option(
         None, "--repo", help="Project member to search (repeatable)."
     ),
-    task: str = typer.Option(
-        "",
+    task: str | None = typer.Option(
+        None,
         "--task",
         help="Task to use in place of the positional question.",
     ),
@@ -60,7 +60,7 @@ def context_cmd(
     """
     args = ["context", *common.scope_args(project, repo), "--budget", str(budget)]
     if question is not None:
-        if task:
+        if task is not None:
             raise typer.BadParameter("Use either a question or --task.")
         task = question
         schema = schema or "context.v2"
@@ -68,7 +68,7 @@ def context_cmd(
         args.extend(["--schema", schema])
     if cursor is not None:
         args.append(f"--cursor={cursor}")
-    if task:
+    if task is not None:
         args.append(f"--task={task}")
     for flag, values in (("--anchor", anchor), ("--file", file), ("--expand", expand)):
         for value in values or []:

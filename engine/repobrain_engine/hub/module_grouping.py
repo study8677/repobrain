@@ -128,12 +128,35 @@ class FileGroup:
 # Step 1: Read and classify files
 # ---------------------------------------------------------------------------
 
-def load_module_files(module_path: Path, workspace: Path) -> list[SourceFile]:
+def _estimate_tokens(text: str) -> int:
+    return len(text.replace("\r\n", "\n").replace("\r", "\n")) // 4
+
+
+def read_module_source(workspace: Path, path: Path) -> str | None:
+    """Use the same eligibility and unmodified source text as fact extraction."""
+    from .context_index import read_source
+
+    relative = path.relative_to(workspace)
+    if (path.suffix.lower() not in SOURCE_EXTENSIONS or not scan_file_allowed(path)
+            or _is_artifact(relative)):
+        return None
+    text = read_source(workspace, relative.as_posix())
+    if text is None or _estimate_tokens(text) > _MAX_FILE_TOKENS:
+        return None
+    return text
+
+
+def load_module_files(
+    module_path: Path, workspace: Path, *, owned_paths: tuple[Path, ...] | None = None,
+    grouping_only: bool = False,
+) -> list[SourceFile]:
     """Read all source files in a module and classify them via shared semantics.
 
     Args:
         module_path: Absolute path to the module directory.
         workspace: Project root.
+        owned_paths: Explicit workspace-relative files assigned to this module.
+        grouping_only: Defer source signatures until a split needs a hub summary.
 
     Returns:
         List of SourceFile objects with content pre-loaded.
@@ -142,34 +165,25 @@ def load_module_files(module_path: Path, workspace: Path) -> list[SourceFile]:
     if not module_path.is_dir():
         return files
 
-    if module_path == workspace:
+    if owned_paths is not None:
+        candidates = [workspace / path for path in owned_paths]
+    elif module_path == workspace:
         candidates = sorted(module_path.iterdir())
     else:
         candidates = sorted(module_path.rglob("*"))
 
     for fpath in candidates:
-        if not fpath.is_file() or not scan_file_allowed(fpath):
-            continue
-        if module_path == workspace and fpath.parent != workspace:
-            continue
-        if fpath.suffix.lower() not in SOURCE_EXTENSIONS:
+        content = read_module_source(workspace, fpath)
+        if content is None:
+            if owned_paths is not None:
+                raise ValueError(f"Module input became ineligible: {fpath.relative_to(workspace)}")
             continue
         relative = fpath.relative_to(workspace)
-        if _is_artifact(relative):
-            continue
-
-        try:
-            content = fpath.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-
         rel = relative.as_posix()
-        raw_tokens = len(content) // 4
-
-        # Skip oversized files (likely bundled/generated, not source)
-        if raw_tokens > _MAX_FILE_TOKENS:
-            continue
-        semantics = analyze_source_file(workspace, fpath, rel_path=rel, content=content)
+        raw_tokens = _estimate_tokens(content)
+        semantics = analyze_source_file(
+            workspace, fpath, rel_path=rel, content=content, purpose="grouping" if grouping_only else "full",
+        )
         category = _classify_file(relative, content, semantics)
         weight = CATEGORY_WEIGHTS.get(category, 1.0)
         effective_tokens = int(raw_tokens * weight)
@@ -190,6 +204,18 @@ def load_module_files(module_path: Path, workspace: Path) -> list[SourceFile]:
             semantics=semantics,
         ))
 
+    if owned_paths is None and module_path.parent == workspace:
+        # Directory-only callers (including the Merkle inventory) must not
+        # count a split child's files again in its residual parent.
+        from .scanner import partition_module
+
+        top = module_path.relative_to(workspace)
+        paths = [Path(f.rel_path) for f in files if f.category != "test"]
+        modules = partition_module(top, paths)
+        for module in modules:
+            if module.directory == top and len(modules) > 1:
+                residual = {p.as_posix() for p in module.files}
+                return [f for f in files if f.category == "test" or f.rel_path in residual]
     return files
 
 
@@ -379,7 +405,7 @@ def group_files(
     final_groups: list[FileGroup] = []
     for group in groups:
         if group.total_effective_tokens > token_budget or len(group.files) > MAX_FILES_PER_GROUP:
-            splits = _split_large_group(group, dep_graph, token_budget)
+            splits = _split_large_group(group, dep_graph, token_budget, workspace)
             final_groups.extend(splits)
         else:
             final_groups.append(group)
@@ -636,6 +662,7 @@ def _split_large_group(
     group: FileGroup,
     dep_graph: dict[str, set[str]],
     token_budget: int,
+    workspace: Path,
 ) -> list[FileGroup]:
     """Split a large functional group using hub-removal min-cut.
 
@@ -650,6 +677,7 @@ def _split_large_group(
         group: Oversized FileGroup to split.
         dep_graph: Full module dependency graph.
         token_budget: Target token budget per sub-group.
+        workspace: Source root for deferred hub signatures.
 
     Returns:
         List of smaller FileGroups.
@@ -696,6 +724,11 @@ def _split_large_group(
     components.sort(key=hub_affinity, reverse=True)
 
     # Hub full source goes to the most connected component
+    if hub_file.semantics and not hub_file.signature_summary:
+        hub_file.semantics = analyze_source_file(
+            workspace, hub_file.abs_path, rel_path=hub_file.rel_path, content=hub_file.content,
+        )
+        hub_file.signature_summary = hub_file.semantics.signature_summary
     hub_summary = _extract_signatures(hub_file)
 
     sub_groups: list[FileGroup] = []
@@ -736,7 +769,7 @@ def _split_large_group(
     final: list[FileGroup] = []
     for sg in sub_groups:
         if sg.total_effective_tokens > token_budget and len(sg.files) > 3:
-            final.extend(_split_large_group(sg, dep_graph, token_budget))
+            final.extend(_split_large_group(sg, dep_graph, token_budget, workspace))
         else:
             final.append(sg)
 

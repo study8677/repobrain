@@ -327,7 +327,10 @@ class _FullRefresh:
         with refresh_stage(self.root, self.status, "git_insights", collect_failure=True):
             print("[7/8] Analyzing git history...", file=sys.stderr)
             if self.host:
-                await asyncio.to_thread(_write_host_runner_git_insights, self.workspace)
+                from .scanner import extract_git_insights
+
+                data = await asyncio.to_thread(extract_git_insights, self.workspace)
+                _write_host_runner_git_insights(self.workspace, data)
             else:
                 from agents import Runner
 

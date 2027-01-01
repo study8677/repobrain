@@ -28,8 +28,12 @@ from .generation_snapshot import (
     get_head_sha,
     save_snapshot,
 )
-
-RECOVERY_SCHEMA_VERSION = 1
+from .incremental_recovery import (
+    RECOVERY_SCHEMA_VERSION,
+    _incremental_inputs_digest,
+    load_incremental_recovery,
+    read_json_object,
+)
 
 
 def _current_config(path: Path, pointer: dict) -> dict:
@@ -111,15 +115,6 @@ def generation_config(
     # can themselves contain credentials, so do not persist the raw values.
     return {"schema_version": RECOVERY_SCHEMA_VERSION, "fingerprint": fingerprint,
             "scan_only": scan_only, "grouping_version": grouping_version}
-
-
-def read_json_object(path: Path) -> dict[str, object] | None:
-    """Return a JSON object, treating corrupt recovery metadata as unusable."""
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return None
-    return payload if isinstance(payload, dict) else None
 
 
 def valid_artifact(path: Path) -> bool:
@@ -226,23 +221,27 @@ def load_baseline(
 def save_recovery(root: Path, *, mode: str, target_head: str,
                   baseline_generation: str | None, config: dict[str, object]) -> None:
     """Save enough identity to prevent mixing progress from different runs."""
-    atomic_write_json(root / "resume.json", {
+    record = {
         "schema_version": RECOVERY_SCHEMA_VERSION, "mode": mode,
         "target_head": target_head, "baseline_generation": baseline_generation,
         "config": config,
-    })
+    }
+    if mode == "incremental":
+        record["inputs_digest"] = _incremental_inputs_digest(
+            read_json_object(root / "impact_plan.json"), _load_snapshot_from_root(root),
+        )
+    atomic_write_json(root / "resume.json", record)
 
 
 def find_recovery(workspace: Path, *, target_head: str,
                   baseline_generation: str | None, config: dict[str, object]) -> tuple[Path, str] | None:
     """Find the newest safe task; old or corrupt journals are never reused."""
-    from repobrain_engine.hub.contracts import ImpactPlan
-
     generations = control_root(workspace) / "generations"
     if not generations.is_dir():
         return None
+    active = (read_current_pointer(workspace) or {}).get("generation")
     for root in sorted(generations.iterdir(), reverse=True):
-        if not root.is_dir() or root.name == baseline_generation:
+        if not root.is_dir() or root.name in (baseline_generation, active):
             continue
         record = read_json_object(root / "resume.json")
         if not record or record.get("schema_version") != RECOVERY_SCHEMA_VERSION:
@@ -256,15 +255,11 @@ def find_recovery(workspace: Path, *, target_head: str,
             return root, mode
         if mode != "incremental":
             continue
-        snapshot = _load_snapshot_from_root(root)
         try:
-            plan = ImpactPlan.model_validate_json((root / "impact_plan.json").read_text(encoding="utf-8"))
+            load_incremental_recovery(root, record)
         except (OSError, ValueError, TypeError):
             continue
-        if (snapshot is not None and snapshot.get("head_sha") == target_head
-                and plan.target_head == target_head and plan.baseline_generation == baseline_generation
-                and not plan.unresolved_group_ids):
-            return root, mode
+        return root, mode
     return None
 
 
@@ -329,4 +324,3 @@ def publish_candidate(
         if (read_current_pointer(workspace) or {}).get("generation") != root.name:
             fail_candidate(root, status, stage, exc)
         raise
-    (root / "resume.json").unlink(missing_ok=True)

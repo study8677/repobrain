@@ -28,6 +28,7 @@ _EXPORT_FROM_RE = re.compile(
 _IDENTIFIER_RE = r"[A-Za-z_$][A-Za-z0-9_$]*"
 # "\b" would end a name before a trailing "$".
 _IDENTIFIER_END_RE = r"(?![A-Za-z0-9_$])"
+_QUOTE_OR_COMMENT = re.compile(r"""['"`/]""")
 _MODULE_SUFFIXES = (".tsx", ".ts", ".jsx", ".js", ".mjs", ".cjs")
 _LANGUAGE_BY_SUFFIX = {
     ".ts": "TypeScript",
@@ -75,9 +76,10 @@ class TypeScriptLanguageAdapter:
         module_name = self._module_name(rel_path)
         package_name = self._package_name(rel_path)
         provided_modules = self._provided_modules(module_name)
-        import_refs = self._extract_import_refs(content, rel_path)
+        searchable, code_mask = self._source_views(content)
+        import_refs = self._extract_import_refs(searchable, code_mask, rel_path)
         imports = self._dedupe([ref.normalized for ref in import_refs])
-        symbols = self._extract_symbols(content)
+        symbols = self._extract_symbols(content, code_mask)
         entrypoints = [symbol.name for symbol in symbols if symbol.is_entrypoint]
         is_test_file = is_test_path(rel_path)
         test_targets = self._test_targets(rel_path, import_refs) if is_test_file else []
@@ -106,10 +108,8 @@ class TypeScriptLanguageAdapter:
             signature_summary=signature_summary,
         )
 
-    def _extract_import_refs(self, content: str, rel_path: str) -> list[_ImportRef]:
+    def _extract_import_refs(self, searchable: str, code_mask: str, rel_path: str) -> list[_ImportRef]:
         """Extract ES module, dynamic import, require, and re-export specs."""
-        searchable = self._strip_comments(content)
-        code_mask = self._mask_non_code(content)
         matches: list[tuple[int, str]] = []
         for pattern in (
             _IMPORT_FROM_RE,
@@ -140,12 +140,12 @@ class TypeScriptLanguageAdapter:
             )
         return self._dedupe_import_refs(refs)
 
-    def _extract_symbols(self, content: str) -> list[SymbolDef]:
+    def _extract_symbols(self, content: str, masked_content: str) -> list[SymbolDef]:
         """Extract top-level TS/JS declarations without a full parser."""
         symbols: list[SymbolDef] = []
         lines = content.splitlines()
-        masked_content = self._mask_non_code(content)
         masked_lines = masked_content.splitlines()
+        local_masks = {content: masked_content} if len(lines) == 1 else {}
         brace_depth = 0
         has_main_guard = self._has_main_guard(masked_content)
 
@@ -155,7 +155,7 @@ class TypeScriptLanguageAdapter:
             depth_before = brace_depth
 
             if depth_before == 0 and stripped and not stripped.startswith(("//", "*")):
-                declaration = self._collect_declaration(lines, index)
+                declaration = self._collect_declaration(lines, index, local_masks)
                 symbol = self._parse_top_level_symbol(
                     declaration=declaration,
                     line=index + 1,
@@ -426,18 +426,21 @@ class TypeScriptLanguageAdapter:
             return posixpath.normpath(posixpath.join(dirname, match.group("name")))
         return None
 
-    def _collect_declaration(self, lines: list[str], start_index: int) -> str:
+    def _collect_declaration(self, lines: list[str], start_index: int, local_masks: dict[str, str]) -> str:
         """Collect a compact declaration header from the current line."""
         collected: list[str] = []
         paren_depth = 0
         for index in range(start_index, min(start_index + 12, len(lines))):
             line = lines[index].rstrip()
             collected.append(line)
-            masked = self._mask_non_code(line)
-            paren_depth += masked.count("(") - masked.count(")")
-            stripped = line.strip()
-            if index == start_index and stripped.endswith(";"):
+            if index == start_index and line.endswith(";"):
                 break
+            # Headers start with fresh lexical state even inside multiline
+            # comments/templates. Share that exact view across overlapping headers.
+            if line not in local_masks:
+                local_masks[line] = self._source_views(line)[1] if _QUOTE_OR_COMMENT.search(line) else line
+            masked = local_masks[line]
+            paren_depth += masked.count("(") - masked.count(")")
             if paren_depth <= 0 and ("{" in masked or ";" in masked):
                 break
         return "\n".join(collected)
@@ -548,9 +551,10 @@ class TypeScriptLanguageAdapter:
         """Return whether a regex import match starts outside strings/comments."""
         return start < len(masked_content) and not masked_content[start].isspace()
 
-    def _strip_comments(self, content: str) -> str:
-        """Remove line and block comments while preserving string literals."""
-        result: list[str] = []
+    def _source_views(self, content: str) -> tuple[str, str]:
+        """Strip comments and mask literals together, preserving offsets in both views."""
+        searchable: list[str] = []
+        masked: list[str] = []
         index = 0
         length = len(content)
         quote: str | None = None
@@ -558,9 +562,11 @@ class TypeScriptLanguageAdapter:
             char = content[index]
             next_char = content[index + 1] if index + 1 < length else ""
             if quote:
-                result.append(char)
+                searchable.append(char)
+                masked.append("\n" if char == "\n" else " ")
                 if char == "\\" and index + 1 < length:
-                    result.append(content[index + 1])
+                    searchable.append(next_char)
+                    masked.append("\n" if next_char == "\n" else " ")
                     index += 2
                     continue
                 # Only template literals span lines, so an apostrophe in JSX text or a
@@ -572,56 +578,35 @@ class TypeScriptLanguageAdapter:
 
             if char in {"'", '"', "`"}:
                 quote = char
-                result.append(char)
+                searchable.append(char)
+                masked.append(" ")
                 index += 1
                 continue
             if char == "/" and next_char == "/":
                 while index < length and content[index] != "\n":
-                    result.append(" ")
+                    searchable.append(" ")
+                    masked.append(" ")
                     index += 1
                 continue
             if char == "/" and next_char == "*":
-                result.extend((" ", " "))
+                searchable.append("  ")
+                masked.append("  ")
                 index += 2
                 while index < length - 1:
                     if content[index] == "*" and content[index + 1] == "/":
-                        result.extend((" ", " "))
+                        searchable.append("  ")
+                        masked.append("  ")
                         index += 2
                         break
-                    result.append("\n" if content[index] == "\n" else " ")
+                    space = "\n" if content[index] == "\n" else " "
+                    searchable.append(space)
+                    masked.append(space)
                     index += 1
                 continue
-            result.append(char)
+            searchable.append(char)
+            masked.append(char)
             index += 1
-        return "".join(result)
-
-    def _mask_non_code(self, content: str) -> str:
-        """Mask strings and comments for brace/paren depth accounting."""
-        stripped = self._strip_comments(content)
-        result: list[str] = []
-        index = 0
-        length = len(stripped)
-        quote: str | None = None
-        while index < length:
-            char = stripped[index]
-            if quote:
-                result.append("\n" if char == "\n" else " ")
-                if char == "\\" and index + 1 < length:
-                    result.append("\n" if stripped[index + 1] == "\n" else " ")
-                    index += 2
-                    continue
-                if char == quote or (char == "\n" and quote != "`"):
-                    quote = None
-                index += 1
-                continue
-            if char in {"'", '"', "`"}:
-                quote = char
-                result.append(" ")
-                index += 1
-                continue
-            result.append(char)
-            index += 1
-        return "".join(result)
+        return "".join(searchable), "".join(masked)
 
     def _normalize_spaces(self, text: str) -> str:
         """Normalize declaration whitespace for regex matching."""

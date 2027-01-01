@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Annotated, Any, Literal
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
+from pydantic import Field
 
 from .. import living_knowledge as knowledge
 from .. import pitfall_extraction as extraction
@@ -21,7 +22,7 @@ def register_knowledge_tools(mcp: FastMCP, invoke: Callable[..., Awaitable[dict[
         query: str = "",
         paths: list[str] | None = None,
         symbols: list[str] | None = None,
-        limit: int = 10,
+        limit: Annotated[int, Field(strict=True, ge=1, le=100)] = 10,
         ctx: Context = None,
     ) -> dict[str, Any]:
         """List advisory pitfalls, including one-off reports, ranked by freshness and relevance.
@@ -107,7 +108,7 @@ def register_knowledge_tools(mcp: FastMCP, invoke: Callable[..., Awaitable[dict[
     @mcp.tool(annotations=read_only)
     async def extract_pitfalls(
         since: str | None = None,
-        limit: int = 50,
+        limit: Annotated[int, Field(strict=True, ge=1, le=extraction.MAX_COMMITS)] = 50,
         ctx: Context = None,
     ) -> dict[str, Any]:
         """Preview lessons from recent Git corrections without writing. Limit accepts 1 to 500 commits."""
@@ -115,7 +116,7 @@ def register_knowledge_tools(mcp: FastMCP, invoke: Callable[..., Awaitable[dict[
 
     @mcp.tool()
     async def log_mistake(
-        from_diff: str | None = None,
+        from_diff: Literal["staged", "working"] | None = None,
         from_commit: str | None = None,
         test_failure: str | None = None,
         dry_run: bool = False,
@@ -136,7 +137,7 @@ def register_knowledge_tools(mcp: FastMCP, invoke: Callable[..., Awaitable[dict[
     async def rebaseline_anchors(
         record_id: str | None = None,
         all_stale: bool = False,
-        kind: str | None = None,
+        kind: Literal["pitfall", "decision"] | None = None,
         dry_run: bool = True,
         ctx: Context = None,
     ) -> dict[str, Any]:

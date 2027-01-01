@@ -11,17 +11,19 @@ from repobrain_engine.hub._constants import (
     WORKSPACE_ROOT_MODULE_ID,
 )
 from repobrain_engine.hub.contracts import ModuleRegistryEntry, RefreshStatus
-from repobrain_engine.hub.storage import atomic_write_text, knowledge_root
+from repobrain_engine.hub.storage import (
+    atomic_write_text,
+    graph_store_lock,
+    knowledge_root,
+)
 
 from ._source_paths import is_test_path
 from ._utils import redact_secrets
 
 
-def _write_host_runner_git_insights(workspace: Path) -> Path:
-    """Write a deterministic git insights doc for host-runner mode."""
-    from repobrain_engine.hub.scanner import extract_git_insights
-
-    git_data = redact_secrets(extract_git_insights(workspace))
+def _write_host_runner_git_insights(workspace: Path, git_data: str) -> Path:
+    """Commit extracted Git data synchronously in the owning refresh task."""
+    git_data = redact_secrets(git_data)
     modules_dir = knowledge_root(workspace) / "modules"
     modules_dir.mkdir(parents=True, exist_ok=True)
     doc_path = modules_dir / "_git_insights.md"
@@ -40,19 +42,12 @@ def _build_module_registry_entries(
     status: RefreshStatus,
 ) -> list[ModuleRegistryEntry]:
     """Build lightweight module routing entries from detected workspace modules."""
-    from repobrain_engine.hub.scanner import (
-        detect_modules,
-        list_root_module_files,
-        resolve_module_path,
-    )
+    from repobrain_engine.hub.scanner import discover_modules
 
     entries: list[ModuleRegistryEntry] = []
-    for module_name in detect_modules(workspace):
-        module_path = resolve_module_path(workspace, module_name)
-        if module_name == WORKSPACE_ROOT_MODULE_ID:
-            top_paths = [path.name for path in list_root_module_files(workspace)[:8]]
-        else:
-            top_paths = _list_module_files(module_path).splitlines()[:8]
+    for module in discover_modules(workspace):
+        module_name = module.identifier
+        top_paths = [path.relative_to(module.directory).as_posix() for path in module.files[:8]]
         keywords = _tokenize_text(_module_display_name(module_name))
         if module_name == WORKSPACE_ROOT_MODULE_ID:
             for rel_path in top_paths:
@@ -207,11 +202,6 @@ def _export_normalized_graph_store(rb_dir: Path, graph: dict[str, Any]) -> None:
                 ensure_ascii=False,
             )
         )
-    atomic_write_text(
-        graph_dir / "nodes.jsonl",
-        ("\n".join(nodes_lines) + "\n") if nodes_lines else "",
-    )
-
     edges_lines: list[str] = []
     for edge in edges:
         if not isinstance(edge, dict):
@@ -227,10 +217,16 @@ def _export_normalized_graph_store(rb_dir: Path, graph: dict[str, Any]) -> None:
                 ensure_ascii=False,
             )
         )
-    atomic_write_text(
-        graph_dir / "edges.jsonl",
-        ("\n".join(edges_lines) + "\n") if edges_lines else "",
-    )
+    with graph_store_lock(rb_dir):
+        for name, lines in (("nodes", nodes_lines), ("edges", edges_lines)):
+            path = graph_dir / f"{name}.jsonl"
+            # Replace the static graph without erasing concurrent retrievals.
+            if path.is_file():
+                with path.open(encoding="utf-8") as existing:
+                    for line in existing:
+                        if line.strip() and json.loads(line).get("tool_name") != tool_name:
+                            lines.append(line.rstrip("\n"))
+            atomic_write_text(path, "".join(line + "\n" for line in lines))
 
 
 def _get_head_sha(workspace: Path) -> str | None:

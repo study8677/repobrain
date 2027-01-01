@@ -4,6 +4,7 @@ import typer
 
 from rb_cli import __version__
 from rb_cli.commands.ask_cmd import ask_cmd
+from rb_cli.commands.common import ValidatedCommand
 from rb_cli.commands.context_cmd import context_cmd
 from rb_cli.commands.doctor_cmd import doctor_cmd
 from rb_cli.commands.init_cmd import init_cmd
@@ -29,12 +30,12 @@ def main(
         raise typer.Exit()
 
 
-app.command("init")(init_cmd)
-app.command("refresh")(refresh_cmd)
-app.command("context")(context_cmd)
-app.command("ask")(ask_cmd)
+app.command("init", cls=ValidatedCommand)(init_cmd)
+app.command("refresh", cls=ValidatedCommand)(refresh_cmd)
+app.command("context", cls=ValidatedCommand)(context_cmd)
+app.command("ask", cls=ValidatedCommand)(ask_cmd)
 app.add_typer(pitfall_app, name="pitfall")
-app.command("doctor")(doctor_cmd)
+app.command("doctor", cls=ValidatedCommand)(doctor_cmd)
 
 
 if __name__ == "__main__":

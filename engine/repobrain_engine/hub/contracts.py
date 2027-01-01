@@ -104,28 +104,14 @@ class ModuleClaim(BaseModel):
     @field_validator("source_files", mode="before")
     @classmethod
     def normalize_source_files(cls, value: object) -> list[str]:
-        """Normalize the source file list while preserving order.
-
-        Args:
-            value: Raw source file value.
-
-        Returns:
-            Deduplicated list of non-empty source file paths.
-        """
-        if value is None:
-            return []
+        """Reject invalid metadata before trimming and deduplicating paths."""
         if not isinstance(value, list):
-            return []
+            raise ValueError("source_files must be a list of strings.")  # noqa: TRY004 - Pydantic validation
+        for index, item in enumerate(value):
+            if not isinstance(item, str):
+                raise ValueError(f"source_files[{index}] must be a string.")  # noqa: TRY004 - Pydantic validation
+        return list(dict.fromkeys(path for item in value if (path := item.strip())))
 
-        seen: set[str] = set()
-        normalized: list[str] = []
-        for item in value:
-            text = str(item).strip()
-            if not text or text in seen:
-                continue
-            seen.add(text)
-            normalized.append(text)
-        return normalized
 
 
 class GroupFactsDocument(BaseModel):
@@ -278,6 +264,37 @@ class ImpactPlan(BaseModel):
     unaffected_group_ids: list[str] = Field(default_factory=list)
     unresolved_group_ids: list[str] = Field(default_factory=list)
     artifacts: list[str] = Field(default_factory=list)
+
+    @classmethod
+    def from_persisted(cls, payload: object) -> ImpactPlan:
+        """Require the complete serialized contract, including nested fields."""
+        plan = cls.model_validate(payload, strict=True)
+        # Defaults are useful during planning, but must never repair a journal.
+        if plan.model_dump(mode="json") != payload:
+            raise ValueError("Incomplete or unknown fields in saved impact plan.")
+        plan.validate_decisions()
+        return plan
+
+    def validate_decisions(self) -> None:
+        """The executor must run exactly the groups approved by the planner."""
+        decisions = {item.group_id: item.decision for item in self.decisions}
+        candidates = {item.group_id for item in self.candidates}
+        if (
+            len(decisions) != len(self.decisions)
+            or len(candidates) != len(self.candidates)
+            or not candidates.issubset(decisions)
+            or self.unresolved_group_ids
+            or "unresolved" in decisions.values()
+            or (self.verifier is None and (self.round or candidates))
+            or (self.verifier is not None and (
+                not self.verifier.approved or self.verifier.missing_group_ids
+                or self.verifier.extraneous_group_ids
+            ))
+        ):
+            raise ValueError("Inconsistent or unresolved impact decisions.")
+        for state, ids in (("affected", self.affected_group_ids), ("unaffected", self.unaffected_group_ids)):
+            if sorted(ids) != sorted(key for key, value in decisions.items() if value == state):
+                raise ValueError(f"Inconsistent {state} group ids in impact plan.")
 
 
 class TokenUsage(BaseModel):

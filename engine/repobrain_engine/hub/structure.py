@@ -9,6 +9,8 @@ Code analysis is performed entirely by LLMs reading full source code
 """
 from __future__ import annotations
 
+import os
+from collections.abc import Iterator
 from pathlib import Path
 
 from repobrain_engine.hub._constants import LANG_MAP
@@ -37,6 +39,24 @@ def _truncation_marker(omitted: int) -> str:
     )
 
 
+def _structure_files(root: Path, start: Path) -> Iterator[tuple[Path, Path]]:
+    """Prune excluded subtrees, retaining ordinary dot directories and file rules."""
+    from repobrain_engine.hub.scanner import _find_venv_dirs, _should_skip
+
+    venv_dirs = _find_venv_dirs(root)
+    if not start.is_relative_to(root) or _should_skip(start.relative_to(root), venv_dirs):
+        return
+    for directory, dirs, files in os.walk(start):
+        dirs[:] = [name for name in dirs if not _should_skip(Path(name), venv_dirs)]
+        parent = Path(directory)
+        for name in files:
+            item = parent / name
+            if item.suffix.lower() not in LANG_MAP or _should_skip(Path(name), venv_dirs):
+                continue
+            if item.is_file() and scan_file_allowed(item):
+                yield item.relative_to(root), item
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -57,26 +77,10 @@ def extract_structure(root: Path) -> str:
     Returns:
         Markdown string describing the project file structure.
     """
-    from repobrain_engine.hub.scanner import _find_venv_dirs, _should_skip
-
-    venv_dirs = _find_venv_dirs(root)
-
     # Collect all source files grouped by directory.
     dir_files: dict[str, list[Path]] = {}
-    for item in sorted(root.rglob("*")):
-        if not item.is_file() or not scan_file_allowed(item):
-            continue
-        try:
-            rel = item.relative_to(root)
-        except ValueError:
-            continue
-        if _should_skip(rel, venv_dirs):
-            continue
-        ext = item.suffix.lower()
-        if ext not in LANG_MAP:
-            continue
-        parent = str(rel.parent) if str(rel.parent) != "." else "."
-        dir_files.setdefault(parent, []).append(item)
+    for rel, item in _structure_files(root, root):
+        dir_files.setdefault(str(rel.parent), []).append(item)
 
     dir_sections: list[tuple[str, list[str], int]] = []
     full_parts: list[str] = []
@@ -175,27 +179,15 @@ def generate_module_context(root: Path, module_name: str) -> str:
     Returns:
         Markdown string with the module's file tree.
     """
-    from repobrain_engine.hub.scanner import _find_venv_dirs, _should_skip
-
     module_path = root / module_name
     if not module_path.is_dir():
         return f"# {module_name}\n\nModule directory not found."
 
-    venv_dirs = _find_venv_dirs(root)
     sections: list[str] = [f"# Module: {module_name}\n"]
 
     dir_files: dict[str, list[Path]] = {}
-    for item in sorted(module_path.rglob("*")):
-        if not item.is_file() or not scan_file_allowed(item):
-            continue
-        try:
-            rel = item.relative_to(root)
-        except ValueError:
-            continue
-        if _should_skip(rel, venv_dirs) or is_test_path(rel):
-            continue
-        ext = item.suffix.lower()
-        if ext not in LANG_MAP:
+    for rel, item in _structure_files(root, module_path):
+        if is_test_path(rel):
             continue
         parent = str(rel.parent) if str(rel.parent) != "." else module_name
         dir_files.setdefault(parent, []).append(item)

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shlex
+from contextlib import nullcontext
 from pathlib import Path
 
 import typer
@@ -63,14 +64,12 @@ def init_cmd(
             "Templates directory not found. Check the CLI installation.",
             json_output=json_output,
         )
-    try:
+    with nullcontext() if dry_run else host_adapters.install_lock(target):
         changes = host_adapters.plan_init(templates, target, force=force)
         actions = {c.path.relative_to(target).as_posix(): c.action for c in changes}
         if not dry_run:
             for change in changes:
                 change.apply()
-    except (OSError, ValueError) as exc:
-        cli_error(str(exc), json_output=json_output)
 
     if json_output:
         typer.echo(json.dumps({"dry_run": dry_run, "files": actions}, indent=2))
