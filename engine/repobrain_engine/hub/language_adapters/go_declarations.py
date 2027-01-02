@@ -6,6 +6,8 @@ import re
 from collections.abc import Iterator
 
 _TYPE_BLOCK_START_RE = re.compile(r"^\s*type\s*\(")
+# Go accepts a space or a tab after the keyword.
+_DECLARATION_START_RE = re.compile(r"\s*(?P<keyword>func|type)[ \t]")
 # The start of a type parameter without a comma: a name followed by a type, as in
 # "T any", "T []int", "T <-chan int" or "T *interface{}". An array length is an
 # expression instead: "3", "N", "N * 2", "len(x)". Like Go, read "T *C" as a product.
@@ -30,8 +32,14 @@ def iter_declarations(content: str) -> Iterator[tuple[int, str]]:
             continue
         if _TYPE_BLOCK_START_RE.match(code_lines[index]):
             yield from _grouped_types(lines, code_lines, index)
-        elif line.lstrip().startswith(("func ", "type ")):
+        elif _DECLARATION_START_RE.match(line):
             yield index, _collect_declaration(lines, code_lines, index)
+
+
+def is_func(declaration: str) -> bool:
+    """Tell a function or method declaration from a type declaration."""
+    match = _DECLARATION_START_RE.match(declaration)
+    return match is not None and match["keyword"] == "func"
 
 
 def _grouped_types(

@@ -51,30 +51,44 @@ def test_php_without_a_named_namespace_keeps_the_path_identity(tmp_path: Path, s
 async def test_old_generation_restores_php_namespace_edge_at_same_commit(
     tmp_path: Path, monkeypatch, commit_workspace
 ) -> None:
-    services = tmp_path / "services"
-    services.mkdir()
-    (services / "Assets.php").write_text(
-        "<?php\nNAMESPACE App\\Services;\n\nclass Assets {}\n", encoding="utf-8"
-    )
-    (tmp_path / "Consumer.php").write_text(
-        "<?php\nuse App\\Services\\Assets;\n", encoding="utf-8"
-    )
+    provider, consumer = tmp_path / "services" / "Assets.php", tmp_path / "shop" / "Consumer.php"
+    provider.parent.mkdir()
+    provider.write_text("<?php\nNAMESPACE App\\Services;\n\nclass Assets {}\n", encoding="utf-8")
+    consumer.parent.mkdir()
+    consumer.write_text("<?php\nuse App\\Services\\Assets;\n", encoding="utf-8")
     head = commit_workspace(tmp_path)
     monkeypatch.setenv("RB_REFRESH_SCAN_ONLY", "1")
 
-    def graph() -> str:
-        path = knowledge_root(tmp_path) / "knowledge_graph.json"
-        return json.dumps(json.loads(path.read_text(encoding="utf-8")), sort_keys=True)
+    def link() -> tuple[set[str], set[str]]:
+        """Return the package of the provider, and why the consumer's group depends on it."""
+        root = knowledge_root(tmp_path)
+        graph = json.loads((root / "knowledge_graph.json").read_text(encoding="utf-8"))
+        packages = {
+            edge["to"]
+            for edge in graph["edges"]
+            if edge["type"] == "declares_package" and edge["from"] == "file:services/Assets.php"
+        }
+        snapshot = json.loads((root / "snapshot.json").read_text(encoding="utf-8"))
+        groups = snapshot["file_to_group"]
+        key = f"{groups['shop/Consumer.php']}->{groups['services/Assets.php']}"
+        return packages, set(snapshot["edge_reasons"].get(key, []))
+
+    dependency = "shop/Consumer.php references App.Services.Assets"
 
     with monkeypatch.context() as old:
-        old.setattr(incremental, "GROUPING_VERSION", "functional-groups-v6")
+        old.setattr(incremental, "GROUPING_VERSION", "functional-groups-v9")
         old.setattr(
             TreeSitterLanguageAdapter, "_extract_package_name", staticmethod(lambda *_: None)
         )
         await refresh_pipeline(tmp_path)
-        stale = graph()
+        packages, reasons = link()
+        assert packages == {"module:services.Assets"}
+        assert dependency not in reasons
 
     rebuilt = await refresh_pipeline(tmp_path)
     assert (rebuilt.overall_status, rebuilt.mode, rebuilt.head_sha) == ("success", "full", head)
-    assert graph() != stale
+    packages, reasons = link()
+    assert packages == {"module:App.Services"}
+    assert dependency in reasons
+
     assert (await refresh_pipeline(tmp_path)).mode == "noop"

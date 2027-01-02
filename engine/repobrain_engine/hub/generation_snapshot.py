@@ -20,8 +20,9 @@ from ._utils import redact_secrets, run_git
 from .storage import active_generation_root, atomic_write_json
 
 SNAPSHOT_SCHEMA_VERSION = 1
-# Rebuild cached dependency edges for normalized PHP imports and namespaces, and Go generics.
-GROUPING_VERSION = "functional-groups-v7"
+# Rebuild for normalized PHP imports and namespaces, C# global using directives, spaced C/C++ includes,
+# Go generics and Go declarations followed by a tab.
+GROUPING_VERSION = "functional-groups-v10"
 
 
 class IncrementalRefreshError(RuntimeError):
