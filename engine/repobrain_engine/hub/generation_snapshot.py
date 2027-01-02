@@ -21,7 +21,7 @@ from .storage import active_generation_root, atomic_write_json
 
 SNAPSHOT_SCHEMA_VERSION = 1
 # Rebuild cached dependency edges for normalized PHP imports and Go generics.
-GROUPING_VERSION = "functional-groups-v6"
+GROUPING_VERSION = "functional-groups-v7"
 
 
 class IncrementalRefreshError(RuntimeError):
