@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Print the whole `rb doctor` report when its output is redirected or piped on
+  Windows. That output used the ANSI code page (often cp1252), which has no ✓,
+  ✗ or ⚠, so the report stopped at its first line with `'charmap' codec can't
+  encode character`. `rb doctor` now writes UTF-8 there. When the caller chooses an
+  encoding through `PYTHONIOENCODING`, it keeps that encoding and prints `?` for
+  the marks it cannot encode. Other commands are unchanged.
 - Keep the full pytest node ID in captured failures when a parameter contains
   ` - `, such as `test_title[Budget - Q1]`. Such failures used to be cut at the
   separator and merged into one. When two modules have a test of the same name,

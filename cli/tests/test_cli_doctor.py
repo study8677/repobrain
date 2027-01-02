@@ -979,3 +979,59 @@ def test_an_explicitly_empty_runner_does_not_report_the_user_default(
     assert result.exit_code == 1
     assert "✓ user config: RB_HOST_RUNNER=codex" not in result.output
     assert "codex host runner" not in result.output
+
+
+
+def _doctor_output(workspace: Path, encoding: str) -> tuple[int, bytes]:
+    import os
+    import sys
+
+    env = {**os.environ, "PYTHONIOENCODING": encoding}
+    result = subprocess.run(
+        [sys.executable, "-m", "rb_cli.cli", "doctor", "--workspace", str(workspace)],
+        capture_output=True,
+        env=env,
+        timeout=120,
+        check=False,
+    )
+    assert b"UnicodeEncodeError" not in result.stderr, result.stderr
+    return result.returncode, result.stdout
+
+
+def test_doctor_report_is_complete_in_a_legacy_output_encoding(tmp_path):
+    """A caller that asks for cp1252 gets the whole report in cp1252."""
+    code, utf8 = _doctor_output(tmp_path, "utf-8")
+    legacy_code, legacy = _doctor_output(tmp_path, "cp1252")
+
+    report = utf8.decode("utf-8")
+    # The engine line may legitimately be "✗ Engine install:" (CLI-only install).
+    assert "Engine install:" in report
+    assert report.rstrip().splitlines()[-1].startswith("✓ Log location:")
+    # Same report, exit status and engine result; only the marks cp1252 lacks differ.
+    assert legacy_code == code
+    assert legacy.decode("cp1252") == report.translate(
+        {ord(mark): "?" for mark in "✓✗⚠"}
+    )
+
+
+def test_doctor_writes_utf8_when_redirected_to_an_ansi_code_page(monkeypatch):
+    """Windows gives redirected output the ANSI code page unless the caller chose one."""
+    import io
+    import sys
+
+    from rb_cli.commands import doctor_cmd
+
+    streams = []
+    for name in ("stdout", "stderr"):
+        stream = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+        monkeypatch.setattr(sys, name, stream)
+        streams.append(stream)
+
+    monkeypatch.delenv("PYTHONIOENCODING", raising=False)
+    doctor_cmd._prepare_report_output()
+    for stream in streams:
+        print("✓ ✗ ⚠ done", file=stream)
+        stream.flush()
+        assert stream.buffer.getvalue().decode("utf-8").splitlines() == [
+            "✓ ✗ ⚠ done"
+        ]
