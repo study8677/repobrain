@@ -423,7 +423,7 @@ class TreeSitterLanguageAdapter:
             return [clean] if clean else []
         if ts_lang in {"java", "kotlin"}:
             clean = re.sub(r"^import\s+(?:static\s+)?", "", text).rstrip(";").strip()
-            clean = clean.split(" as ")[0].strip()
+            clean = re.split(r"\s+as\s+", clean, maxsplit=1)[0].strip()
             return [clean] if clean else []
         if ts_lang == "csharp":
             clean = re.sub(r"^using\s+(?:static\s+)?", "", text).rstrip(";").strip()
