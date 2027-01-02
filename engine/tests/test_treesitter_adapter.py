@@ -136,12 +136,18 @@ def test_java_cpp_csharp_ruby_kotlin_extract_symbols_and_imports(tmp_path: Path)
         ("import protocol Foo.Proto", ["Foo.Proto"]),
         ("import func Foo.helper", ["Foo.helper"]),
         ("import typealias Foo.Alias", ["Foo.Alias"]),
+        ("import let Flags.enabled", ["Flags.enabled"]),
+        ("import var Config.timeout", ["Config.timeout"]),
+        ("import\tlet\tFlags.enabled", ["Flags.enabled"]),
+        ("import\tvar\tConfig.timeout", ["Config.timeout"]),
         ("import funcTools", ["funcTools"]),
         ("import structKit", ["structKit"]),
         ("import classRegistry", ["classRegistry"]),
         ("import enumKit", ["enumKit"]),
         ("import protocolBuffers", ["protocolBuffers"]),
         ("import typealiasKit", ["typealiasKit"]),
+        ("import letKit", ["letKit"]),
+        ("import varTools", ["varTools"]),
     ],
 )
 def test_swift_import_extraction_requires_whitespace_after_kind(statement, expected):
@@ -318,6 +324,117 @@ async def test_refresh_replaces_legacy_csharp_global_using_edge_at_same_commit(
             refreshed = await refresh_pipeline(tmp_path)
             assert refreshed.head_sha == head and refreshed.mode == "full"
             assert imported_modules() == ["module:MyLib.Tools"]
+            assert (await refresh_pipeline(tmp_path)).mode == "noop"
+    finally:
+        reset_settings()
+
+
+def test_swift_import_let_and_var_source_and_index_regression(tmp_path: Path) -> None:
+    imports_only = (
+        "import let Flags.enabled\n"
+        "import var Config.timeout\n"
+        "import\tlet\tFeatureFlags.beta\n"
+        "import\tvar\tSettings.retries\n"
+        "import letKit\n"
+        "import varTools\n"
+        "import struct Foundation.URL\n"
+    )
+    imports_path = tmp_path / "Sources" / "Imports.swift"
+    imports_path.parent.mkdir(parents=True)
+    imports_path.write_text(imports_only, encoding="utf-8")
+
+    direct = TreeSitterLanguageAdapter().analyze(
+        tmp_path, imports_path, "Sources/Imports.swift", imports_only
+    )
+    indexed = analyze_source_file(tmp_path, imports_path)
+
+    expected_imports = [
+        "Flags.enabled",
+        "Config.timeout",
+        "FeatureFlags.beta",
+        "Settings.retries",
+        "letKit",
+        "varTools",
+        "Foundation.URL",
+    ]
+    assert direct.language == "Swift"
+    assert direct.parse_error is None
+    assert direct.imports == expected_imports
+    assert indexed.imports == expected_imports
+    assert imports_path.read_text(encoding="utf-8") == imports_only
+    assert "import let Flags.enabled" in direct.signature_summary
+    assert "import var Config.timeout" in direct.signature_summary
+
+    app_src = (
+        "import let Flags.enabled\n"
+        "import var Config.timeout\n"
+        "import letKit\n"
+        "import varTools\n"
+        "import struct Foundation.URL\n\n"
+        "struct AppConfig {\n"
+        "    func load() {}\n"
+        "}\n"
+    )
+    app_path = tmp_path / "Sources" / "AppConfig.swift"
+    app_path.write_text(app_src, encoding="utf-8")
+
+    graph = build_knowledge_graph(tmp_path, full_scan(tmp_path))
+    import_targets = {e["to"] for e in graph["edges"] if e["type"] == "imports"}
+    for expected in expected_imports:
+        assert f"module:{expected}" in import_targets
+    assert all(
+        not target.startswith(("module:let ", "module:let\t", "module:var ", "module:var\t"))
+        for target in import_targets
+    )
+
+
+@pytest.mark.asyncio
+async def test_refresh_replaces_legacy_swift_import_let_var_edges_at_same_commit(
+    tmp_path: Path, monkeypatch, commit_workspace
+) -> None:
+    """The first refresh must rebuild an index from before the fix, and the next one do nothing."""
+    from repobrain_engine.config import reset_settings
+    from repobrain_engine.hub import incremental
+    from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
+    from repobrain_engine.hub.storage import knowledge_root
+
+    path = tmp_path / "AppConfig.swift"
+    path.write_text(
+        "import let Flags.enabled\nimport var Config.timeout\nstruct AppConfig {}\n",
+        encoding="utf-8",
+    )
+    head = commit_workspace(tmp_path)
+
+    def imported_modules() -> list[str]:
+        graph = knowledge_root(tmp_path) / "knowledge_graph.json"
+        edges = json.loads(graph.read_text(encoding="utf-8"))["edges"]
+        return [edge["to"] for edge in edges if edge["type"] == "imports"]
+
+    def legacy_extract_imports(ts_lang: str, node, source_bytes: bytes) -> list[str]:
+        text = source_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="replace").strip()
+        if ts_lang == "swift":
+            return [text.removeprefix("import").strip()]
+        return []
+
+    try:
+        with monkeypatch.context() as old:
+            old.setenv("RB_REFRESH_SCAN_ONLY", "1")
+            reset_settings()
+            old.setattr(incremental, "GROUPING_VERSION", "functional-groups-v8")
+            old.setattr(
+                TreeSitterLanguageAdapter,
+                "_extract_imports",
+                staticmethod(legacy_extract_imports),
+            )
+            assert (await refresh_pipeline(tmp_path)).overall_status == "success"
+            assert imported_modules() == ["module:let Flags.enabled", "module:var Config.timeout"]
+
+        with monkeypatch.context() as cur:
+            cur.setenv("RB_REFRESH_SCAN_ONLY", "1")
+            reset_settings()
+            refreshed = await refresh_pipeline(tmp_path)
+            assert refreshed.head_sha == head and refreshed.mode == "full"
+            assert imported_modules() == ["module:Flags.enabled", "module:Config.timeout"]
             assert (await refresh_pipeline(tmp_path)).mode == "noop"
     finally:
         reset_settings()

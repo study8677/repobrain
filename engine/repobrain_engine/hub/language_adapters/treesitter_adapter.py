@@ -437,7 +437,7 @@ class TreeSitterLanguageAdapter:
             return [normalized] if normalized else []
         if ts_lang == "swift":
             clean = re.sub(
-                r"^import\s+(?:(?:class|struct|enum|protocol|func|typealias)\s+)?",
+                r"^import\s+(?:(?:class|struct|enum|protocol|func|typealias|let|var)\s+)?",
                 "",
                 text,
             ).strip()
