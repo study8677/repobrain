@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -25,6 +26,31 @@ _CONFIG_HINT = (
     "configure .env (see INSTALL.md), or run /repobrain:rb-setup (Claude Code) "
     "or /rb-setup (Codex CLI)"
 )
+
+
+# The report marks every line with one of these.
+_STATUS_MARKS = "✓✗⚠"
+
+
+def _prepare_report_output() -> None:
+    """Let the report finish when stdout or stderr cannot encode its marks.
+
+    Windows gives redirected or piped output the ANSI code page (often cp1252),
+    which has none of them, so the report stopped at its first line. Without an
+    encoding chosen through PYTHONIOENCODING, write UTF-8. With one, keep that
+    encoding and print "?" for the marks it cannot encode.
+    """
+    chosen = os.environ.get("PYTHONIOENCODING", "").partition(":")[0].strip()
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            _STATUS_MARKS.encode(getattr(stream, "encoding", None) or "ascii")
+        except (UnicodeEncodeError, LookupError):
+            if not hasattr(stream, "reconfigure"):
+                continue
+            if chosen:
+                stream.reconfigure(errors="replace")
+            else:
+                stream.reconfigure(encoding="utf-8")
 
 
 def _mcp_log_path() -> Path:
@@ -147,6 +173,7 @@ def doctor_cmd(
     """Check installation, provider configuration and local knowledge."""
     if force and not clean:
         raise typer.BadParameter("--force requires --clean.")
+    _prepare_report_output()
     workspace_path = Path(workspace).expanduser().resolve()
     if not workspace_path.is_dir():
         raise ValueError(f"Workspace is not a directory: {workspace_path}")

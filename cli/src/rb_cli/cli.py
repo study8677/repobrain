@@ -1,7 +1,5 @@
 """Register the six public rb commands and the root version option."""
 
-import sys
-
 import typer
 
 from rb_cli import __version__
@@ -21,27 +19,12 @@ app = typer.Typer(
 )
 
 
-def _use_utf8_output() -> None:
-    """Write UTF-8 when stdout or stderr cannot encode the ✓/✗/⚠ status marks.
-
-    On Windows, redirected or piped output uses the ANSI code page (often cp1252),
-    so ``rb doctor > out.txt`` failed on its first ✓ instead of printing the report.
-    """
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            "✓✗⚠".encode(getattr(stream, "encoding", None) or "ascii")
-        except (UnicodeEncodeError, LookupError):
-            if hasattr(stream, "reconfigure"):
-                stream.reconfigure(encoding="utf-8", errors=stream.errors)
-
-
 @app.callback(invoke_without_command=True)
 def main(
     version: bool = typer.Option(
         False, "--version", "-V", is_eager=True, help="Show the CLI version."
     ),
 ) -> None:
-    _use_utf8_output()
     if version:
         typer.echo(f"rb v{__version__}")
         raise typer.Exit()
