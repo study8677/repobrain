@@ -979,3 +979,24 @@ def test_an_explicitly_empty_runner_does_not_report_the_user_default(
     assert result.exit_code == 1
     assert "✓ user config: RB_HOST_RUNNER=codex" not in result.output
     assert "codex host runner" not in result.output
+
+
+def test_doctor_prints_status_marks_when_output_cannot_encode_them(tmp_path):
+    """Redirected output on Windows uses the ANSI code page, which has no ✓ or ⚠."""
+    import os
+    import sys
+
+    env = {**os.environ, "PYTHONIOENCODING": "cp1252"}
+    result = subprocess.run(
+        [sys.executable, "-m", "rb_cli.cli", "doctor", "--workspace", str(tmp_path)],
+        capture_output=True,
+        env=env,
+        timeout=120,
+        check=False,
+    )
+
+    stdout = result.stdout.decode("utf-8")
+    stderr = result.stderr.decode("utf-8", errors="replace")
+    assert "charmap" not in stderr and "codec can't encode" not in stderr, stderr
+    assert "✓ Engine install:" in stdout
+    assert "⚠ Knowledge base health:" in stdout
