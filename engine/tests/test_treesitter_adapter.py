@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
 from repobrain_engine.hub.knowledge_graph import build_knowledge_graph
 from repobrain_engine.hub.language_adapters import get_language_adapter
 from repobrain_engine.hub.language_adapters.treesitter_adapter import (
@@ -88,6 +89,31 @@ def test_rust_adapter_extracts_symbols_imports_entrypoints_and_graph_edges(tmp_p
                 "crate::flags",
                 "crate::flags::hiargs",
                 "crate::flags::hiargs::HiArgs",
+            ],
+        ),
+        (
+            "use crate::flags::{hiargs::{HiArgs/* alias */as Args, /* // keeps neighbor */ LowArgs}, defs::Flag};",
+            [
+                "crate::flags",
+                "crate::flags::hiargs",
+                "crate::flags::hiargs::HiArgs",
+                "crate::flags::hiargs::LowArgs",
+                "crate::flags::defs::Flag",
+            ],
+        ),
+        (
+            (
+                "use crate::flags::{\n"
+                "    // /* line comment mentioning block opener\n"
+                "    hiargs::HiArgs,\n"
+                "    /* // block comment mentioning line comment */\n"
+                "    defs::Flag,\n"
+                "};"
+            ),
+            [
+                "crate::flags",
+                "crate::flags::hiargs::HiArgs",
+                "crate::flags::defs::Flag",
             ],
         ),
     ],
@@ -499,6 +525,126 @@ async def test_refresh_adds_spaced_c_include_edge_at_same_commit(
         refreshed = await refresh_pipeline(tmp_path)
         assert refreshed.head_sha == head and refreshed.mode == "full"
         assert imported_modules() == ["module:demo.h"]
+        assert (await refresh_pipeline(tmp_path)).mode == "noop"
+    finally:
+        reset_settings()
+
+
+def test_rust_use_tree_comments_preserve_neighbors_and_aliases(tmp_path: Path) -> None:
+    from repobrain_engine.hub.module_grouping import (
+        build_file_dependency_graph,
+        load_module_files,
+    )
+
+    (tmp_path / "src" / "flags").mkdir(parents=True)
+    (tmp_path / "src" / "flags" / "hiargs.rs").write_text(
+        "pub struct HiArgs;\npub struct LowArgs;\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "flags" / "defs.rs").write_text(
+        "pub struct Flag;\n",
+        encoding="utf-8",
+    )
+    main_rs = tmp_path / "src" / "main.rs"
+    main_rs.write_text(
+        "use crate::flags::{\n"
+        "    // /* line comment mentioning block opener\n"
+        "    hiargs::{HiArgs/* alias */as Args, /* // keeps neighbor */ LowArgs},\n"
+        "    defs::Flag,\n"
+        "};\n"
+        "fn main() {}\n",
+        encoding="utf-8",
+    )
+
+    sem = analyze_source_file(tmp_path, main_rs)
+    expected_imports = [
+        "crate::flags",
+        "crate",
+        "crate::flags::hiargs",
+        "flags",
+        "crate::flags::hiargs::HiArgs",
+        "flags::hiargs",
+        "crate::flags::hiargs::LowArgs",
+        "crate::flags::defs::Flag",
+        "crate::flags::defs",
+        "flags::defs",
+    ]
+    assert sem.imports == expected_imports
+
+    files = load_module_files(tmp_path / "src", tmp_path)
+    dep_graph = build_file_dependency_graph(files, tmp_path)
+    assert dep_graph["src/main.rs"] == {
+        "src/flags/hiargs.rs",
+        "src/flags/defs.rs",
+    }
+
+    graph = build_knowledge_graph(tmp_path, full_scan(tmp_path))
+    import_targets = [e["to"] for e in graph["edges"] if e["type"] == "imports"]
+    assert import_targets == [f"module:{name}" for name in expected_imports]
+
+
+@pytest.mark.asyncio
+async def test_refresh_restores_nested_rust_use_tree_edges_at_same_commit(
+    tmp_path: Path, monkeypatch, commit_workspace
+) -> None:
+    """The first refresh must rebuild an index from before the fix, and the next one do nothing."""
+    from repobrain_engine.config import reset_settings
+    from repobrain_engine.hub import incremental
+    from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
+    from repobrain_engine.hub.storage import knowledge_root
+
+    (tmp_path / "src" / "flags").mkdir(parents=True)
+    (tmp_path / "src" / "flags" / "hiargs.rs").write_text(
+        "pub struct HiArgs;\npub struct LowArgs;\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "flags" / "defs.rs").write_text(
+        "pub struct Flag;\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "main.rs").write_text(
+        "use crate::flags::{hiargs::{HiArgs/* alias */as Args, /* // stay */ LowArgs}, defs::Flag};\n"
+        "fn main() {}\n",
+        encoding="utf-8",
+    )
+    head = commit_workspace(tmp_path)
+
+    def imported_modules() -> list[str]:
+        graph = knowledge_root(tmp_path) / "knowledge_graph.json"
+        edges = json.loads(graph.read_text(encoding="utf-8"))["edges"]
+        return [edge["to"] for edge in edges if edge["type"] == "imports"]
+
+    monkeypatch.setenv("RB_REFRESH_SCAN_ONLY", "1")
+    reset_settings()
+    try:
+        with monkeypatch.context() as old:
+            old.setattr(incremental, "GROUPING_VERSION", "functional-groups-v9")
+            old.setattr(
+                TreeSitterLanguageAdapter,
+                "_extract_imports",
+                staticmethod(lambda *_: ["crate::flags::{hiargs::{HiArgs"]),
+            )
+            assert (await refresh_pipeline(tmp_path)).overall_status == "success"
+            assert imported_modules() == [
+                "module:crate::flags::{hiargs::{HiArgs",
+                "module:crate::flags::{hiargs",
+                "module:flags::{hiargs",
+            ]
+
+        refreshed = await refresh_pipeline(tmp_path)
+        assert refreshed.head_sha == head and refreshed.mode == "full"
+        assert imported_modules() == [
+            "module:crate::flags",
+            "module:crate",
+            "module:crate::flags::hiargs",
+            "module:flags",
+            "module:crate::flags::hiargs::HiArgs",
+            "module:flags::hiargs",
+            "module:crate::flags::hiargs::LowArgs",
+            "module:crate::flags::defs::Flag",
+            "module:crate::flags::defs",
+            "module:flags::defs",
+        ]
         assert (await refresh_pipeline(tmp_path)).mode == "noop"
     finally:
         reset_settings()

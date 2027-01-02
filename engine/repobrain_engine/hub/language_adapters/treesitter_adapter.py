@@ -421,10 +421,40 @@ class TreeSitterLanguageAdapter:
         parts.append(text[start:])
         return parts
 
+    @staticmethod
+    def _strip_rust_comments(expr: str) -> str:
+        """Remove Rust line and block comments while preserving token boundaries."""
+        if "/" not in expr:
+            return expr
+        out: list[str] = []
+        i = 0
+        n = len(expr)
+        while i < n:
+            if expr.startswith("//", i):
+                newline = expr.find("\n", i + 2)
+                i = n if newline == -1 else newline
+                out.append(" ")
+            elif expr.startswith("/*", i):
+                depth = 1
+                i += 2
+                while i < n and depth > 0:
+                    if expr.startswith("/*", i):
+                        depth += 1
+                        i += 2
+                    elif expr.startswith("*/", i):
+                        depth -= 1
+                        i += 2
+                    else:
+                        i += 1
+                out.append(" ")
+            else:
+                out.append(expr[i])
+                i += 1
+        return "".join(out)
+
     @classmethod
     def _expand_rust_use_tree(cls, expr: str, prefix: str = "") -> list[str]:
-        cleaned = re.sub(r"//[^\n]*", "", expr)
-        cleaned = re.sub(r"/\*.*?\*/", "", cleaned, flags=re.DOTALL).strip()
+        cleaned = cls._strip_rust_comments(expr).strip()
         if not cleaned:
             return []
 
