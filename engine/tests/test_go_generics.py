@@ -1,9 +1,15 @@
 """Regression coverage for generic Go types, functions and receivers."""
 
+import json
+import re
 from pathlib import Path
 
 import pytest
+from repobrain_engine.hub import _semantic_cache, incremental
+from repobrain_engine.hub.language_adapters import go_declarations
+from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
 from repobrain_engine.hub.semantic_index import analyze_source_file
+from repobrain_engine.hub.storage import knowledge_root
 
 
 def test_go_adapter_extracts_generic_declarations(tmp_path: Path) -> None:
@@ -133,3 +139,36 @@ def test_go_adapter_reads_a_tab_after_the_declaration_keyword(tmp_path: Path) ->
         identity(symbol) for symbol in symbols[1]
     ]
     assert symbols[1][2].signature == "func\tNew() *Plain {"
+
+
+@pytest.mark.asyncio
+async def test_old_generation_restores_tabbed_declarations_at_same_head(
+    tmp_path: Path, monkeypatch, commit_workspace
+) -> None:
+    """The first refresh must rebuild an index from before the fix, and the next one do nothing."""
+    (tmp_path / "cache.go").write_text(
+        "package cache\n\nfunc\tNew() int {\n\treturn 1\n}\n", encoding="utf-8"
+    )
+    head = commit_workspace(tmp_path)
+    monkeypatch.setenv("RB_REFRESH_SCAN_ONLY", "1")
+
+    def symbols() -> set[str]:
+        graph = json.loads(
+            (knowledge_root(tmp_path) / "knowledge_graph.json").read_text(encoding="utf-8")
+        )
+        return {node["label"] for node in graph["nodes"] if node["id"].startswith("symbol:")}
+
+    with monkeypatch.context() as old:
+        cache_version = _semantic_cache.SEMANTIC_VERSION.partition(":")[2]
+        old.setattr(_semantic_cache, "SEMANTIC_VERSION", f"4:{cache_version}")
+        old.setattr(incremental, "GROUPING_VERSION", "functional-groups-v6")
+        old.setattr(
+            go_declarations, "_DECLARATION_START_RE", re.compile(r"\s*(?P<keyword>func|type) ")
+        )
+        await refresh_pipeline(tmp_path)
+        assert "New" not in symbols()
+
+    rebuilt = await refresh_pipeline(tmp_path)
+    assert (rebuilt.overall_status, rebuilt.mode, rebuilt.head_sha) == ("success", "full", head)
+    assert "New" in symbols()
+    assert (await refresh_pipeline(tmp_path)).mode == "noop"
