@@ -437,8 +437,10 @@ class TreeSitterLanguageAdapter:
             normalized = clean.replace("\\", ".").strip(".")
             return [normalized] if normalized else []
         if ts_lang == "swift":
+            # The kind keyword is only a modifier when followed by whitespace, so
+            # modules such as `letKit` / `varTools` keep their leading keyword.
             clean = re.sub(
-                r"^import\s+(?:(?:class|struct|enum|protocol|func|typealias)\s+)?",
+                r"^import\s+(?:(?:class|struct|enum|protocol|func|typealias|let|var)\s+)?",
                 "",
                 text,
             ).strip()
