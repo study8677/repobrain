@@ -223,3 +223,54 @@ def test_php_namespace_matches_use_imports_in_dependency_graph(tmp_path: Path) -
         e["type"] == "imports" and e["to"] == "module:App.Services.OrderService"
         for e in graph["edges"]
     )
+
+
+@pytest.mark.parametrize(
+    ("statement", "expected"),
+    [
+        ("using MyLib.Tools;", ["MyLib.Tools"]),
+        ("global using MyLib.Tools;", ["MyLib.Tools"]),
+        ("global using static MyLib.Tools;", ["MyLib.Tools"]),
+        ("global using Alias = MyLib.Tools;", ["MyLib.Tools"]),
+        ("using Alias = MyLib.Tools;", ["MyLib.Tools"]),
+        ("using Globalization.Tools;", ["Globalization.Tools"]),
+        ("global\tusing MyLib.Tools;", ["MyLib.Tools"]),
+    ],
+)
+def test_csharp_import_extraction_normalizes_global_using(statement, expected):
+    raw = statement.encode("utf-8")
+    node = SimpleNamespace(start_byte=0, end_byte=len(raw))
+    assert TreeSitterLanguageAdapter._extract_imports("csharp", node, raw) == expected
+
+
+def test_csharp_global_using_source_and_index_regression(tmp_path: Path) -> None:
+    src = (
+        "global using MyLib.Tools;\n"
+        "global using static MyLib.Helpers;\n"
+        "global using Alias = MyLib.Models;\n"
+        "using Globalization.Tools;\n"
+        "namespace Demo {\n"
+        "    public class App {}\n"
+        "}\n"
+    )
+    path = tmp_path / "src" / "GlobalUsings.cs"
+    path.parent.mkdir(parents=True)
+    path.write_text(src, encoding="utf-8")
+
+    sem = analyze_source_file(tmp_path, path)
+    assert sem.language == "C#"
+    assert sem.imports == [
+        "MyLib.Tools",
+        "MyLib.Helpers",
+        "MyLib.Models",
+        "Globalization.Tools",
+    ]
+    assert path.read_text(encoding="utf-8") == src
+
+    graph = build_knowledge_graph(tmp_path, full_scan(tmp_path))
+    import_targets = {e["to"] for e in graph["edges"] if e["type"] == "imports"}
+    assert "module:MyLib.Tools" in import_targets
+    assert "module:MyLib.Helpers" in import_targets
+    assert "module:MyLib.Models" in import_targets
+    assert "module:Globalization.Tools" in import_targets
+    assert all("global " not in target.lower() for target in import_targets)
