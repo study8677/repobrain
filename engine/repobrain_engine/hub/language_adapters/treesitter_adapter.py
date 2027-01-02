@@ -421,7 +421,15 @@ class TreeSitterLanguageAdapter:
                 return [prefix, *(f"{prefix}::{it}" for it in items if it and it != "self")]
             clean = body.split(" as ")[0].strip()
             return [clean] if clean else []
-        if ts_lang in {"java", "kotlin"}:
+        if ts_lang == "kotlin":
+            # Split at the parsed alias, not at whitespace inside a backtick identifier.
+            for child in node.children:
+                if child.type in {"import_alias", "as"}:
+                    text = source_bytes[node.start_byte : child.start_byte].decode("utf-8")
+                    break
+            clean = re.sub(r"^import\s+", "", text).rstrip(";").strip()
+            return [clean] if clean else []
+        if ts_lang == "java":
             clean = re.sub(r"^import\s+(?:static\s+)?", "", text).rstrip(";").strip()
             clean = clean.split(" as ")[0].strip()
             return [clean] if clean else []
