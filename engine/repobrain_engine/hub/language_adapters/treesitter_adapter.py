@@ -239,7 +239,7 @@ class TreeSitterLanguageAdapter:
 
         # --- Package / namespace declarations ---
         if ntype in {"package_declaration", "package_header", "namespace_declaration", "namespace_definition"}:
-            pkg = self._extract_package_name(node, source_bytes)
+            pkg = self._extract_package_name(node, source_bytes, ts_lang=ts_lang)
             if pkg and package_box[0] is None:
                 package_box[0] = pkg
 
@@ -398,9 +398,18 @@ class TreeSitterLanguageAdapter:
         return None
 
     @staticmethod
-    def _extract_package_name(node: Any, source_bytes: bytes) -> str | None:
-        text = _first_line(node, source_bytes)
-        match = re.match(r"^(?:package|namespace)\s+([A-Za-z0-9_.:\\]+)", text)
+    def _extract_package_name(
+        node: Any, source_bytes: bytes, *, ts_lang: str = ""
+    ) -> str | None:
+        # PHP namespace keywords are case-insensitive and the declared name may
+        # start on the line after the keyword, so PHP reads the whole node.
+        php = ts_lang == "php"
+        text = _node_text(node, source_bytes).strip() if php else _first_line(node, source_bytes)
+        match = re.match(
+            r"^(?:package|namespace)\s+([A-Za-z0-9_.:\\]+)",
+            text,
+            re.IGNORECASE if php else 0,
+        )
         if not match:
             return None
         return match.group(1).rstrip(";{").strip()
