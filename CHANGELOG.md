@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Keep letters outside ASCII in `rb context` task words. A task such as
+  "grüße" or "проверить заказ" failed with "Task text produced no searchable
+  terms", and words such as "sesión" were cut to "sesi". Letters of any script
+  now form words; CJK terms are split as before.
 - Keep the full pytest node ID in captured failures when a parameter contains
   ` - `, such as `test_title[Budget - Q1]`. Such failures used to be cut at the
   separator and merged into one. When two modules have a test of the same name,
