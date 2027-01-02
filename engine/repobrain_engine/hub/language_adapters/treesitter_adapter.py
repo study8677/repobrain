@@ -432,7 +432,8 @@ class TreeSitterLanguageAdapter:
             return [clean] if clean else []
         if ts_lang == "php":
             clean = re.sub(r"^use\s+(?:function\s+|const\s+)?", "", text).rstrip(";").strip()
-            clean = clean.split(" as ")[0].strip()
+            # PHP's alias operator accepts any whitespace and any keyword case.
+            clean = re.split(r"\s+as\s+", clean, maxsplit=1, flags=re.IGNORECASE)[0].strip()
             return [clean.replace("\\", ".")] if clean else []
         if ts_lang == "swift":
             clean = re.sub(

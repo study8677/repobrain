@@ -150,6 +150,29 @@ def test_swift_import_extraction_requires_whitespace_after_kind(statement, expec
 
 
 @pytest.mark.parametrize(
+    "declaration",
+    [
+        "use Vendor\\Pkg\\Thing as Alias;",
+        "use Vendor\\Pkg\\Thing\tas\tAlias;",
+        "use Vendor\\Pkg\\Thing AS Alias;",
+        "use Vendor\\Pkg\\Thing;",
+    ],
+)
+def test_php_import_extraction_strips_alias_variants(tmp_path: Path, declaration: str) -> None:
+    path = tmp_path / "src" / "Consumer.php"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    source = f"<?php\nnamespace App\\Web;\n{declaration}\nclass Consumer {{}}\n"
+    path.write_text(source, encoding="utf-8")
+
+    sem = analyze_source_file(tmp_path, path)
+    assert sem.adapter_name == "tree-sitter"
+    assert sem.language == "PHP"
+    assert sem.imports == ["Vendor.Pkg.Thing"]
+    assert sem.parse_error is None
+    assert path.read_text(encoding="utf-8") == source
+
+
+@pytest.mark.parametrize(
     ("rel_path", "expected"),
     [
         ("src/UserTest.java", True),
