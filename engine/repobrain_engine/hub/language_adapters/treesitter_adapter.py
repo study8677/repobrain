@@ -406,6 +406,77 @@ class TreeSitterLanguageAdapter:
         return match.group(1).rstrip(";{").strip()
 
     @staticmethod
+    def _split_top_level_commas(text: str) -> list[str]:
+        parts: list[str] = []
+        depth = 0
+        start = 0
+        for idx, ch in enumerate(text):
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                parts.append(text[start:idx])
+                start = idx + 1
+        parts.append(text[start:])
+        return parts
+
+    @classmethod
+    def _expand_rust_use_tree(cls, expr: str, prefix: str = "") -> list[str]:
+        cleaned = re.sub(r"//[^\n]*", "", expr)
+        cleaned = re.sub(r"/\*.*?\*/", "", cleaned, flags=re.DOTALL).strip()
+        if not cleaned:
+            return []
+
+        if "{" not in cleaned and "}" not in cleaned:
+            leaf = re.split(r"\s+as\s+", cleaned, maxsplit=1)[0].strip()
+            leaf = re.sub(r"\s*::\s*", "::", leaf)
+            if not leaf:
+                return []
+            if leaf == "self":
+                return [prefix] if prefix else []
+            return [f"{prefix}::{leaf}"] if prefix else [leaf]
+
+        open_idx = cleaned.find("{")
+        if open_idx == -1 or not cleaned.endswith("}"):
+            fallback = re.split(r"\s+as\s+", cleaned, maxsplit=1)[0].strip()
+            return [fallback] if fallback else []
+
+        # Verify that the opening brace matches the trailing closing brace.
+        depth = 0
+        for idx in range(open_idx, len(cleaned)):
+            ch = cleaned[idx]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0 and idx != len(cleaned) - 1:
+                    fallback = re.split(r"\s+as\s+", cleaned, maxsplit=1)[0].strip()
+                    return [fallback] if fallback else []
+        if depth != 0:
+            fallback = re.split(r"\s+as\s+", cleaned, maxsplit=1)[0].strip()
+            return [fallback] if fallback else []
+
+        head = re.sub(r"\s*::\s*", "::", cleaned[:open_idx].strip())
+        if head.endswith("::"):
+            head = head[:-2].strip()
+        inner = cleaned[open_idx + 1 : -1]
+
+        if prefix and head:
+            next_prefix = f"{prefix}::{head}"
+        else:
+            next_prefix = head or prefix
+
+        results: list[str] = []
+        if next_prefix:
+            results.append(next_prefix)
+        for item in cls._split_top_level_commas(inner):
+            for expanded in cls._expand_rust_use_tree(item, next_prefix):
+                if expanded not in results:
+                    results.append(expanded)
+        return results
+
+    @staticmethod
     def _extract_imports(ts_lang: str, node: Any, source_bytes: bytes) -> list[str]:
         text = _node_text(node, source_bytes).strip()
         if ts_lang in {"c", "cpp"}:
@@ -414,14 +485,7 @@ class TreeSitterLanguageAdapter:
             return [match.group(1)] if match else []
         if ts_lang == "rust":
             body = re.sub(r"^(?:pub(?:\([^)]*\))?\s+)?use\s+", "", text).rstrip(";").strip()
-            # Expand grouped `use a::b::{c, d};` to `a::b::c`, `a::b::d` plus base `a::b`.
-            brace = re.match(r"^([A-Za-z0-9_:]+)::\{([^}]+)\}$", body)
-            if brace:
-                prefix = brace.group(1)
-                items = [part.strip().split(" as ")[0].strip() for part in brace.group(2).split(",")]
-                return [prefix, *(f"{prefix}::{it}" for it in items if it and it != "self")]
-            clean = body.split(" as ")[0].strip()
-            return [clean] if clean else []
+            return TreeSitterLanguageAdapter._expand_rust_use_tree(body)
         if ts_lang in {"java", "kotlin"}:
             clean = re.sub(r"^import\s+(?:static\s+)?", "", text).rstrip(";").strip()
             clean = clean.split(" as ")[0].strip()

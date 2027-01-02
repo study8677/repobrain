@@ -52,6 +52,93 @@ def test_rust_adapter_extracts_symbols_imports_entrypoints_and_graph_edges(tmp_p
     assert any(e["type"] == "defines" and "Matcher" in e["to"] for e in graph["edges"])
 
 
+@pytest.mark.parametrize(
+    ("statement", "expected"),
+    [
+        (
+            "use crate::flags::{hiargs::{HiArgs, LowArgs}, defs::Flag};",
+            [
+                "crate::flags",
+                "crate::flags::hiargs",
+                "crate::flags::hiargs::HiArgs",
+                "crate::flags::hiargs::LowArgs",
+                "crate::flags::defs::Flag",
+            ],
+        ),
+        (
+            "use crate::flags::{hiargs::{HiArgs as Args, LowArgs}, defs::Flag};",
+            [
+                "crate::flags",
+                "crate::flags::hiargs",
+                "crate::flags::hiargs::HiArgs",
+                "crate::flags::hiargs::LowArgs",
+                "crate::flags::defs::Flag",
+            ],
+        ),
+        (
+            "use {crate::flags::hiargs::HiArgs, crate::config::Settings};",
+            [
+                "crate::flags::hiargs::HiArgs",
+                "crate::config::Settings",
+            ],
+        ),
+        (
+            "use crate::flags::{self, hiargs::{self, HiArgs}};",
+            [
+                "crate::flags",
+                "crate::flags::hiargs",
+                "crate::flags::hiargs::HiArgs",
+            ],
+        ),
+    ],
+)
+def test_rust_extract_imports_expands_nested_and_root_use_trees(
+    statement: str, expected: list[str]
+) -> None:
+    raw = statement.encode("utf-8")
+    node = SimpleNamespace(start_byte=0, end_byte=len(raw))
+    assert TreeSitterLanguageAdapter._extract_imports("rust", node, raw) == expected
+
+
+def test_rust_nested_use_trees_link_dependency_graph_edges(tmp_path: Path) -> None:
+    from repobrain_engine.hub.module_grouping import (
+        build_file_dependency_graph,
+        load_module_files,
+    )
+
+    (tmp_path / "src" / "flags").mkdir(parents=True)
+    (tmp_path / "src" / "flags" / "hiargs.rs").write_text(
+        "pub struct HiArgs;\npub struct LowArgs;\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "flags" / "defs.rs").write_text(
+        "pub struct Flag;\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src" / "main.rs").write_text(
+        "use crate::flags::{hiargs::{HiArgs as Args, LowArgs}, defs::Flag};\n"
+        "fn main() {}\n",
+        encoding="utf-8",
+    )
+
+    files = load_module_files(tmp_path / "src", tmp_path)
+    dep_graph = build_file_dependency_graph(files, tmp_path)
+    assert dep_graph["src/main.rs"] == {
+        "src/flags/hiargs.rs",
+        "src/flags/defs.rs",
+    }
+
+    graph = build_knowledge_graph(tmp_path, full_scan(tmp_path))
+    assert any(
+        e["type"] == "imports" and e["to"] == "module:crate::flags::hiargs::HiArgs"
+        for e in graph["edges"]
+    )
+    assert any(
+        e["type"] == "imports" and e["to"] == "module:crate::flags::defs::Flag"
+        for e in graph["edges"]
+    )
+
+
 def test_java_cpp_csharp_ruby_kotlin_extract_symbols_and_imports(tmp_path: Path) -> None:
     samples = {
         "src/App.java": (
