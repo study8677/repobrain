@@ -289,9 +289,14 @@ python3 -m pip install --user ./engine ./cli
 For a new installation, both `pipx install` and `pip install --user` from the
 unpinned Git URLs in [AI_INSTALL.md](AI_INSTALL.md) use the default branch.
 
-Check the installed engine with `rb-mcp --version`. Upgrading does not rewrite
-the project `.env` or the process environment. If you use OpenAI directly and
-either location explicitly sets `OPENAI_MODEL=gpt-4o-mini`, replace it with
+Check the installed engine with `rb-mcp --version` and the CLI with `rb --version`.
+The upgrade from `v0.4.0` also moves the CLI from 2.x to 3.0. See the
+[command migration table](cli/README.md#upgrading-from-cli-2x) for renamed and
+retired commands.
+
+Upgrading does not rewrite the project `.env` or the process environment. If
+you use OpenAI directly and either location explicitly sets
+`OPENAI_MODEL=gpt-4o-mini`, replace it with
 `OPENAI_MODEL=gpt-6-luna`, or remove it to use the new default. If both
 locations set the variable, the process environment takes precedence.
 Also check any official OpenAI entries in `RB_LLM_FALLBACKS` that explicitly
