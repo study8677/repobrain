@@ -52,6 +52,27 @@ def test_rust_adapter_extracts_symbols_imports_entrypoints_and_graph_edges(tmp_p
     assert any(e["type"] == "defines" and "Matcher" in e["to"] for e in graph["edges"])
 
 
+@pytest.mark.parametrize("suffix", [".c", ".cpp"])
+@pytest.mark.parametrize("gap", ["", " ", "\t"])
+def test_c_family_include_paths_in_source_and_graph(tmp_path: Path, suffix: str, gap: str) -> None:
+    path = tmp_path / f"main{suffix}"
+    path.write_text(
+        f'#{gap}include "demo.h"\n'
+        f"#{gap}include <vector>\n"
+        f'#{gap}include "../shared/config.h"\n'
+        '// #include "comment.h"\n'
+        '#define HEADER "macro.h"\n'
+        '#include HEADER // #include "ignored.h"\n',
+        encoding="utf-8",
+    )
+    expected = ["demo.h", "vector", "../shared/config.h"]
+    assert analyze_source_file(tmp_path, path).imports == expected
+
+    graph = build_knowledge_graph(tmp_path, full_scan(tmp_path))
+    targets = {edge["to"] for edge in graph["edges"] if edge["type"] == "imports"}
+    assert targets == {f"module:{header}" for header in expected}
+
+
 def test_java_cpp_csharp_ruby_kotlin_extract_symbols_and_imports(tmp_path: Path) -> None:
     samples = {
         "src/App.java": (

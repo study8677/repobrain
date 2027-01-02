@@ -407,10 +407,13 @@ class TreeSitterLanguageAdapter:
 
     @staticmethod
     def _extract_imports(ts_lang: str, node: Any, source_bytes: bytes) -> list[str]:
-        text = _node_text(node, source_bytes).strip()
         if ts_lang in {"c", "cpp"}:
-            match = re.search(r'#include\s*[<"]([^>"]+)[>"]', text)
-            return [match.group(1)] if match else []
+            path = node.child_by_field_name("path")
+            if path is None or path.type not in {"string_literal", "system_lib_string"} or path.has_error:
+                return []
+            header = _node_text(path, source_bytes)[1:-1]
+            return [header] if header else []
+        text = _node_text(node, source_bytes).strip()
         if ts_lang == "rust":
             body = re.sub(r"^(?:pub(?:\([^)]*\))?\s+)?use\s+", "", text).rstrip(";").strip()
             # Expand grouped `use a::b::{c, d};` to `a::b::c`, `a::b::d` plus base `a::b`.
