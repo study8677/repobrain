@@ -21,7 +21,8 @@ if TYPE_CHECKING:
 # 2: JS/TS entry-point guards are matched on identifier boundaries, which changes
 #    the recorded `is_entrypoint` flags and `entrypoints` of unchanged files.
 # 3: JS/TS declarations inside comments and template text are excluded.
-_SEMANTIC_SCHEMA_VERSION = 3
+# 4: Go generic declarations and receiver names are included in symbol metadata.
+_SEMANTIC_SCHEMA_VERSION = 4
 SEMANTIC_VERSION = f"{_SEMANTIC_SCHEMA_VERSION}:{__version__}:{sys.version}"
 _FILENAME = "semantic_cache.json"
 

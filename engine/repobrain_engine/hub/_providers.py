@@ -101,8 +101,9 @@ def get_provider_chain(settings: Settings) -> list[ProviderConfig]:
     The primary comes from the ``OPENAI_*`` settings.  Fallbacks are parsed
     from the ``RB_LLM_FALLBACKS`` env var — a JSON array of objects with
     optional ``base_url`` / ``api_key`` / ``model`` / ``label`` keys; a
-    missing ``api_key`` or ``model`` inherits the primary's value, except
-    that a custom endpoint does not inherit OpenAI's new default. A
+    missing ``api_key`` inherits the primary key. Omitted models use the
+    fallback endpoint's default unless the primary model was pinned.
+    Custom endpoints still require an explicit opt-in to Luna. A
     malformed value degrades to the primary alone and never breaks the
     default path.
     """
@@ -139,6 +140,13 @@ def get_provider_chain(settings: Settings) -> list[ProviderConfig]:
             and primary.model.removeprefix("openai/") == OPENAI_DEFAULT_MODEL
         ):
             inherited_model = COMPATIBLE_DEFAULT_MODEL
+        elif (
+            not is_openai_endpoint(primary.base_url)
+            and is_openai_endpoint(base_url)
+            and primary.model == COMPATIBLE_DEFAULT_MODEL
+            and "OPENAI_MODEL" not in settings.model_fields_set
+        ):
+            inherited_model = OPENAI_DEFAULT_MODEL
         model = str(entry.get("model") or inherited_model).strip()
         if not model:
             logger.warning("Skipping RB_LLM_FALLBACKS entry #%d: empty model", idx)

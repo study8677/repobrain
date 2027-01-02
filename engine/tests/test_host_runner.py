@@ -597,6 +597,12 @@ async def test_host_runner_model_rejects_handoffs(tmp_path: Path) -> None:
         )
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_host_runner_model_does_not_report_dispatch(tmp_path: Path, stream: bool) -> None:
+    model = HostRunnerModel(runner="codex", workspace=tmp_path)
+    assert model._reports_dispatch(stream=stream) is False
+
+
 def test_host_runner_model_rejects_streaming(tmp_path: Path) -> None:
     model = HostRunnerModel(runner="codex", workspace=tmp_path)
     with pytest.raises(HostRunnerError, match="does not support streaming"):

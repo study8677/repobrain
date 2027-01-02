@@ -20,7 +20,8 @@ from ._utils import redact_secrets, run_git
 from .storage import active_generation_root, atomic_write_json
 
 SNAPSHOT_SCHEMA_VERSION = 1
-GROUPING_VERSION = "functional-groups-v5"
+# Rebuild cached dependency edges for normalized PHP imports and Go generics.
+GROUPING_VERSION = "functional-groups-v6"
 
 
 class IncrementalRefreshError(RuntimeError):

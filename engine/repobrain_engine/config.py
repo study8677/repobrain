@@ -1,3 +1,5 @@
+"""Application settings and request-scoped configuration."""
+
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -296,6 +298,9 @@ class Settings(BaseSettings):
             self.OPENAI_MODEL = (
                 OPENAI_DEFAULT_MODEL if is_openai_endpoint(self.OPENAI_BASE_URL) else COMPATIBLE_DEFAULT_MODEL
             )
+            # Assignment marks the field as set. Keep endpoint defaults distinct
+            # from an explicit model pin when resolving fallback providers.
+            self.model_fields_set.discard("OPENAI_MODEL")
         _apply_user_env_defaults(self)
 
     @property
