@@ -409,7 +409,8 @@ class TreeSitterLanguageAdapter:
     def _extract_imports(ts_lang: str, node: Any, source_bytes: bytes) -> list[str]:
         text = _node_text(node, source_bytes).strip()
         if ts_lang in {"c", "cpp"}:
-            match = re.search(r'#include\s*[<"]([^>"]+)[>"]', text)
+            # Match from the start: the node text can end in a comment naming another include.
+            match = re.match(r'#[ \t]*include\s*[<"]([^>"]+)[>"]', text)
             return [match.group(1)] if match else []
         if ts_lang == "rust":
             body = re.sub(r"^(?:pub(?:\([^)]*\))?\s+)?use\s+", "", text).rstrip(";").strip()
