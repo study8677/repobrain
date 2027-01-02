@@ -166,3 +166,60 @@ def test_swift_import_extraction_requires_whitespace_after_kind(statement, expec
 def test_is_test_file_recognizes_plural_tests_suffixes(tmp_path, rel_path, expected):
     result = analyze_source_file(tmp_path, tmp_path / rel_path, rel_path=rel_path, content="")
     assert result.is_test_file is expected
+
+
+def test_php_namespace_matches_use_imports_in_dependency_graph(tmp_path: Path) -> None:
+    from repobrain_engine.hub.module_grouping import (
+        build_file_dependency_graph,
+        load_module_files,
+    )
+
+    (tmp_path / "src" / "Services").mkdir(parents=True)
+    (tmp_path / "src" / "Controllers").mkdir(parents=True)
+    service = tmp_path / "src" / "Services" / "OrderService.php"
+    helper = tmp_path / "src" / "Services" / "PriceHelper.php"
+    controller = tmp_path / "src" / "Controllers" / "OrderController.php"
+
+    service.write_text(
+        "<?php\nnamespace App\\Services;\n\nclass OrderService {\n    public function create(): void {}\n}\n",
+        encoding="utf-8",
+    )
+    helper.write_text(
+        "<?php\nnamespace App\\Services;\n\nclass PriceHelper {\n    public function total(): int { return 0; }\n}\n",
+        encoding="utf-8",
+    )
+    controller.write_text(
+        "<?php\nnamespace App\\Controllers;\n\n"
+        "use App\\Services\\OrderService;\n"
+        "use \\App\\Services\\PriceHelper as Helper;\n\n"
+        "class OrderController {\n    public function store(): void {}\n}\n",
+        encoding="utf-8",
+    )
+
+    sem_service = analyze_source_file(tmp_path, service)
+    sem_controller = analyze_source_file(tmp_path, controller)
+
+    assert sem_service.package_identity == "App.Services"
+    assert "App.Services" in sem_service.provided_modules
+    assert "App.Services.OrderService" in sem_service.provided_modules
+    assert sem_controller.imports == [
+        "App.Services.OrderService",
+        "App.Services.PriceHelper",
+    ]
+
+    files = load_module_files(tmp_path / "src", tmp_path)
+    dep_graph = build_file_dependency_graph(files, tmp_path)
+    assert dep_graph["src/Controllers/OrderController.php"] == {
+        "src/Services/OrderService.php",
+        "src/Services/PriceHelper.php",
+    }
+
+    graph = build_knowledge_graph(tmp_path, full_scan(tmp_path))
+    assert any(
+        e["type"] == "declares_package" and e["to"] == "module:App.Services"
+        for e in graph["edges"]
+    )
+    assert any(
+        e["type"] == "imports" and e["to"] == "module:App.Services.OrderService"
+        for e in graph["edges"]
+    )
