@@ -60,12 +60,14 @@ def test_c_family_include_paths_in_source_and_graph(tmp_path: Path, suffix: str,
         f'#{gap}include "demo.h"\n'
         f"#{gap}include <vector>\n"
         f'#{gap}include "../shared/config.h"\n'
+        '#include /* was #include "old.h" */ "current.h"\n'
+        '#include \\\n    <string.h>\n'
         '// #include "comment.h"\n'
         '#define HEADER "macro.h"\n'
         '#include HEADER // #include "ignored.h"\n',
         encoding="utf-8",
     )
-    expected = ["demo.h", "vector", "../shared/config.h"]
+    expected = ["demo.h", "vector", "../shared/config.h", "current.h", "string.h"]
     assert analyze_source_file(tmp_path, path).imports == expected
 
     graph = build_knowledge_graph(tmp_path, full_scan(tmp_path))
@@ -299,8 +301,35 @@ def test_csharp_global_using_source_and_index_regression(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
-async def test_refresh_replaces_legacy_csharp_global_using_edge_at_same_commit(
-    tmp_path: Path, monkeypatch, commit_workspace
+@pytest.mark.parametrize(
+    ("filename", "source", "version", "legacy", "expected"),
+    [
+        (
+            "GlobalUsings.cs",
+            "global using MyLib.Tools;\nnamespace Demo {\n    public class App {}\n}\n",
+            "functional-groups-v7",
+            "global using MyLib.Tools",
+            "MyLib.Tools",
+        ),
+        (
+            "main.c",
+            '# include /* was #include "old.h" */ "current.h"\n',
+            "functional-groups-v8",
+            "old.h",
+            "current.h",
+        ),
+    ],
+    ids=["csharp-global-using", "c-include"],
+)
+async def test_refresh_replaces_legacy_import_edge_at_same_commit(
+    tmp_path: Path,
+    monkeypatch,
+    commit_workspace,
+    filename: str,
+    source: str,
+    version: str,
+    legacy: str,
+    expected: str,
 ) -> None:
     """The first refresh must rebuild an index from before the fix, and the next one do nothing."""
     from repobrain_engine.config import reset_settings
@@ -308,11 +337,7 @@ async def test_refresh_replaces_legacy_csharp_global_using_edge_at_same_commit(
     from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
     from repobrain_engine.hub.storage import knowledge_root
 
-    path = tmp_path / "GlobalUsings.cs"
-    path.write_text(
-        "global using MyLib.Tools;\nnamespace Demo {\n    public class App {}\n}\n",
-        encoding="utf-8",
-    )
+    (tmp_path / filename).write_text(source, encoding="utf-8")
     head = commit_workspace(tmp_path)
 
     def imported_modules() -> list[str]:
@@ -324,21 +349,21 @@ async def test_refresh_replaces_legacy_csharp_global_using_edge_at_same_commit(
         with monkeypatch.context() as old:
             old.setenv("RB_REFRESH_SCAN_ONLY", "1")
             reset_settings()
-            old.setattr(incremental, "GROUPING_VERSION", "functional-groups-v7")
+            old.setattr(incremental, "GROUPING_VERSION", version)
             old.setattr(
                 TreeSitterLanguageAdapter,
                 "_extract_imports",
-                staticmethod(lambda *_: ["global using MyLib.Tools"]),
+                staticmethod(lambda *_: [legacy]),
             )
             assert (await refresh_pipeline(tmp_path)).overall_status == "success"
-            assert imported_modules() == ["module:global using MyLib.Tools"]
+            assert imported_modules() == [f"module:{legacy}"]
 
         with monkeypatch.context() as cur:
             cur.setenv("RB_REFRESH_SCAN_ONLY", "1")
             reset_settings()
             refreshed = await refresh_pipeline(tmp_path)
             assert refreshed.head_sha == head and refreshed.mode == "full"
-            assert imported_modules() == ["module:MyLib.Tools"]
+            assert imported_modules() == [f"module:{expected}"]
             assert (await refresh_pipeline(tmp_path)).mode == "noop"
     finally:
         reset_settings()
