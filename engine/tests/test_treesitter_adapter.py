@@ -321,3 +321,104 @@ async def test_refresh_replaces_legacy_csharp_global_using_edge_at_same_commit(
             assert (await refresh_pipeline(tmp_path)).mode == "noop"
     finally:
         reset_settings()
+
+
+@pytest.mark.parametrize("ts_lang", ["c", "cpp"])
+@pytest.mark.parametrize(
+    ("statement", "expected"),
+    [
+        ('#include "demo.h"', ["demo.h"]),
+        ('# include "demo.h"', ["demo.h"]),
+        ('#\tinclude "demo.h"', ["demo.h"]),
+        ('#  include "demo.h"', ["demo.h"]),
+        ("#include <vector>", ["vector"]),
+        ("# include <vector>", ["vector"]),
+        ('# include "sub/dir/demo.h"', ["sub/dir/demo.h"]),
+    ],
+)
+def test_c_includes_with_a_gap_after_the_hash(ts_lang, statement, expected):
+    raw = statement.encode("utf-8")
+    node = SimpleNamespace(start_byte=0, end_byte=len(raw))
+    assert TreeSitterLanguageAdapter._extract_imports(ts_lang, node, raw) == expected
+
+
+def test_c_include_source_and_index_regression(tmp_path: Path) -> None:
+    src = (
+        "# include \"demo.h\"\n"
+        "#\tinclude <vector>\n"
+        "#include \"local.h\"\n"
+        "// # include \"only_in_a_comment.h\"\n"
+        "#define GREETING \"hello\"\n"
+        "#if 0\n"
+        "#endif\n"
+        "int main(void) { return 0; }\n"
+    )
+    path = tmp_path / "src" / "main.c"
+    path.parent.mkdir(parents=True)
+    path.write_text(src, encoding="utf-8")
+
+    sem = analyze_source_file(tmp_path, path)
+    assert sem.language == "C"
+    # The identity of the directive as written, and the path it finds beside the file.
+    assert sem.imports == [
+        "demo.h",
+        "src/demo.h",
+        "vector",
+        "src/vector",
+        "local.h",
+        "src/local.h",
+    ]
+    assert path.read_text(encoding="utf-8") == src
+
+    graph = build_knowledge_graph(tmp_path, full_scan(tmp_path))
+    import_targets = {e["to"] for e in graph["edges"] if e["type"] == "imports"}
+    assert {"module:demo.h", "module:vector", "module:local.h"} <= import_targets
+    assert all("#" not in target for target in import_targets)
+    assert not any("only_in_a_comment" in target for target in import_targets)
+
+
+@pytest.mark.asyncio
+async def test_refresh_replaces_a_c_include_that_the_gap_hid_at_same_commit(
+    tmp_path: Path, monkeypatch, commit_workspace
+) -> None:
+    """The first refresh must rebuild an index from before the fix, and the next one do nothing."""
+    from repobrain_engine.config import reset_settings
+    from repobrain_engine.hub import incremental
+    from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
+    from repobrain_engine.hub.storage import knowledge_root
+
+    path = tmp_path / "main.c"
+    path.write_text(
+        '# include "demo.h"\nint main(void) { return 0; }\n',
+        encoding="utf-8",
+    )
+    head = commit_workspace(tmp_path)
+
+    def imported_modules() -> list[str]:
+        graph = knowledge_root(tmp_path) / "knowledge_graph.json"
+        edges = json.loads(graph.read_text(encoding="utf-8"))["edges"]
+        return [edge["to"] for edge in edges if edge["type"] == "imports"]
+
+    try:
+        with monkeypatch.context() as old:
+            old.setenv("RB_REFRESH_SCAN_ONLY", "1")
+            reset_settings()
+            old.setattr(incremental, "GROUPING_VERSION", "functional-groups-v8")
+            # Before the fix, a gap after the # left the directive without an import.
+            old.setattr(
+                TreeSitterLanguageAdapter,
+                "_extract_imports",
+                staticmethod(lambda *_: []),
+            )
+            assert (await refresh_pipeline(tmp_path)).overall_status == "success"
+            assert imported_modules() == []
+
+        with monkeypatch.context() as cur:
+            cur.setenv("RB_REFRESH_SCAN_ONLY", "1")
+            reset_settings()
+            refreshed = await refresh_pipeline(tmp_path)
+            assert refreshed.head_sha == head and refreshed.mode == "full"
+            assert imported_modules() == ["module:demo.h"]
+            assert (await refresh_pipeline(tmp_path)).mode == "noop"
+    finally:
+        reset_settings()
