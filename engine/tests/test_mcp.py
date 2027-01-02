@@ -472,3 +472,72 @@ class TestMCPToolDiscoveryPagination:
 
         assert [t.name for t in connection.tools] == ["a"]
         session.list_tools.assert_awaited_once_with()
+
+
+
+class TestMCPToolDiscoveryEmptyCursor:
+    """An empty-string nextCursor is a valid opaque cursor, not the end of the list."""
+
+    _tool = staticmethod(TestMCPToolDiscoveryPagination._tool)
+    _connection = staticmethod(TestMCPToolDiscoveryPagination._connection)
+
+    @pytest.mark.asyncio
+    async def test_follows_empty_string_cursor_to_later_pages(self):
+        from repobrain_engine.mcp_client import MCPClientManager
+
+        pages = {
+            None: SimpleNamespace(tools=[self._tool("a")], nextCursor=""),
+            "": SimpleNamespace(tools=[self._tool("b")], nextCursor="p2"),
+            "p2": SimpleNamespace(tools=[self._tool("c")], nextCursor=None),
+        }
+        session = AsyncMock()
+        session.list_tools.side_effect = lambda cursor=None: pages[cursor]
+        connection = self._connection(session)
+
+        manager = MCPClientManager.__new__(MCPClientManager)
+        await manager._discover_tools(connection)
+
+        assert [t.name for t in connection.tools] == ["a", "b", "c"]
+        assert [call.kwargs.get("cursor") for call in session.list_tools.await_args_list] == [
+            None,
+            "",
+            "p2",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_stops_when_empty_string_cursor_repeats(self):
+        from repobrain_engine.mcp_client import MCPClientManager
+
+        calls = {"n": 0}
+
+        async def list_tools(cursor=None):
+            calls["n"] += 1
+            if calls["n"] > 5:
+                raise AssertionError("discovery kept requesting a repeated cursor")
+            return SimpleNamespace(tools=[self._tool(f"t{calls['n']}")], nextCursor="")
+
+        session = AsyncMock()
+        session.list_tools.side_effect = list_tools
+        connection = self._connection(session)
+
+        manager = MCPClientManager.__new__(MCPClientManager)
+        await manager._discover_tools(connection)
+
+        assert [t.name for t in connection.tools] == ["t1", "t2"]
+        assert calls["n"] == 2
+
+    @pytest.mark.asyncio
+    async def test_missing_cursor_still_ends_discovery(self):
+        from repobrain_engine.mcp_client import MCPClientManager
+
+        session = AsyncMock()
+        session.list_tools.return_value = SimpleNamespace(
+            tools=[self._tool("a")], nextCursor=None
+        )
+        connection = self._connection(session)
+
+        manager = MCPClientManager.__new__(MCPClientManager)
+        await manager._discover_tools(connection)
+
+        assert [t.name for t in connection.tools] == ["a"]
+        session.list_tools.assert_awaited_once_with()

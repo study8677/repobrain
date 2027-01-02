@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Follow an empty-string `nextCursor` when discovering tools from an MCP server.
+  Cursors are opaque strings, so a server may hand out `""` as the cursor for
+  its next page. Discovery treated that like a missing cursor and stopped, so
+  the tools on later pages were never registered.
+
 - Keep the full pytest node ID in captured failures when a parameter contains
   ` - `, such as `test_title[Budget - Q1]`. Such failures used to be cut at the
   separator and merged into one. When two modules have a test of the same name,
