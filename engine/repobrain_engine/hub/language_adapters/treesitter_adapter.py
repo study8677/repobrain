@@ -56,6 +56,24 @@ def _node_text(node: Any, source_bytes: bytes) -> str:
     return source_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
 
 
+_BACKTICKED_IDENTIFIER_RE = re.compile(r"`[^`]*`")
+_IMPORT_ALIAS_RE = re.compile(r"\s+as\s+")
+
+
+def _strip_import_alias(text: str) -> str:
+    """Remove a trailing ``as <alias>`` from a Java/Kotlin import path.
+
+    Kotlin accepts any whitespace around ``as`` (tabs included) and allows
+    backticked identifiers that may themselves contain `` as `` (for example
+    ``import com.demo.`Used as Alias` ``, which has no alias at all). Masking
+    backticked identifiers first keeps the full module name intact and leaves
+    ordinary imports such as ``com.demo.asTools`` untouched.
+    """
+    masked = _BACKTICKED_IDENTIFIER_RE.sub(lambda match: "\0" * len(match.group(0)), text)
+    alias = _IMPORT_ALIAS_RE.search(masked)
+    return text[: alias.start()].strip() if alias else text
+
+
 def _first_line(node: Any, source_bytes: bytes) -> str:
     text = _node_text(node, source_bytes).strip()
     first = text.splitlines()[0].strip() if text else ""
@@ -424,7 +442,7 @@ class TreeSitterLanguageAdapter:
             return [clean] if clean else []
         if ts_lang in {"java", "kotlin"}:
             clean = re.sub(r"^import\s+(?:static\s+)?", "", text).rstrip(";").strip()
-            clean = clean.split(" as ")[0].strip()
+            clean = _strip_import_alias(clean)
             return [clean] if clean else []
         if ts_lang == "csharp":
             clean = re.sub(r"^(?:global\s+)?using\s+(?:static\s+)?", "", text).rstrip(";").strip()

@@ -380,6 +380,110 @@ def test_c_spaced_includes_source_and_index_regression(tmp_path: Path, filename:
     assert import_targets == {f"module:{name}" for name in sem.imports}
 
 
+@pytest.mark.parametrize(
+    ("ts_lang", "statement", "expected"),
+    [
+        ("kotlin", "import com.demo.Util as Helper", ["com.demo.Util"]),
+        ("kotlin", "import com.demo.Util\tas\tHelper", ["com.demo.Util"]),
+        ("kotlin", "import com.demo.Util\tas Helper", ["com.demo.Util"]),
+        ("kotlin", "import com.demo.Util as `Helper Name`", ["com.demo.Util"]),
+        ("kotlin", "import com.demo.`Used as Alias`", ["com.demo.`Used as Alias`"]),
+        ("kotlin", "import com.demo.`Used as Alias` as Helper", ["com.demo.`Used as Alias`"]),
+        ("kotlin", "import com.demo.asTools", ["com.demo.asTools"]),
+        ("kotlin", "import com.demo.Util", ["com.demo.Util"]),
+        ("java", "import com.demo.Util;", ["com.demo.Util"]),
+        ("java", "import com.demo.asTools;", ["com.demo.asTools"]),
+        ("java", "import static com.demo.Util.helper;", ["com.demo.Util.helper"]),
+    ],
+)
+def test_java_kotlin_import_extraction_normalizes_whitespace_aliases(
+    ts_lang, statement, expected
+) -> None:
+    raw = statement.encode("utf-8")
+    node = SimpleNamespace(start_byte=0, end_byte=len(raw))
+    assert TreeSitterLanguageAdapter._extract_imports(ts_lang, node, raw) == expected
+
+
+def test_kotlin_import_alias_source_and_index_regression(tmp_path: Path) -> None:
+    src = (
+        "package com.demo\n"
+        "import com.demo.Util as Helper\n"
+        "import com.demo.Core\tas\tCoreAlias\n"
+        "import com.demo.`Used as Alias`\n"
+        "import com.demo.`Used as Alias` as AliasHelper\n"
+        "import com.demo.asTools\n"
+        "import org.other.Thing\n"
+        "class Engine { fun run() {} }\n"
+    )
+    path = tmp_path / "src" / "Main.kt"
+    path.parent.mkdir(parents=True)
+    path.write_text(src, encoding="utf-8")
+
+    sem = analyze_source_file(tmp_path, path)
+    assert sem.language == "Kotlin"
+    assert sem.parse_error is None
+    assert sem.imports == [
+        "com.demo.Util",
+        "com.demo.Core",
+        "com.demo.`Used as Alias`",
+        "com.demo.asTools",
+        "org.other.Thing",
+    ]
+
+    graph = build_knowledge_graph(tmp_path, full_scan(tmp_path))
+    import_targets = {e["to"] for e in graph["edges"] if e["type"] == "imports"}
+    assert "module:com.demo.Util" in import_targets
+    assert "module:com.demo.Core" in import_targets
+    assert "module:com.demo.`Used as Alias`" in import_targets
+    assert all("Helper" not in target and "CoreAlias" not in target for target in import_targets)
+    # Raw source stays untouched.
+    assert path.read_text(encoding="utf-8") == src
+
+
+@pytest.mark.asyncio
+async def test_refresh_replaces_legacy_kotlin_alias_import_edge_at_same_commit(
+    tmp_path: Path, monkeypatch, commit_workspace
+) -> None:
+    """The first refresh must rebuild an index from before the fix, and the next one do nothing."""
+    from repobrain_engine.config import reset_settings
+    from repobrain_engine.hub import incremental
+    from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
+    from repobrain_engine.hub.storage import knowledge_root
+
+    (tmp_path / "Main.kt").write_text(
+        "package com.demo\n"
+        "import com.demo.Util\tas\tHelper\n"
+        "class Engine { fun run() {} }\n",
+        encoding="utf-8",
+    )
+    head = commit_workspace(tmp_path)
+
+    def imported_modules() -> list[str]:
+        graph = knowledge_root(tmp_path) / "knowledge_graph.json"
+        edges = json.loads(graph.read_text(encoding="utf-8"))["edges"]
+        return [edge["to"] for edge in edges if edge["type"] == "imports"]
+
+    monkeypatch.setenv("RB_REFRESH_SCAN_ONLY", "1")
+    reset_settings()
+    try:
+        with monkeypatch.context() as old:
+            old.setattr(incremental, "GROUPING_VERSION", "functional-groups-v9")
+            old.setattr(
+                TreeSitterLanguageAdapter,
+                "_extract_imports",
+                staticmethod(lambda *_: ["com.demo.Util\tas\tHelper"]),
+            )
+            assert (await refresh_pipeline(tmp_path)).overall_status == "success"
+            assert imported_modules() == ["module:com.demo.Util\tas\tHelper"]
+
+        refreshed = await refresh_pipeline(tmp_path)
+        assert refreshed.head_sha == head and refreshed.mode == "full"
+        assert imported_modules() == ["module:com.demo.Util"]
+        assert (await refresh_pipeline(tmp_path)).mode == "noop"
+    finally:
+        reset_settings()
+
+
 @pytest.mark.asyncio
 async def test_refresh_adds_spaced_c_include_edge_at_same_commit(
     tmp_path: Path, monkeypatch, commit_workspace
