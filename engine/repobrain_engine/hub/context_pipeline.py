@@ -67,14 +67,19 @@ _STOP = {
     "the", "and", "for", "from", "with", "this", "what", "where", "how", "does",
     "call", "called", "which", "find", "why", "are", "used", "that", "into",
 }
-_WORD_BREAK = re.compile(
-    r"[^a-zA-Z0-9\u3400-\u9fff]+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])"
-)
+_WORD_BREAK = re.compile(r"[\W_]+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+# Letters of any script form task words (accented Latin, Cyrillic, Greek,
+# kana, Hangul). CJK runs stay separate terms of two or more characters.
+_TASK_TERM = re.compile(r"[^\W\d\u3400-\u9fff][^\W\u3400-\u9fff]{2,}|[\u3400-\u9fff]{2,}")
 
 
 def _words(value: str) -> list[str]:
-    """Split before case folding so HTTPClient and http_client agree."""
-    return [word.casefold() for word in _WORD_BREAK.split(value) if word]
+    """Split before lowering case so HTTPClient and http_client agree.
+
+    lower(), not casefold(): git grep -i and re.IGNORECASE use simple case
+    mappings, and casefold() would turn a German sharp s into "ss", which they miss.
+    """
+    return [word.lower() for word in _WORD_BREAK.split(value) if word]
 
 
 def _task_words(terms: list[str]) -> list[str]:
@@ -96,7 +101,7 @@ def _terms(task: str, anchors: list[str], *, bounded_task: bool = False) -> list
     if not terms:
         terms = [
             s
-            for s in re.findall(r"[a-zA-Z_][a-zA-Z_0-9]{2,}|[\u3400-\u9fff]{2,}", task)
+            for s in _TASK_TERM.findall(task)
             if s.lower() not in _STOP
         ]
         if bounded_task:
