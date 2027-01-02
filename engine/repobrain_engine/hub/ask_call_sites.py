@@ -46,10 +46,15 @@ def _read_shell_source(workspace: Path, path: Path) -> bytes | None:
         return None
 
 
+def _sort_python_files(workspace: Path, files: list[Path]) -> None:
+    """Use the same cross-directory order before either query caps its hits."""
+    files.sort(key=lambda p: p.relative_to(workspace).as_posix())
+
+
 def _iter_python_files(workspace: Path) -> list[Path]:
     """Collect python files under workspace with lightweight skip rules."""
     files = [p for p in _walk_workspace(workspace) if p.name.endswith(".py")]
-    files.sort(key=lambda p: p.relative_to(workspace).as_posix())
+    _sort_python_files(workspace, files)
     return files
 
 

@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
 from pathlib import Path
 
 import regex
 
 from repobrain_engine.hub._source_paths import is_test_path
 from repobrain_engine.hub.language_adapters.base import FileSemantics, SymbolDef
+from repobrain_engine.hub.language_adapters.go_declarations import (
+    _GO_TOKEN_RE,
+    iter_declarations,
+    type_header,
+)
 
 _PACKAGE_RE = re.compile(
     r"^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?://[^\n]*)?$",
@@ -31,18 +35,10 @@ _IMPORT_SPEC_RE = regex.compile(
 _IMPORT_BLOCK_START_RE = re.compile(r"^\s*import\s*\(\s*(?://.*)?$")
 _IMPORT_BLOCK_END_RE = re.compile(r"^\s*\)\s*(?://.*)?$")
 _FUNC_RE = re.compile(
-    r"^func\s*(?:\((?P<receiver>[^)]+)\)\s*)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\(",
+    r"^func\s*(?:\((?P<receiver>[^)]+)\)\s*)?(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*[\[(]",
 )
 _TYPE_RE = re.compile(
-    r"^type\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s+(?P<kind>struct|interface)\b",
-)
-_TYPE_FALLBACK_RE = re.compile(r"^type\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\b")
-_TYPE_BLOCK_START_RE = re.compile(r"^\s*type\s*\(")
-
-# Comments and literals, whose brackets do not count, or one bracket.
-_GO_TOKEN_RE = re.compile(
-    r"""//[^\n]*|/\*.*?(?:\*/|\Z)|`[^`]*(?:`|\Z)|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[()\[\]{}]""",
-    re.DOTALL,
+    r"^type\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\b(?:\s+(?P<kind>struct|interface)\b)?",
 )
 
 
@@ -152,10 +148,7 @@ class GoLanguageAdapter:
     ) -> list[SymbolDef]:
         """Extract top-level funcs, methods, and type declarations."""
         symbols: list[SymbolDef] = []
-        lines = content.splitlines()
-
-        code_lines = self._blank_comments_and_literals(content).splitlines()
-        for index, declaration in self._declarations(content, lines, code_lines):
+        for index, declaration in iter_declarations(content):
             if declaration.lstrip().startswith("func "):
                 func_match = _FUNC_RE.match(self._normalize_spaces(declaration))
                 if not func_match:
@@ -181,82 +174,19 @@ class GoLanguageAdapter:
                 )
                 continue
 
-            type_match = _TYPE_RE.match(self._normalize_spaces(declaration))
+            type_match = _TYPE_RE.match(type_header(declaration))
             if type_match:
                 symbols.append(
                     SymbolDef(
                         name=type_match.group("name"),
-                        kind=type_match.group("kind"),
+                        kind=type_match.group("kind") or "type",
                         qualified_name=type_match.group("name"),
-                        line=index + 1,
-                        signature=declaration.strip(),
-                    )
-                )
-                continue
-
-            fallback_match = _TYPE_FALLBACK_RE.match(self._normalize_spaces(declaration))
-            if fallback_match:
-                symbols.append(
-                    SymbolDef(
-                        name=fallback_match.group("name"),
-                        kind="type",
-                        qualified_name=fallback_match.group("name"),
                         line=index + 1,
                         signature=declaration.strip(),
                     )
                 )
 
         return symbols
-
-    def _declarations(
-        self, content: str, lines: list[str], code_lines: list[str]
-    ) -> Iterator[tuple[int, str]]:
-        """Yield the line index and text of each top-level func and type declaration."""
-        top_level = self._top_level_lines(content)
-        for index, line in enumerate(lines):
-            if index not in top_level:
-                continue
-            if _TYPE_BLOCK_START_RE.match(code_lines[index]):
-                yield from self._grouped_types(lines, code_lines, index)
-            elif line.lstrip().startswith(("func ", "type ")):
-                yield index, self._collect_declaration(lines, code_lines, index)
-
-    def _grouped_types(
-        self, lines: list[str], code_lines: list[str], block_index: int
-    ) -> Iterator[tuple[int, str]]:
-        """Yield the declarations of a ``type ( ... )`` block, each prefixed with ``type``.
-
-        A declaration ends at a newline or ``;`` outside every bracket, so several
-        can share a line, including the lines that open and close the block.
-        """
-        text = "\n".join(lines[block_index:])
-        code = "\n".join(code_lines[block_index:])  # Same offsets as text.
-        start = code.index("(") + 1
-        depth = 0
-        for position in range(start, len(code)):
-            char = code[position]
-            if char in "([{":
-                depth += 1
-                continue
-            if char in ")]}" and depth:
-                depth -= 1
-                continue
-            if depth or char not in ";\n)":
-                continue
-
-            segment_code = code[start:position]
-            if segment_code.strip():
-                first = start + len(segment_code) - len(segment_code.lstrip())
-                declaration = self._collect_declaration(
-                    text[first:position].splitlines(),
-                    code[first:position].splitlines(),
-                    0,
-                )
-                line_index = block_index + code.count("\n", 0, first)
-                yield line_index, f"type {declaration.strip()}"
-            if char == ")":
-                return  # The end of the block.
-            start = position + 1
 
     def _build_signature_summary(
         self,
@@ -316,74 +246,12 @@ class GoLanguageAdapter:
 
         return "\n".join(lines)
 
-    def _top_level_lines(self, content: str) -> set[int]:
-        """Return the indexes of the lines that start outside every bracket, string and comment."""
-        starts: dict[int, int] = {}
-        position = 0
-        for index, line in enumerate(content.splitlines(keepends=True)):
-            starts[position] = index
-            position += len(line)
-        top_level = set(starts.values())
-        depth = 0
-        nested_from = 0
-        for match in _GO_TOKEN_RE.finditer(content):
-            token = match.group()
-            if token in ("(", "[", "{"):
-                if depth == 0:
-                    nested_from = match.end()
-                depth += 1
-                continue
-            if token in (")", "]", "}"):
-                depth = max(0, depth - 1)
-                if depth:
-                    continue
-                span = range(nested_from, match.end())
-            elif depth == 0:
-                span = range(match.start() + 1, match.end())
-            else:
-                continue
-            top_level.difference_update(starts[at] for at in span if at in starts)
-        if depth:
-            top_level.difference_update(
-                starts[at] for at in range(nested_from, len(content)) if at in starts
-            )
-        return top_level
-
-    def _blank_comments_and_literals(self, content: str) -> str:
-        """Replace comments and literals with spaces, so that every line keeps its place."""
-        return _GO_TOKEN_RE.sub(
-            lambda match: match.group()
-            if match.group() in "()[]{}"
-            else re.sub(r"\S", " ", match.group()),
-            content,
-        )
-
-    def _collect_declaration(
-        self, lines: list[str], code_lines: list[str], start_index: int
-    ) -> str:
-        """Collect a Go declaration up to its opening body brace or its last line."""
-        collected: list[str] = []
-        # Parameters, results and type parameters can each span several lines.
-        open_groups = 0
-        for index in range(start_index, len(lines)):
-            collected.append(lines[index].rstrip())
-            for char in code_lines[index]:
-                if char in "([":
-                    open_groups += 1
-                elif char in ")]":
-                    open_groups -= 1
-                elif char == "{" and open_groups <= 0:
-                    break  # The body: its brackets are not part of the signature.
-            if open_groups <= 0:
-                break
-        return "\n".join(collected)
-
     def _receiver_type(self, receiver: str) -> str:
         """Extract the receiver type name from a Go method receiver."""
-        pieces = receiver.split()
+        # Cut the type parameters first: they can contain spaces, as in "c *Cache[K, V]".
+        pieces = receiver.split("[", 1)[0].split()
         type_part = pieces[-1] if pieces else receiver
-        normalized = type_part.lstrip("*")
-        return normalized.split("[", 1)[0]
+        return type_part.lstrip("*")
 
     def package_identity(self, workspace: Path, abs_path: Path, rel_path: str) -> str:
         """Resolve the import-style package identity for a Go file."""

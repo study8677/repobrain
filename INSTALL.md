@@ -299,8 +299,11 @@ you use OpenAI directly and either location explicitly sets
 `OPENAI_MODEL=gpt-4o-mini`, replace it with
 `OPENAI_MODEL=gpt-6-luna`, or remove it to use the new default. If both
 locations set the variable, the process environment takes precedence.
-Also check any official OpenAI entries in `RB_LLM_FALLBACKS` that explicitly
-use `gpt-4o-mini`.
+Also update any official OpenAI entries in `RB_LLM_FALLBACKS` that explicitly
+use `gpt-4o-mini`. When `OPENAI_MODEL` is unset and a fallback omits `model`,
+it uses `gpt-6-luna` for OpenAI (no `base_url` or `https://api.openai.com/v1`)
+even if the primary endpoint is custom. Custom fallbacks keep their
+`gpt-4o-mini` default.
 
 For custom and third-party endpoints, keep the model ID expected by that
 provider. RepoBrain preserves explicit model settings. Restart long-running

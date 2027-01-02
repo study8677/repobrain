@@ -15,7 +15,10 @@ from repobrain_engine.hub.module_grouping import (
 )
 from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
 from repobrain_engine.hub.scanner import full_scan
-from repobrain_engine.hub.semantic_index import analyze_source_file, build_semantic_index
+from repobrain_engine.hub.semantic_index import (
+    analyze_source_file,
+    build_semantic_index,
+)
 
 
 def test_python_semantic_graph_preserves_imports_and_definitions(tmp_path: Path) -> None:

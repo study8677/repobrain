@@ -242,3 +242,30 @@ def test_shell_evidence_keeps_masked_comments_on_one_line(tmp_path: Path) -> Non
     expected = ["run.sh:3: orbit_flux now"]
     assert sites.calls["orbit_flux"] == expected
     assert ask_retrieval._find_shell_call_sites(tmp_path, "orbit_flux") == expected
+
+
+def test_ask_and_standalone_call_sites_agree_under_the_same_cap(tmp_path: Path) -> None:
+    """A root file visited first by os.walk must sort behind nested callers."""
+    from repobrain_engine.hub import ask_retrieval
+
+    (tmp_path / "z_root.py").write_text(
+        "def prism_gate(value):\n    return value\nprism_gate(0)\nprism_gate(1)\n",
+        encoding="utf-8",
+    )
+    expected = []
+    # Relative POSIX strings place deep.py before deep/nested.py.
+    for index, name in enumerate(
+        ["a_pkg/deep.py", "a_pkg/deep/nested.py", "a_pkg/first.py", "z_pkg/last.py"], 1
+    ):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        calls = [f"prism_gate({10 * index + n})" for n in (1, 2)]
+        path.write_text("\n".join(calls) + "\n", encoding="utf-8")
+        expected.extend(f"{Path(name)}:{n}: {call}" for n, call in enumerate(calls, 1))
+
+    assert _find_call_sites(tmp_path, "prism_gate", limit=8) == expected
+    answer = ask_retrieval._build_retrieval_semantic_answer(tmp_path, "Where is prism_gate used?")
+    assert answer is not None
+    assert [
+        line.removeprefix("  - ") for line in answer.splitlines() if line.startswith("  - ")
+    ] == expected

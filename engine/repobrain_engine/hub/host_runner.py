@@ -857,6 +857,10 @@ class HostRunnerModel:
     # HostRunnerModel is registered as a *virtual* subclass (not inherited) it
     # does not pick up their defaults, so we mirror the SDK's no-op behavior.
 
+    def _reports_dispatch(self, *, stream: bool) -> bool:
+        """The local CLI does not report dispatch events to the Agents SDK."""
+        return False
+
     def get_retry_advice(self, request):
         """No provider-specific retry guidance for a local CLI."""
         return

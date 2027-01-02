@@ -14,6 +14,7 @@ from repobrain_engine.hub.ask_call_sites import (
     _match_shell_function_def,
     _read_shell_source,
     _shell_lines,
+    _sort_python_files,
     _walk_workspace,
 )
 from repobrain_engine.hub.storage import knowledge_root
@@ -285,6 +286,7 @@ def _build_retrieval_semantic_answer(workspace: Path, question: str) -> str | No
         data = _read_shell_source(workspace, path)
         if data is not None:
             sh_sources.append((path, data))
+    _sort_python_files(workspace, py_files)
     py_sites = _CallSites(identifiers, limit=8)
     sh_sites = _CallSites(identifiers, limit=8, shell=True)
     py_defs = _find_function_defs(workspace, identifiers, files=py_files, sites=py_sites)

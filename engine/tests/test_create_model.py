@@ -1,5 +1,7 @@
 """Tests for hub.agents.create_model() LLM backend resolution."""
 
+import json
+
 import pytest
 from pydantic import ValidationError
 from repobrain_engine.config import OPENAI_URL, Settings, use_request_settings
@@ -152,6 +154,34 @@ def test_blank_base_url_does_not_mask_custom_api_base(tmp_path, monkeypatch):
     model = create_model(Settings(_env_file=dotenv))
     assert model.base_url == "https://other.invalid/v1"
     assert model.model == "openai/gpt-4o-mini"
+
+
+@pytest.mark.parametrize("endpoint", [{}, {"base_url": OPENAI_URL}], ids=["implicit", "explicit"])
+def test_openai_fallback_from_custom_primary(monkeypatch, endpoint):
+    from repobrain_engine.hub._providers import get_provider_chain, use_provider
+
+    fallback = {**endpoint, "api_key": "offline"}
+    entries = [
+        fallback,
+        {**fallback, "model": "gpt-4o-mini"},
+        {"base_url": "https://backup.invalid/v1"},
+    ]
+    monkeypatch.setenv("RB_LLM_FALLBACKS", json.dumps(entries))
+    settings = _make_settings(OPENAI_BASE_URL="https://custom.invalid/v1")
+    primary, official, pinned, custom = get_provider_chain(settings)
+    assert primary.model == custom.model == pinned.model == "gpt-4o-mini"
+    assert official.model == "gpt-6-luna"
+    with use_provider(official):
+        assert create_model(settings).model == "gpt-6-luna"
+
+
+@pytest.mark.parametrize("model", ["gpt-4o-mini", "my-model"])
+def test_openai_fallback_inherits_explicit_primary_model(monkeypatch, model):
+    from repobrain_engine.hub._providers import get_provider_chain
+
+    monkeypatch.setenv("RB_LLM_FALLBACKS", '[{"api_key":"offline"}]')
+    settings = _make_settings(OPENAI_BASE_URL="https://custom.invalid/v1", OPENAI_MODEL=model)
+    assert get_provider_chain(settings)[1].model == model
 
 
 def test_custom_fallback_requires_explicit_luna(monkeypatch):
