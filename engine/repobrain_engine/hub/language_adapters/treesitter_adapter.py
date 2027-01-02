@@ -433,7 +433,8 @@ class TreeSitterLanguageAdapter:
         if ts_lang == "php":
             clean = re.sub(r"^use\s+(?:function\s+|const\s+)?", "", text).rstrip(";").strip()
             clean = clean.split(" as ")[0].strip()
-            return [clean.replace("\\", ".")] if clean else []
+            normalized = clean.replace("\\", ".").strip(".")
+            return [normalized] if normalized else []
         if ts_lang == "swift":
             clean = re.sub(
                 r"^import\s+(?:(?:class|struct|enum|protocol|func|typealias)\s+)?",
@@ -477,11 +478,17 @@ class TreeSitterLanguageAdapter:
             return dot_id, provided
 
         if package_name:
-            provided.append(package_name)
-            for sym in symbols:
-                if sym.kind in {"class", "interface", "enum", "struct"}:
-                    provided.append(f"{package_name}.{sym.name}")
-            return package_name, provided
+            identity = (
+                package_name.replace("\\", ".").strip(".")
+                if ts_lang == "php"
+                else package_name
+            )
+            if identity:
+                provided.append(identity)
+                for sym in symbols:
+                    if sym.kind in {"class", "interface", "enum", "struct"}:
+                        provided.append(f"{identity}.{sym.name}")
+                return identity, provided
 
         return dot_id, provided
 
