@@ -302,6 +302,8 @@ class MCPClientManager:
         try:
             # A server may split tools/list into pages. Follow `nextCursor` until the
             # last page (a missing cursor ends the list) so no tool is dropped.
+            # Cursors are opaque strings, so an empty-string cursor is still a
+            # continuation and must be followed like any other.
             tools_response = await connection.session.list_tools()
             seen_cursors: set = set()
 
@@ -319,7 +321,7 @@ class MCPClientManager:
                     connection.tools.append(mcp_tool)
 
                 cursor = getattr(tools_response, "nextCursor", None)
-                if not cursor or cursor in seen_cursors:
+                if cursor is None or cursor in seen_cursors:
                     break
                 seen_cursors.add(cursor)
                 tools_response = await connection.session.list_tools(cursor=cursor)
