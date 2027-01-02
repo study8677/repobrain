@@ -10,6 +10,7 @@ from repobrain_engine.hub._source_paths import is_test_path
 from repobrain_engine.hub.language_adapters.base import FileSemantics, SymbolDef
 from repobrain_engine.hub.language_adapters.go_declarations import (
     _GO_TOKEN_RE,
+    is_func,
     iter_declarations,
     type_header,
 )
@@ -149,7 +150,7 @@ class GoLanguageAdapter:
         """Extract top-level funcs, methods, and type declarations."""
         symbols: list[SymbolDef] = []
         for index, declaration in iter_declarations(content):
-            if declaration.lstrip().startswith("func "):
+            if is_func(declaration):
                 func_match = _FUNC_RE.match(self._normalize_spaces(declaration))
                 if not func_match:
                     continue

@@ -22,7 +22,8 @@ if TYPE_CHECKING:
 #    the recorded `is_entrypoint` flags and `entrypoints` of unchanged files.
 # 3: JS/TS declarations inside comments and template text are excluded.
 # 4: Go generic declarations and receiver names are included in symbol metadata.
-_SEMANTIC_SCHEMA_VERSION = 4
+# 5: Go declarations with a tab after `func` or `type` are included.
+_SEMANTIC_SCHEMA_VERSION = 5
 SEMANTIC_VERSION = f"{_SEMANTIC_SCHEMA_VERSION}:{__version__}:{sys.version}"
 _FILENAME = "semantic_cache.json"
 
