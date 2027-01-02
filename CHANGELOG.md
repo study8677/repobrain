@@ -48,7 +48,9 @@
 - Ignore checkout ancestor directory names when classifying test files in
   module loading (#376).
 
-- Engine and plugins 0.6.0, CLI 2.3.0. Opt into model analysis with
+- Engine and plugins 0.6.0, CLI 3.0.0. When upgrading from CLI 2.x,
+  see the [command migration table](cli/README.md#upgrading-from-cli-2x)
+  for replacements and retired commands. Opt into model analysis with
   `rb-refresh --facts`. Retrieve it locally with `rb-context "task"` or
   MCP `get_context` using `schema="context.v2"`. Existing option-only
   queries keep the `context.v1` response. Project MCP stays read-only.
