@@ -96,3 +96,40 @@ def test_go_adapter_tells_type_parameters_from_array_lengths(
     assert [(symbol.kind, symbol.name) for symbol in semantics.symbols] == [
         ("struct" if generic else "type", "Grid")
     ]
+
+
+def test_go_adapter_reads_a_tab_after_the_declaration_keyword(tmp_path: Path) -> None:
+    """A tab after func or type must give the same symbols as a space."""
+    spaced = (
+        "package cache\n\n"
+        "type Plain struct {\n\tID int\n}\n\n"
+        "type Cache[K comparable, V any] struct {\n\titems map[K]V\n}\n\n"
+        "func New() *Plain {\n\treturn nil\n}\n\n"
+        "func Map[T any](in []T) []T {\n\treturn in\n}\n\n"
+        "func (c *Cache[K, V]) Get(key K) V {\n\treturn c.items[key]\n}\n\n"
+        "var functional, typeName = 1, 2\n\n"
+        "/*\nfunc Hidden() {}\ntype Ghost struct{}\n*/\n"
+        "// func Commented() {}\n"
+    )
+    tabbed = spaced.replace("func ", "func\t").replace("type ", "type\t")
+
+    symbols = []
+    for name, source in (("spaced.go", spaced), ("tabbed.go", tabbed)):
+        path = tmp_path / name
+        path.write_text(source, encoding="utf-8")
+        symbols.append(analyze_source_file(tmp_path, path).symbols)
+
+    def identity(symbol):
+        return symbol.kind, symbol.qualified_name, symbol.receiver, symbol.line
+
+    assert [identity(symbol) for symbol in symbols[1]] == [
+        ("struct", "Plain", None, 3),
+        ("struct", "Cache", None, 7),
+        ("function", "New", None, 11),
+        ("function", "Map", None, 15),
+        ("method", "Cache.Get", "Cache", 19),
+    ]
+    assert [identity(symbol) for symbol in symbols[0]] == [
+        identity(symbol) for symbol in symbols[1]
+    ]
+    assert symbols[1][2].signature == "func\tNew() *Plain {"
