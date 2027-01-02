@@ -432,7 +432,7 @@ class TreeSitterLanguageAdapter:
                 clean = clean.split("=", 1)[1].strip()
             return [clean] if clean else []
         if ts_lang == "php":
-            clean = re.sub(r"^use\s+(?:function\s+|const\s+)?", "", text).rstrip(";").strip()
+            clean = re.sub(r"(?i)^use\s+(?:(?:function|const)\s+)?", "", text).rstrip(";").strip()
             clean = re.split(r"\s+(?i:as)\s+", clean, maxsplit=1)[0].strip()
             normalized = clean.replace("\\", ".").strip(".")
             return [normalized] if normalized else []
