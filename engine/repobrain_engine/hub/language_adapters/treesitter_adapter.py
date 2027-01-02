@@ -426,7 +426,7 @@ class TreeSitterLanguageAdapter:
             clean = clean.split(" as ")[0].strip()
             return [clean] if clean else []
         if ts_lang == "csharp":
-            clean = re.sub(r"^using\s+(?:static\s+)?", "", text).rstrip(";").strip()
+            clean = re.sub(r"^(?:global\s+)?using\s+(?:static\s+)?", "", text).rstrip(";").strip()
             if "=" in clean:
                 clean = clean.split("=", 1)[1].strip()
             return [clean] if clean else []

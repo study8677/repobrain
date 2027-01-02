@@ -1,6 +1,7 @@
 """Tests for tree-sitter multi-language semantic adapter."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -223,3 +224,100 @@ def test_php_namespace_matches_use_imports_in_dependency_graph(tmp_path: Path) -
         e["type"] == "imports" and e["to"] == "module:App.Services.OrderService"
         for e in graph["edges"]
     )
+
+
+@pytest.mark.parametrize(
+    ("statement", "expected"),
+    [
+        ("using MyLib.Tools;", ["MyLib.Tools"]),
+        ("global using MyLib.Tools;", ["MyLib.Tools"]),
+        ("global using static MyLib.Tools;", ["MyLib.Tools"]),
+        ("global using Alias = MyLib.Tools;", ["MyLib.Tools"]),
+        ("using Alias = MyLib.Tools;", ["MyLib.Tools"]),
+        ("using Globalization.Tools;", ["Globalization.Tools"]),
+        ("global\tusing MyLib.Tools;", ["MyLib.Tools"]),
+    ],
+)
+def test_csharp_import_extraction_normalizes_global_using(statement, expected):
+    raw = statement.encode("utf-8")
+    node = SimpleNamespace(start_byte=0, end_byte=len(raw))
+    assert TreeSitterLanguageAdapter._extract_imports("csharp", node, raw) == expected
+
+
+def test_csharp_global_using_source_and_index_regression(tmp_path: Path) -> None:
+    src = (
+        "global using MyLib.Tools;\n"
+        "global using static MyLib.Helpers;\n"
+        "global using Alias = MyLib.Models;\n"
+        "using Globalization.Tools;\n"
+        "namespace Demo {\n"
+        "    public class App {}\n"
+        "}\n"
+    )
+    path = tmp_path / "src" / "GlobalUsings.cs"
+    path.parent.mkdir(parents=True)
+    path.write_text(src, encoding="utf-8")
+
+    sem = analyze_source_file(tmp_path, path)
+    assert sem.language == "C#"
+    assert sem.imports == [
+        "MyLib.Tools",
+        "MyLib.Helpers",
+        "MyLib.Models",
+        "Globalization.Tools",
+    ]
+    assert path.read_text(encoding="utf-8") == src
+
+    graph = build_knowledge_graph(tmp_path, full_scan(tmp_path))
+    import_targets = {e["to"] for e in graph["edges"] if e["type"] == "imports"}
+    assert "module:MyLib.Tools" in import_targets
+    assert "module:MyLib.Helpers" in import_targets
+    assert "module:MyLib.Models" in import_targets
+    assert "module:Globalization.Tools" in import_targets
+    assert all("global " not in target.lower() for target in import_targets)
+
+
+@pytest.mark.asyncio
+async def test_refresh_replaces_legacy_csharp_global_using_edge_at_same_commit(
+    tmp_path: Path, monkeypatch, commit_workspace
+) -> None:
+    """The first refresh must rebuild an index from before the fix, and the next one do nothing."""
+    from repobrain_engine.config import reset_settings
+    from repobrain_engine.hub import incremental
+    from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
+    from repobrain_engine.hub.storage import knowledge_root
+
+    path = tmp_path / "GlobalUsings.cs"
+    path.write_text(
+        "global using MyLib.Tools;\nnamespace Demo {\n    public class App {}\n}\n",
+        encoding="utf-8",
+    )
+    head = commit_workspace(tmp_path)
+
+    def imported_modules() -> list[str]:
+        graph = knowledge_root(tmp_path) / "knowledge_graph.json"
+        edges = json.loads(graph.read_text(encoding="utf-8"))["edges"]
+        return [edge["to"] for edge in edges if edge["type"] == "imports"]
+
+    try:
+        with monkeypatch.context() as old:
+            old.setenv("RB_REFRESH_SCAN_ONLY", "1")
+            reset_settings()
+            old.setattr(incremental, "GROUPING_VERSION", "functional-groups-v7")
+            old.setattr(
+                TreeSitterLanguageAdapter,
+                "_extract_imports",
+                staticmethod(lambda *_: ["global using MyLib.Tools"]),
+            )
+            assert (await refresh_pipeline(tmp_path)).overall_status == "success"
+            assert imported_modules() == ["module:global using MyLib.Tools"]
+
+        with monkeypatch.context() as cur:
+            cur.setenv("RB_REFRESH_SCAN_ONLY", "1")
+            reset_settings()
+            refreshed = await refresh_pipeline(tmp_path)
+            assert refreshed.head_sha == head and refreshed.mode == "full"
+            assert imported_modules() == ["module:MyLib.Tools"]
+            assert (await refresh_pipeline(tmp_path)).mode == "noop"
+    finally:
+        reset_settings()
