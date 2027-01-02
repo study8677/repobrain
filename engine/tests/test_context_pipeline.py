@@ -728,6 +728,24 @@ def test_nonblank_task_without_usable_terms_suggests_exact_anchor(tmp_path, comm
     assert any(row["path"] == "main.py" for row in doc["evidence"])
 
 
+@pytest.mark.parametrize("schema", ["context.v1", "context.v2"])
+def test_task_words_keep_non_ascii_letters(tmp_path, commit_workspace, schema):
+    repo = tmp_path / "repo"
+    atomic_write_text(repo / "greet.py", "def grüße(name):\n    return name\n")
+    atomic_write_text(
+        repo / "orders.py", "def проверить_заказ(order):\n    return order\n"
+    )
+    commit_workspace(repo)
+
+    for task, path in (
+        ("grüße", "greet.py"),
+        ("wo wird grüße aufgerufen", "greet.py"),
+        ("проверить заказ", "orders.py"),
+    ):
+        doc = query_context(repo, task=task, schema=schema)
+        assert [row["path"] for row in doc["evidence"]] == [path], task
+
+
 def test_expansion_skips_changed_file_queries(shop, monkeypatch):
     atomic_write_text(shop / "api/untracked.py", "VALUE = 1\n")  # dirty api
     scope = ["web", "api"]
