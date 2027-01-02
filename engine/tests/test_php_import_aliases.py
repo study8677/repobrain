@@ -41,16 +41,53 @@ def test_php_single_imports_ignore_alias_syntax(
     assert direct.signature_summary.endswith(source.strip().split("\n", 1)[1])
 
 
+@pytest.mark.parametrize(
+    ("declaration", "expected"),
+    [
+        (r"use App\Services\Assets;", "App.Services.Assets"),
+        (r"USE App\Services\Assets AS Alias;", "App.Services.Assets"),
+        (r"use function App\Services\Assets;", "App.Services.Assets"),
+        (r"Use FUNCTION App\Services\Assets;", "App.Services.Assets"),
+        (r"use const App\Services\Assets;", "App.Services.Assets"),
+        (r"use CONST App\Services\Assets;", "App.Services.Assets"),
+        ("uSe\tConst\n    App\\Services\\Assets;", "App.Services.Assets"),
+        (r"use Functionality\Codec;", "Functionality.Codec"),
+        (r"USE Constants\Codec;", "Constants.Codec"),
+    ],
+)
+def test_php_single_import_keywords_ignore_case(
+    tmp_path: Path, declaration: str, expected: str
+) -> None:
+    source = f"<?php\n{declaration}\n"
+    path = tmp_path / "Consumer.php"
+    path.write_text(source, encoding="utf-8")
+
+    direct = TreeSitterLanguageAdapter().analyze(tmp_path, path, "Consumer.php", source)
+
+    assert direct.parse_error is None
+    assert direct.imports == [expected]
+    assert analyze_source_file(tmp_path, path).imports == [expected]
+    assert direct.signature_summary.endswith(declaration)
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("declaration", "old_version", "old_import"),
+    [
+        (r"use App\Services\Assets AS Alias;", "v5", "App.Services.Assets AS Alias"),
+        (r"Use FUNCTION App\Services\Assets;", "v6", "Use FUNCTION App.Services.Assets"),
+    ],
+)
 async def test_refresh_replaces_legacy_php_edge_at_same_commit(
-    tmp_path: Path, monkeypatch, commit_workspace
+    tmp_path: Path, monkeypatch, commit_workspace,
+    declaration: str, old_version: str, old_import: str,
 ) -> None:
     from repobrain_engine.hub import incremental
     from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
     from repobrain_engine.hub.storage import knowledge_root
 
     path = tmp_path / "Consumer.php"
-    path.write_text("<?php\nuse App\\Services\\Assets AS Alias;\n", encoding="utf-8")
+    path.write_text(f"<?php\n{declaration}\n", encoding="utf-8")
     head = commit_workspace(tmp_path)
     monkeypatch.setenv("RB_REFRESH_SCAN_ONLY", "1")
 
@@ -60,13 +97,13 @@ async def test_refresh_replaces_legacy_php_edge_at_same_commit(
         return [edge["to"] for edge in edges if edge["type"] == "imports"]
 
     with monkeypatch.context() as old:
-        old.setattr(incremental, "GROUPING_VERSION", "functional-groups-v5")
+        old.setattr(incremental, "GROUPING_VERSION", f"functional-groups-{old_version}")
         old.setattr(
             TreeSitterLanguageAdapter, "_extract_imports",
-            staticmethod(lambda *_: ["App.Services.Assets AS Alias"]),
+            staticmethod(lambda *_: [old_import]),
         )
         assert (await refresh_pipeline(tmp_path)).overall_status == "success"
-        assert imported_modules() == ["module:App.Services.Assets AS Alias"]
+        assert imported_modules() == [f"module:{old_import}"]
 
     refreshed = await refresh_pipeline(tmp_path)
     assert refreshed.head_sha == head and refreshed.mode == "full"
