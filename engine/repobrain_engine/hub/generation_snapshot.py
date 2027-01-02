@@ -20,8 +20,8 @@ from ._utils import redact_secrets, run_git
 from .storage import active_generation_root, atomic_write_json
 
 SNAPSHOT_SCHEMA_VERSION = 1
-# Rebuild indexes that missed spaced C/C++ includes or indexed headers in comments.
-GROUPING_VERSION = "functional-groups-v9"
+# Rebuild indexes that missed C/C++ headers after comments or line continuations.
+GROUPING_VERSION = "functional-groups-v10"
 
 
 class IncrementalRefreshError(RuntimeError):

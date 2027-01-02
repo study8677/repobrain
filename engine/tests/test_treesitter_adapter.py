@@ -52,29 +52,6 @@ def test_rust_adapter_extracts_symbols_imports_entrypoints_and_graph_edges(tmp_p
     assert any(e["type"] == "defines" and "Matcher" in e["to"] for e in graph["edges"])
 
 
-@pytest.mark.parametrize("suffix", [".c", ".cpp"])
-@pytest.mark.parametrize("gap", ["", " ", "\t"])
-def test_c_family_include_paths_in_source_and_graph(tmp_path: Path, suffix: str, gap: str) -> None:
-    path = tmp_path / f"main{suffix}"
-    path.write_text(
-        f'#{gap}include "demo.h"\n'
-        f"#{gap}include <vector>\n"
-        f'#{gap}include "../shared/config.h"\n'
-        '#include /* was #include "old.h" */ "current.h"\n'
-        '#include \\\n    <string.h>\n'
-        '// #include "comment.h"\n'
-        '#define HEADER "macro.h"\n'
-        '#include HEADER // #include "ignored.h"\n',
-        encoding="utf-8",
-    )
-    expected = ["demo.h", "vector", "../shared/config.h", "current.h", "string.h"]
-    assert analyze_source_file(tmp_path, path).imports == expected
-
-    graph = build_knowledge_graph(tmp_path, full_scan(tmp_path))
-    targets = {edge["to"] for edge in graph["edges"] if edge["type"] == "imports"}
-    assert targets == {f"module:{header}" for header in expected}
-
-
 def test_java_cpp_csharp_ruby_kotlin_extract_symbols_and_imports(tmp_path: Path) -> None:
     samples = {
         "src/App.java": (
@@ -301,35 +278,8 @@ def test_csharp_global_using_source_and_index_regression(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("filename", "source", "version", "legacy", "expected"),
-    [
-        (
-            "GlobalUsings.cs",
-            "global using MyLib.Tools;\nnamespace Demo {\n    public class App {}\n}\n",
-            "functional-groups-v7",
-            "global using MyLib.Tools",
-            "MyLib.Tools",
-        ),
-        (
-            "main.c",
-            '# include /* was #include "old.h" */ "current.h"\n',
-            "functional-groups-v8",
-            "old.h",
-            "current.h",
-        ),
-    ],
-    ids=["csharp-global-using", "c-include"],
-)
-async def test_refresh_replaces_legacy_import_edge_at_same_commit(
-    tmp_path: Path,
-    monkeypatch,
-    commit_workspace,
-    filename: str,
-    source: str,
-    version: str,
-    legacy: str,
-    expected: str,
+async def test_refresh_replaces_legacy_csharp_global_using_edge_at_same_commit(
+    tmp_path: Path, monkeypatch, commit_workspace
 ) -> None:
     """The first refresh must rebuild an index from before the fix, and the next one do nothing."""
     from repobrain_engine.config import reset_settings
@@ -337,7 +287,11 @@ async def test_refresh_replaces_legacy_import_edge_at_same_commit(
     from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
     from repobrain_engine.hub.storage import knowledge_root
 
-    (tmp_path / filename).write_text(source, encoding="utf-8")
+    path = tmp_path / "GlobalUsings.cs"
+    path.write_text(
+        "global using MyLib.Tools;\nnamespace Demo {\n    public class App {}\n}\n",
+        encoding="utf-8",
+    )
     head = commit_workspace(tmp_path)
 
     def imported_modules() -> list[str]:
@@ -349,21 +303,133 @@ async def test_refresh_replaces_legacy_import_edge_at_same_commit(
         with monkeypatch.context() as old:
             old.setenv("RB_REFRESH_SCAN_ONLY", "1")
             reset_settings()
-            old.setattr(incremental, "GROUPING_VERSION", version)
+            old.setattr(incremental, "GROUPING_VERSION", "functional-groups-v7")
             old.setattr(
                 TreeSitterLanguageAdapter,
                 "_extract_imports",
-                staticmethod(lambda *_: [legacy]),
+                staticmethod(lambda *_: ["global using MyLib.Tools"]),
             )
             assert (await refresh_pipeline(tmp_path)).overall_status == "success"
-            assert imported_modules() == [f"module:{legacy}"]
+            assert imported_modules() == ["module:global using MyLib.Tools"]
 
         with monkeypatch.context() as cur:
             cur.setenv("RB_REFRESH_SCAN_ONLY", "1")
             reset_settings()
             refreshed = await refresh_pipeline(tmp_path)
             assert refreshed.head_sha == head and refreshed.mode == "full"
-            assert imported_modules() == [f"module:{expected}"]
+            assert imported_modules() == ["module:MyLib.Tools"]
             assert (await refresh_pipeline(tmp_path)).mode == "noop"
+    finally:
+        reset_settings()
+
+
+@pytest.mark.parametrize("ts_lang", ["c", "cpp"])
+@pytest.mark.parametrize(
+    ("directive", "expected"),
+    [
+        ('#include "demo.h"', ["demo.h"]),
+        ('# include "demo.h"', ["demo.h"]),
+        ('#\tinclude\t"demo.h"', ["demo.h"]),
+        ("# include <vector>", ["vector"]),
+        ('# include "../lib/demo.h"', ["../lib/demo.h"]),
+        ('# include "demo.h" // was #include "old.h"', ["demo.h"]),
+        ('# include DEMO_HEADER // #include "old.h"', []),
+    ],
+)
+def test_c_include_extraction_allows_space_after_hash(ts_lang, directive, expected):
+    from tree_sitter_language_pack import get_parser
+
+    raw = (directive + "\n").encode("utf-8")
+    node = get_parser(ts_lang).parse(raw).root_node.named_children[0]
+    assert node.type == "preproc_include"
+    assert TreeSitterLanguageAdapter._extract_imports(ts_lang, node, raw) == expected
+
+
+@pytest.mark.parametrize("filename", ["app.c", "app.cpp"])
+def test_c_spaced_includes_source_and_index_regression(tmp_path: Path, filename: str) -> None:
+    path = tmp_path / "src" / filename
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        '#include "plain.h"\n'
+        "#ifdef USE_EXTRAS\n"
+        '# include "spaced.h"\n'
+        '#\tinclude "tabbed.h"\n'
+        "#endif\n"
+        "# include <vector>\n"
+        '# include "../lib/relative.h"\n'
+        '# include /* was #include "old.h" */ "current.h"\n'
+        "#include \\\n    <string.h>\n"
+        '// # include "line_comment.h"\n'
+        '/* # include "block_comment.h" */\n'
+        '# define HEADER "defined.h"\n'
+        '# pragma message "pragma.h"\n'
+        "int main(void) { return 0; }\n",
+        encoding="utf-8",
+    )
+
+    sem = analyze_source_file(tmp_path, path)
+    assert sem.imports == [
+        "plain.h",
+        "src/plain.h",
+        "spaced.h",
+        "src/spaced.h",
+        "tabbed.h",
+        "src/tabbed.h",
+        "vector",
+        "src/vector",
+        "../lib/relative.h",
+        "current.h",
+        "src/current.h",
+        "string.h",
+        "src/string.h",
+    ]
+
+    graph = build_knowledge_graph(tmp_path, full_scan(tmp_path))
+    import_targets = {e["to"] for e in graph["edges"] if e["type"] == "imports"}
+    assert import_targets == {f"module:{name}" for name in sem.imports}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("version", "directive", "header"),
+    [
+        ("functional-groups-v8", '# include "demo.h"', "demo.h"),
+        ("functional-groups-v9", '# include /* was #include "old.h" */ "current.h"', "current.h"),
+    ],
+    ids=["v8-spaced", "v9-comment"],
+)
+async def test_refresh_adds_spaced_c_include_edge_at_same_commit(
+    tmp_path: Path, monkeypatch, commit_workspace, version: str, directive: str, header: str
+) -> None:
+    """The first refresh must rebuild an index from before the fix, and the next one do nothing."""
+    from repobrain_engine.config import reset_settings
+    from repobrain_engine.hub import incremental
+    from repobrain_engine.hub.refresh_pipeline import refresh_pipeline
+    from repobrain_engine.hub.storage import knowledge_root
+
+    (tmp_path / "app.c").write_text(
+        directive + "\nint main(void) { return 0; }\n", encoding="utf-8"
+    )
+    head = commit_workspace(tmp_path)
+
+    def imported_modules() -> list[str]:
+        graph = knowledge_root(tmp_path) / "knowledge_graph.json"
+        edges = json.loads(graph.read_text(encoding="utf-8"))["edges"]
+        return [edge["to"] for edge in edges if edge["type"] == "imports"]
+
+    monkeypatch.setenv("RB_REFRESH_SCAN_ONLY", "1")
+    reset_settings()
+    try:
+        with monkeypatch.context() as old:
+            old.setattr(incremental, "GROUPING_VERSION", version)
+            old.setattr(TreeSitterLanguageAdapter, "_extract_imports", staticmethod(lambda *_: []))
+            assert (await refresh_pipeline(tmp_path)).overall_status == "success"
+            assert imported_modules() == []
+
+        refreshed = await refresh_pipeline(tmp_path)
+        assert refreshed.head_sha == head and refreshed.mode == "full"
+        assert imported_modules() == [f"module:{header}"]
+        assert (await refresh_pipeline(tmp_path)).mode == "noop"
+        assert imported_modules() == [f"module:{header}"]
     finally:
         reset_settings()
